@@ -53,12 +53,12 @@ import ../../make-test.nix (
         end
 
         if entries.empty?
-          expect(metrics).not_to include('kernel_livepatch_required')
-          expect(metrics).not_to include('kernel_livepatch_loaded')
-          expect(metrics).not_to include('kernel_livepatch_transition')
-          expect(metrics).not_to include(
-            'kernel_protection_monitoring_success{component="livepatch"}'
-          )
+          expect(find_metric_line(metrics, 'kernel_livepatch_required')).to be_nil
+          expect(find_metric_line(metrics, 'kernel_livepatch_loaded')).to be_nil
+          expect(find_metric_line(metrics, 'kernel_livepatch_transition')).to be_nil
+          expect(
+            find_metric_line(metrics, 'kernel_protection_monitoring_success', component: 'livepatch')
+          ).to be_nil
         else
           expect_metric_value(
             metrics,
