@@ -138,13 +138,23 @@ jobs:
                 --changed-paths "$LIVEPATCH_CI_WORKSPACE/changed-paths.txt"
             fi
           else
-            cp "$LIVEPATCH_CI_WORKSPACE/full-plan.json" "$LIVEPATCH_CI_WORKSPACE/plan.json"
-            cp "$LIVEPATCH_CI_WORKSPACE/full-matrix.json" "$LIVEPATCH_CI_WORKSPACE/matrix.json"
             tools/livepatch/discover.sh \
               --input "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
               --plan "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" \
               --matrix "$LIVEPATCH_CI_WORKSPACE/affected-qualification-matrix.json" \
               --changed-paths "$LIVEPATCH_CI_WORKSPACE/changed-paths.txt"
+            if jq -e '.selectedSets > 0' \
+              "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" >/dev/null; then
+              cp "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" \
+                "$LIVEPATCH_CI_WORKSPACE/plan.json"
+              cp "$LIVEPATCH_CI_WORKSPACE/affected-qualification-matrix.json" \
+                "$LIVEPATCH_CI_WORKSPACE/matrix.json"
+            else
+              cp "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
+                "$LIVEPATCH_CI_WORKSPACE/plan.json"
+              cp "$LIVEPATCH_CI_WORKSPACE/full-matrix.json" \
+                "$LIVEPATCH_CI_WORKSPACE/matrix.json"
+            fi
           fi
 
           jq -c '{include: [.sets[] | {
@@ -433,7 +443,6 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
 
     steps:

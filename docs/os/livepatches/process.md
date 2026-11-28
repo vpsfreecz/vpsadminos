@@ -444,6 +444,10 @@ exact kernel versions; an empty selection runs the full dedicated campaign
 without an affected-target ordinary row. An inaccessible comparison range
 fails the workflow.
 
+When a push changes both numbered batches and shared livepatch infrastructure,
+the numbered batch paths select the qualification sets for that run. The shared
+change still requires a full final-head campaign before the branch is ready.
+
 After capture, the workflow compares each affected set with the normal CI
 generation from the same source revision. Reuse requires matching source and
 lock identities, automatic-load policy, target ID, ordered releases, producer
@@ -601,12 +605,25 @@ explicitly makes held-frame proof an acceptance gate. Truthful synthetic
 partial and timeout coverage may remain in manager unit tests; it is not a
 substitute for a release-specific natural hold.
 
-CI runs at most one qualification row at a time. A row failure does not cancel
-the remaining independent rows. A failure remains final for that row. Final
-acceptance requires one successful receipt for every planned row.
-Failed, cancelled, missing, duplicate or identity-mismatched results prevent
-the aggregate from closing. GitHub Actions does not guarantee matrix include
-order, so acceptance does not depend on row start order.
+CI schedules every qualification row as an independent matrix job. GitHub runs
+one job at a time on each self-hosted runner agent, and vpsAdminOS registers at
+most one runner agent per physical host. Rows may therefore run concurrently on
+distinct hosts, including hosts with the same runner label. If two jobs are
+ever observed on one physical host, stop the run and correct the runner
+registration before retrying.
+
+A row failure does not cancel the remaining independent rows. A failure remains
+final for that row. Final acceptance requires one successful receipt for every
+planned row. Failed, cancelled, missing, duplicate or identity-mismatched
+results prevent the aggregate from closing. GitHub Actions does not guarantee
+matrix include order, so scheduling and acceptance do not depend on row start
+order.
+
+While the overall workflow run is queued or in progress, inspect the individual
+job states. Report a terminal job failure immediately and link its artifact and
+summary; do not describe the run only by its overall status. Ordinary CI and
+dedicated qualification remain independent, so reporting a job failure does
+not cancel or gate the remaining qualification jobs.
 
 Before deploying plural monitor metadata to nodes, deploy and verify readers
 that accept the schema-2 module list and the legacy scalar format. Test the

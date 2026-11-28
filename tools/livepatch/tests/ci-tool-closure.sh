@@ -218,8 +218,8 @@ extract_job "$workflow" affected-regression >"$affected_job"
 extract_job "$workflow" results >"$results_job"
 [[ $(grep -Ec '^      fail-fast: false$' "$qualify_job") -eq 1 ]] ||
   fail 'qualification matrix must keep later rows schedulable'
-[[ $(grep -Ec '^      max-parallel: 1$' "$qualify_job") -eq 1 ]] ||
-  fail 'qualification matrix is no longer serial'
+[[ $(grep -Ec '^      max-parallel:' "$qualify_job") -eq 0 ]] ||
+  fail 'qualification matrix regained a global parallel cap'
 [[ $(grep -Fc "$qualify_matrix_source" "$qualify_job") -eq 1 ]] ||
   fail 'qualification matrix source changed'
 [[ $(grep -Ec '^    continue-on-error: false$' "$qualify_job") -eq 1 ]] ||
