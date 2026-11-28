@@ -38,11 +38,13 @@ describe 'active RTNL watchdog and guarded oomd integration', order: :defined do
     @lean_guard_complete = false
     @lean_guard_diagnostics = "rtnl-watchdog-#{SecureRandom.hex(8)}"
     begin
-      # Budget both cost windows and guarded operations plus the existing
-      # 30-second cleanup deadline and the shell's protocol reserve.
+      # CI reached cleanup after 169.5s of setup, two cost windows and
+      # guarded actions. Add the observed 9.3s info-call latency, existing
+      # 30s deletion allowance and shell's 7s reserve, with margin.
+      # Cleanup's initial info call has no separate timeout.
       _, output = machine.succeeds(
         "RTNL_WATCHDOG_DIAGNOSTICS=/run/osvm/shared-dir/#{@lean_guard_diagnostics}.jsonl " \
-        'python3 /etc/rtnl-watchdog-test/runtime.py lean_guard', timeout: 180
+        'python3 /etc/rtnl-watchdog-test/runtime.py lean_guard', timeout: 240
       )
       expect(JSON.parse(output).fetch('scenario')).to eq('lean_guard')
       latest = File.join(machine.__send__(:shared_dir).host_path, "#{@lean_guard_diagnostics}.current.json")
