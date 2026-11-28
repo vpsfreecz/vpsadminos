@@ -348,12 +348,22 @@ def namespace():
 def backpressure():
     watchdog = Watchdog(output_pipe=True)
     held = None
+    initial = blocked = child = None
     try:
         initial = watchdog.frame()
         child = watchdog.helper()
-        # Every healthy probe now emits ordered records. Fill this dedicated
-        # pipe to EAGAIN and leave it undrained throughout the pending assertions.
-        # Ordinary phases use a regular file; no alternate healthy CLI is involved.
+        # Admit the blocked probe while output can drain: a full pipe may
+        # legitimately pause admission until pending evidence is written.
+        held = holder()
+        blocked = watchdog.frame(lambda row: row['epoch'] == initial['epoch'] and
+                                 row['probe_sequence'] > initial['probe_sequence'] and
+                                 row['started_monotonic_ns'] is not None and
+                                 row['completed_monotonic_ns'] is None and
+                                 row['state'] in ('pending', 'distressed') and
+                                 watchdog.helper() == child and syscall_blocked(child))
+        assert held.poll() is None and slot(held.pid)[2:4] == ['1', '1']
+        # Fill this dedicated pipe to EAGAIN, then leave it undrained through
+        # the distress, freshness and single-flight assertions below.
         errors_before = float(next(line.split()[1] for line in watchdog.metrics.read_text().splitlines()
                                    if line.startswith(METRIC_PREFIX + 'output_errors_total ')))
         writer = os.open(f'/proc/{watchdog.process.pid}/fd/1', os.O_WRONLY | os.O_NONBLOCK)
@@ -366,8 +376,9 @@ def backpressure():
         finally:
             os.close(writer)
         assert filled > 0
-        held = holder()
         distress = until(lambda: (row if (row := read_state(watchdog.state)) and row['state'] == 'distressed' else None))
+        assert distress['epoch'] == blocked['epoch'] and distress['probe_sequence'] == blocked['probe_sequence']
+        assert distress['started_monotonic_ns'] == blocked['started_monotonic_ns']
         latest = until(lambda: (row if (row := read_state(watchdog.state)) and
                                row['sequence'] >= distress['sequence'] + 4 else None))
         assert latest['probe_sequence'] == distress['probe_sequence'] and latest['state'] == 'distressed'
@@ -383,8 +394,32 @@ def backpressure():
         release()
         assert held.wait(timeout=3) == 0
         recovered = watchdog.frame()
-        return {'before': initial, 'filled_pipe_bytes': filled,
+        return {'before': initial, 'before_fill_blocked': blocked, 'filled_pipe_bytes': filled,
                 'while_output_full': latest, 'metrics': metrics, 'after_drain': recovered}
+    except Exception as error:
+        evidence = {'initial': initial, 'before_fill_blocked': blocked, 'helper_pid': child}
+        for name, read in (
+            ('observer_exit', watchdog.process.poll),
+            ('holder_exit', lambda: held.poll() if held else None),
+            ('holder_slot', lambda: slot(held.pid) if held else None),
+        ):
+            try:
+                evidence[name] = read()
+            except Exception as diagnostic_error:
+                evidence[name] = {'error': repr(diagnostic_error)[:1024]}
+        for name, path in (('raw_state', watchdog.state),
+                           ('helper_syscall', Path(f'/proc/{child}/syscall')),
+                           ('stderr', Path(watchdog.errors.name))):
+            try:
+                with path.open('rb') as stream:
+                    if name == 'stderr':
+                        stream.seek(0, os.SEEK_END)
+                        stream.seek(max(0, stream.tell() - 4096))
+                    evidence[name] = stream.read(4096).decode(errors='replace')
+            except Exception as diagnostic_error:
+                evidence[name] = {'error': repr(diagnostic_error)[:1024]}
+        error.add_note('Captured before RTNL cleanup: ' + json.dumps(evidence, sort_keys=True))
+        raise
     finally:
         release()
         if held:
