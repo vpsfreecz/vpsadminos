@@ -127,6 +127,7 @@ import ../../make-test.nix (
     };
 
     testScript = ''
+      require 'fileutils'
       require 'json'
 
       def assert_selected_kernel(machine)
@@ -171,6 +172,10 @@ import ../../make-test.nix (
         root_partition = nil
         pool_device = nil
         pool_guid = nil
+        installation_complete = false
+        require_installation_complete = lambda do
+          raise 'installation incomplete; installed system not accessed; see installer-install.log' unless installation_complete
+        end
 
         it 'boots the ISO installer with vpsAdminOS tools' do
           installer.start
@@ -293,15 +298,45 @@ import ../../make-test.nix (
         end
 
         it 'installs vpsAdminOS to disk' do
-          installer.succeeds('vpsadminos-install --root /mnt --flake /mnt/etc/vpsadminos#vpsadminos-installed --no-root-password', timeout: 2400)
-          installer.succeeds('vpsadminos-enter --root /mnt -- true')
-          installer.succeeds('test -d /mnt/boot/grub')
-          ${pkgs.lib.optionalString zfsRoot ''
-            installer.succeeds('mkdir -p /mnt/root/zfs-root-tests && cp -a ${isoSystem.config.system.build.zfsRootTests}/share/zfs/. /mnt/root/zfs-root-tests/')
-          ''}
+          shared_log = File.join(installer.send(:shared_dir).host_path, 'installer-install.log')
+          captured_log = File.join(installer.send(:tmpdir), 'installer-install.log')
+          installation_error = nil
+          begin
+            installer.succeeds('vpsadminos-install --root /mnt --flake /mnt/etc/vpsadminos#vpsadminos-installed --no-root-password > /run/osvm/shared-dir/installer-install.log 2>&1', timeout: 2400)
+            installer.succeeds('vpsadminos-enter --root /mnt -- true')
+            installer.succeeds('test -d /mnt/boot/grub')
+            ${pkgs.lib.optionalString zfsRoot ''
+              installer.succeeds('mkdir -p /mnt/root/zfs-root-tests && cp -a ${isoSystem.config.system.build.zfsRootTests}/share/zfs/. /mnt/root/zfs-root-tests/')
+            ''}
+            installation_complete = true
+          rescue StandardError => error
+            installation_error = error
+            raise
+          ensure
+            # The shared mount disappears during teardown. Preserve output
+            # from the host even when the guest shell can no longer reply.
+            begin
+              FileUtils.cp(shared_log, captured_log)
+              if installation_error
+                File.open(captured_log, 'rb') do |log|
+                  log.seek(0, IO::SEEK_END)
+                  log.seek([0, log.pos - 16 * 1024].max)
+                  warn "Installer output tail (#{captured_log}):\n#{log.read(16 * 1024)}"
+                end
+              end
+            rescue StandardError => error
+              begin
+                warn "Installer log diagnostic failed: #{error.class}: #{error.message}"
+              rescue StandardError
+                # Diagnostic output must not replace the installation error.
+              end
+            end
+          end
         end
 
         it 'boots the installed system from disk' do
+          require_installation_complete.call
+
           installer.succeeds('poweroff -f')
           installer.wait_for_shutdown
 
@@ -319,6 +354,8 @@ import ../../make-test.nix (
         end
 
         it 'initializes osctl pool storage' do
+          require_installation_complete.call
+
           installed.wait_for_zpool('tank', timeout: 20 * 60)
           installed.wait_for_service('pool-tank')
           installed.all_succeed(
@@ -335,6 +372,8 @@ import ../../make-test.nix (
 
         ${pkgs.lib.optionalString zfsRoot ''
           it 'executes original ZFS rootpool bodies on the mounted installed root' do
+            require_installation_complete.call
+
             installed.all_succeed(
               'test "$(findmnt -n -o SOURCE /)" = rpool/root',
               'test "$(zpool get -H -o value bootfs rpool)" = rpool/root',
@@ -367,6 +406,8 @@ import ../../make-test.nix (
         ''}
 
         it 'creates an autostart container with persistent data' do
+          require_installation_complete.call
+
           installed.wait_for_osctl_pool('tank')
           installed.wait_until_online
           installed.all_succeed(
@@ -379,6 +420,8 @@ import ../../make-test.nix (
         end
 
         it 'rebuilds the installed system' do
+          require_installation_complete.call
+
           append_nix_config(
             installed,
             '/etc/vpsadminos/configuration.nix',
@@ -392,6 +435,8 @@ import ../../make-test.nix (
         end
 
         it 'boots the selected generation and imports/autostarts persistent state again' do
+          require_installation_complete.call
+
           _, selected_system = installed.succeeds('readlink -f /run/current-system')
           _, boot_id = installed.succeeds('cat /proc/sys/kernel/random/boot_id')
           # The installed system has no service manager handling a plain
