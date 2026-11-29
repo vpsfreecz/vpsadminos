@@ -8,6 +8,7 @@ import ../../make-test.nix (
 
     testScript = ''
       require 'json'
+      require 'shellwords'
 
       machine.start
       machine.wait_for_osctl_pool('tank')
@@ -51,7 +52,44 @@ import ../../make-test.nix (
         "osctl ct netif ip add #{ct_dhcp} eth0 fd00:618::71/64",
         "osctl ct start #{ct_dhcp}",
       )
-      machine.wait_until_succeeds("osctl ct exec #{ct_dhcp} systemctl is-system-running --wait")
+      begin
+        machine.wait_until_succeeds("osctl ct exec #{ct_dhcp} systemctl is-system-running --wait")
+      rescue StandardError => readiness_error
+        begin
+          [
+            "osctl ct show #{ct_dhcp}",
+            "osctl ct exec #{ct_dhcp} cat /etc/os-release",
+            "osctl ct exec #{ct_dhcp} systemctl --failed --no-pager",
+            "osctl ct exec #{ct_dhcp} systemctl list-jobs --no-pager",
+            "osctl ct exec #{ct_dhcp} systemctl status systemd-networkd.service --no-pager --full --lines=40",
+            "osctl ct exec #{ct_dhcp} cat /etc/systemd/network/eth0.network",
+            "osctl ct exec #{ct_dhcp} bash -c #{Shellwords.escape(<<~'JOURNAL')}",
+              set -o pipefail
+              journalctl -b -p err --no-pager -o short-iso-precise | head -n 80
+              printf 'boot error journal status: %s\n' "$?"
+              units=$(systemctl --failed --plain --no-legend --no-pager)
+              printf 'failed-unit query status: %s\n' "$?"
+              printf '%s\n' "$units" | head -n 4 |
+                while read -r unit rest; do
+                  test -n "$unit" || continue
+                  printf '\n--- first journal entries for failed unit %s ---\n' "$unit"
+                  journalctl -b -u "$unit" --no-pager -o short-iso-precise | head -n 60
+                  printf 'unit journal status: %s\n' "$?"
+                done
+            JOURNAL
+          ].each do |diagnostic|
+            begin
+              bounded = "timeout -k 2 10 #{diagnostic} 2>&1 | head -c 32768"
+              status, output = machine.execute("bash -o pipefail -c #{Shellwords.escape(bounded)}", timeout: 15)
+              warn "DHCP guest #{ct_dhcp} readiness diagnostic (#{status}, max 32768 bytes): #{diagnostic}\n#{output}"
+            rescue StandardError => diagnostic_error
+              warn "DHCP guest #{ct_dhcp} readiness diagnostic unavailable: #{diagnostic}: #{diagnostic_error.class}: #{diagnostic_error.message}"
+            end
+          end
+        ensure
+          raise readiness_error
+        end
+      end
       machine.all_succeed(
         "osctl ct exec #{ct_dhcp} systemctl is-active systemd-networkd.service",
         "osctl ct exec #{ct_dhcp} grep -Fx DHCP=true /etc/systemd/network/eth0.network",
