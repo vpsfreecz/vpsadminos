@@ -98,12 +98,24 @@ command, then reconcile HEAD, index and rebase done/todo against the saved
 inventory before continuing: an interrupt can consume a todo entry before its
 commit is created. Check that the required parent, old and current blobs are
 available locally.
-When that evidence identifies expensive promisor classification, try command-local
-`-c remote.NAME.promisor=false` for each configured promisor remote on the
-continuation, keeping `GIT_NO_LAZY_FETCH=1`. Substitute the actual remote names;
-do not change stored clone configuration. Apply this remedy only after diagnosis.
-Keep missing-content errors visible and acquire any missing objects deliberately
-before proceeding.
+When that evidence identifies expensive promisor classification, use an owned
+scratch repository without promisor configuration and an isolated checkout.
+Keep the canonical object store as read-only alternates and retain
+`GIT_NO_LAZY_FETCH=1`. In Git 2.54, command-local `remote.NAME.promisor=false`
+does not remove remotes already registered by stored promisor/filter entries;
+the [configuration callback](https://github.com/git/git/blob/v2.54.0/promisor-remote.c)
+ignores false values and also registers remotes for `partialclonefilter`.
+Do not treat those overrides as proof that classification is disabled or change
+the shared repository's stored configuration.
+
+After reconciling the interrupted replay, preserve the completed head in a backup
+ref and resume only the remaining range in scratch. Keep missing-content errors
+visible. Acquire missing objects deliberately in a fresh object-only repository
+when the partial clone prevents acquisition; publication may need intermediate
+upstream blobs beyond the final-tree inputs. Use native Git to import the result
+only after complete correspondence, patch-equivalence and final-tree checks.
+Verify imported head/tree equality and clean canonical topic, index and rebase
+state before publication. Keep the backup refs and recovery evidence.
 
 For each conflict, read the old logical patch, the upstream change, surrounding
 callers and relevant ordering, locking and lifetime rules. Preserve both the
