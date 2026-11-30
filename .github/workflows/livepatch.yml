@@ -55,22 +55,33 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_DELETED: ${{ github.event.deleted }}
           EVENT_HEAD: ${{ github.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           LIVEPATCH_CI_WORKSPACE: ${{ steps.workspace.outputs.directory }}
         run: |
           set -euo pipefail
-          changed="$LIVEPATCH_CI_WORKSPACE/changed-paths.txt"
+          if [[ "$EVENT_NAME" == push && "$EVENT_DELETED" == true ]]; then
+            echo "branch deletion has no livepatch candidate source" >&2
+            exit 1
+          fi
+          changed="$LIVEPATCH_CI_WORKSPACE/changed-paths.nul"
           source_revision=$(git rev-parse HEAD)
           base=$source_revision
           head=$source_revision
           : > "$changed"
+          [[ "$EVENT_HEAD" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          [[ ! "$EVENT_HEAD" =~ ^0+$ ]] || {
+            echo "branch deletion has no livepatch candidate source" >&2
+            exit 1
+          }
+          test "$source_revision" = "$EVENT_HEAD"
 
           if [[ "$EVENT_NAME" == push ]]; then
             head=$EVENT_HEAD
-            test -n "$head"
+            [[ "$EVENT_BEFORE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
             if [[ "$EVENT_BEFORE" =~ ^0+$ ]]; then
-              test -n "$DEFAULT_BRANCH"
+              git check-ref-format "refs/heads/$DEFAULT_BRANCH"
               git fetch --no-tags --prune origin \
                 "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
               base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" "$head")
@@ -82,7 +93,7 @@ jobs:
             fi
             git cat-file -e "$base^{commit}"
             git cat-file -e "$head^{commit}"
-            git diff --name-only "$base" "$head" > "$changed"
+            git diff --no-renames --name-only -z "$base" "$head" > "$changed"
           elif [[ "$EVENT_NAME" != workflow_dispatch ]]; then
             echo "unsupported livepatch workflow event: $EVENT_NAME" >&2
             exit 1
@@ -111,7 +122,10 @@ jobs:
           LIVEPATCH_CI_WORKSPACE: ${{ steps.workspace.outputs.directory }}
         run: |
           set -euo pipefail
+          base=$(jq -er '.base' "$LIVEPATCH_CI_WORKSPACE/range.json")
+          head=$(jq -er '.head' "$LIVEPATCH_CI_WORKSPACE/range.json")
           tools/livepatch/discover.sh \
+            --base "$base" --head "$head" \
             --plan "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
             --matrix "$LIVEPATCH_CI_WORKSPACE/full-matrix.json"
 
@@ -135,26 +149,22 @@ jobs:
                 --input "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
                 --plan "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" \
                 --matrix "$LIVEPATCH_CI_WORKSPACE/affected-qualification-matrix.json" \
-                --changed-paths "$LIVEPATCH_CI_WORKSPACE/changed-paths.txt"
+                --changed-paths0 "$LIVEPATCH_CI_WORKSPACE/changed-paths.nul" \
+                --base "$base" --head "$head" --affected-only
             fi
           else
             tools/livepatch/discover.sh \
               --input "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
+              --plan "$LIVEPATCH_CI_WORKSPACE/plan.json" \
+              --matrix "$LIVEPATCH_CI_WORKSPACE/matrix.json" \
+              --changed-paths0 "$LIVEPATCH_CI_WORKSPACE/changed-paths.nul" \
+              --base "$base" --head "$head"
+            tools/livepatch/discover.sh \
+              --input "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
               --plan "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" \
               --matrix "$LIVEPATCH_CI_WORKSPACE/affected-qualification-matrix.json" \
-              --changed-paths "$LIVEPATCH_CI_WORKSPACE/changed-paths.txt"
-            if jq -e '.selectedSets > 0' \
-              "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" >/dev/null; then
-              cp "$LIVEPATCH_CI_WORKSPACE/affected-plan.json" \
-                "$LIVEPATCH_CI_WORKSPACE/plan.json"
-              cp "$LIVEPATCH_CI_WORKSPACE/affected-qualification-matrix.json" \
-                "$LIVEPATCH_CI_WORKSPACE/matrix.json"
-            else
-              cp "$LIVEPATCH_CI_WORKSPACE/full-plan.json" \
-                "$LIVEPATCH_CI_WORKSPACE/plan.json"
-              cp "$LIVEPATCH_CI_WORKSPACE/full-matrix.json" \
-                "$LIVEPATCH_CI_WORKSPACE/matrix.json"
-            fi
+              --changed-paths0 "$LIVEPATCH_CI_WORKSPACE/changed-paths.nul" \
+              --base "$base" --head "$head" --affected-only
           fi
 
           jq -c '{include: [.sets[] | {

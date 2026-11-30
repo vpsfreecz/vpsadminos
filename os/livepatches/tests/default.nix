@@ -203,6 +203,25 @@ let
   changedSourceCoverage = evaluateCoverage "push" (
     coverageCapture // { sourceRevision = "cccccccccccccccccccccccccccccccccccccccc"; }
   );
+  mixedCoverage = import (root + "/tools/livepatch/ordinary-coverage.nix") {
+    flake.inputs.nixpkgs.lib = lib;
+    reference = coverageReference;
+    plan.sets = [
+      coverageSet
+      (coverageSet // { id = "unaffected-set"; })
+    ];
+    affectedPlan = coveragePlan;
+    capture = coverageCapture;
+    event = "workflow_dispatch";
+  };
+  emptyCoverage = import (root + "/tools/livepatch/ordinary-coverage.nix") {
+    flake.inputs.nixpkgs.lib = lib;
+    reference = coverageReference;
+    plan = coveragePlan;
+    affectedPlan.sets = [ ];
+    capture = coverageCapture;
+    event = "push";
+  };
   changedLockCoverage = evaluateCoverage "push" (
     coverageCapture
     // {
@@ -221,6 +240,8 @@ assert builtins.all (row: row.aging.evidenceClass == "release") (agedRows releas
 assert
   map (row: builtins.removeAttrs row [ "aging" ]) planOne.rows
   == map (row: builtins.removeAttrs row [ "aging" ]) releasePlan.rows;
+assert map (row: row.setId) mixedCoverage.workloadMatrix.include == [ coverageSet.id ];
+assert emptyCoverage.workloadMatrix.include == [ ];
 assert (evaluateCoverage "push" coverageCapture).workloadMatrix.include == [ ];
 assert
   builtins.length (evaluateCoverage "workflow_dispatch" coverageCapture).workloadMatrix.include == 1;

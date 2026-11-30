@@ -28,12 +28,15 @@
             nativeBuildInputs = [
               pkgs.bash
               pkgs.coreutils
+              pkgs.git
+              pkgs.gnugrep
               pkgs.jq
             ];
           }
           ''
             ${pkgs.bash}/bin/bash ${(root + "/tools/livepatch/tests/discover-selector.sh")} \
-              ${(root + "/tools/livepatch/discover.sh")} ${pkgs.bash}/bin/bash > selector.log
+              ${(root + "/tools/livepatch/discover.sh")} ${pkgs.bash}/bin/bash \
+              ${(root + "/.github/workflows/livepatch.yml")} > selector.log
             grep -Fx 'livepatch discover selector checks passed' selector.log >/dev/null
             mkdir "$out"
             cp selector.log "$out/result.txt"

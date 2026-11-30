@@ -208,14 +208,22 @@ cmp -- "$expected_docs_paths" "$actual_docs_pull_request_paths"
 [[ $(grep -Fc 'cancel-in-progress: true' "$qualification_workflow") -eq 1 ]] ||
   fail 'qualification cancellation policy changed'
 
+capture_job=$work/capture-job.yml
 qualify_job=$work/qualify-job.yml
 affected_job=$work/affected-job.yml
 results_job=$work/results-job.yml
 qualify_matrix_source="      matrix: \${{ fromJSON(needs.discover.outputs.matrix) }}"
 results_directory_argument="--results-dir \"\$LIVEPATCH_CI_WORKSPACE/results\""
+extract_job "$workflow" capture >"$capture_job"
 extract_job "$workflow" qualify >"$qualify_job"
 extract_job "$workflow" affected-regression >"$affected_job"
 extract_job "$workflow" results >"$results_job"
+for job in "$capture_job" "$qualify_job"; do
+  [[ $(grep -Fc "    if: \${{ needs.discover.outputs.selected-sets != '0' }}" "$job") -eq 1 ]] ||
+    fail 'zero selection no longer skips capture/qualification'
+done
+[[ $(grep -Fc "    if: \${{ needs.capture.outputs.workload-selected-sets != '0' }}" "$affected_job") -eq 1 ]] ||
+  fail 'zero ordinary subset no longer skips affected regression'
 [[ $(grep -Ec '^      fail-fast: false$' "$qualify_job") -eq 1 ]] ||
   fail 'qualification matrix must keep later rows schedulable'
 [[ $(grep -Ec '^      max-parallel:' "$qualify_job") -eq 0 ]] ||

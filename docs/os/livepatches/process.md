@@ -436,17 +436,29 @@ intentional livepatch-state fixtures keep their existing behavior.
 The standalone Livepatch qualification workflow calls `livepatch.yml` to
 discover and capture the selected releases. It evaluates one canonical plan,
 then captures and verifies each selected producer once. On a push, changes
-below `os/livepatches/batches/<kernel>/<ordinal>/` select the latest complete
-set for each affected kernel, including every contiguous predecessor. Other
-relevant livepatch changes run the full dedicated qualification campaign
-without selecting an extra ordinary-test target. A manual dispatch may select
-exact kernel versions; an empty selection runs the full dedicated campaign
-without an affected-target ordinary row. An inaccessible comparison range
-fails the workflow.
+below `os/livepatches/batches/<kernel>/<ordinal>/` or to that kernel's
+`os/packages/linux/catalog/<kernel>.nix` select its latest complete set,
+including every contiguous predecessor. Multiple target changes select their
+union. A catalog entry without a numbered batch selects no qualification set.
+A change confined to the literal stable and/or unstable selector values also
+selects none; discovery compares both Git sources and preserves all other
+content when proving that exemption.
 
-When a push changes both numbered batches and shared livepatch infrastructure,
-the numbered batch paths select the qualification sets for that run. The shared
-change still requires a full final-head campaign before the branch is ready.
+Shared kernel, ZFS, livepatch, builder and test inputs select the full retained
+qualification campaign. This takes precedence when a push also changes specific
+targets, while extra ordinary-test rows remain limited to those specific
+targets. A push with no relevant changes produces an empty plan and skips
+capture, ordinary workloads, qualification and result aggregation. Discovery
+reports the reason in its output.
+
+A manual dispatch may select exact kernel versions and their ordinary rows; an
+empty manual selection runs the full dedicated campaign without an extra
+ordinary row. Unknown explicit targets remain errors. Discovery uses the push's
+actual before/head trees, or the default-branch merge-base for a new branch,
+and checks that the checkout and plan match the event head. Inaccessible
+ranges, missing source and evaluation errors fail the workflow. Moves account
+for both paths. A retired target is skipped only when both trees prove its
+complete batch removal; inconsistent removals fail validation.
 
 After capture, the workflow compares each affected set with the normal CI
 generation from the same source revision. Reuse requires matching source and
