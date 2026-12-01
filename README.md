@@ -130,6 +130,7 @@ the kernel.
 
 * [Testing](docs/os/testing.md), including
   [explicit ZFS full-suite runs](docs/os/testing.md#explicit-zfs-full-suite)
+* [Porting to a new stable release](PORTING.md)
 
 ### Maintainer operations
 
