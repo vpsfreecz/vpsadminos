@@ -31,6 +31,11 @@ module OsCtl::ExportFS
     end
 
     def execute
+      unless sys.fork_pid_namespace_supported?
+        raise 'Starting an export server requires PID namespace fork support from vpsAdminOS Ruby. ' \
+              'Use the packaged exporter or its Nix development shell.'
+      end
+
       server.synchronize do
         raise 'server is already running' if server.running?
         raise 'provide server address' if cfg.address.nil?
@@ -65,8 +70,7 @@ module OsCtl::ExportFS
         sys.unshare_ns(
           OsCtl::Lib::Sys::CLONE_NEWNS \
           | OsCtl::Lib::Sys::CLONE_NEWUTS \
-          | OsCtl::Lib::Sys::CLONE_NEWIPC \
-          | OsCtl::Lib::Sys::CLONE_NEWPID
+          | OsCtl::Lib::Sys::CLONE_NEWIPC
         )
 
         # Run the server in a forked process, required by PID namespace
@@ -98,7 +102,7 @@ module OsCtl::ExportFS
     attr_reader :server, :cfg, :cgroup, :rand_id, :netif_host, :netif_ns, :sys
 
     def run_server
-      main = Process.fork do
+      main = sys.fork_pid_namespace do
         # Mount the new root filesystem
         sys.mount_tmpfs(RunState::ROOTFS)
 
@@ -223,7 +227,7 @@ module OsCtl::ExportFS
         /sys/fs/cgroup/*
       ]
 
-      File.open('/proc/mounts').each_line do |line|
+      File.foreach('/proc/mounts') do |line|
         fs, mountpoint = line.split
 
         keep = whitelist.detect do |pattern|

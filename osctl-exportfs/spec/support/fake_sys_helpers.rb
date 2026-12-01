@@ -14,6 +14,8 @@ module FakeSysHelpers
       unmount: nil,
       unmount_lazy: nil,
       unshare_ns: nil,
+      fork_pid_namespace_supported?: true,
+      fork_in_pid_namespace_supported?: true,
       setns_path: nil,
       setns_io: nil,
       chroot: nil

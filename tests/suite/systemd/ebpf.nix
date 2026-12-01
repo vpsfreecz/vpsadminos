@@ -5098,10 +5098,7 @@ import ../../make-test.nix (
       buildPhase = ''
         runHook preBuild
 
-        restrict_fs_dir=${pkgs.systemd.src}/src/core/bpf/restrict-fs
-        if [ ! -d "$restrict_fs_dir" ]; then
-          restrict_fs_dir=${pkgs.systemd.src}/src/core/bpf/restrict_fs
-        fi
+        restrict_fs_dir=${pkgs.systemd.src}/src/bpf
         if [ ! -e "$restrict_fs_dir/restrict-fs.bpf.c" ]; then
           echo "cannot find stock systemd restrict-fs BPF source below ${pkgs.systemd.src}" >&2
           exit 1
@@ -5476,10 +5473,7 @@ import ../../make-test.nix (
       buildPhase = ''
         runHook preBuild
 
-        socket_bind_dir=${pkgs.systemd.src}/src/core/bpf/socket-bind
-        if [ ! -d "$socket_bind_dir" ]; then
-          socket_bind_dir=${pkgs.systemd.src}/src/core/bpf/socket_bind
-        fi
+        socket_bind_dir=${pkgs.systemd.src}/src/bpf
         if [ ! -e "$socket_bind_dir/socket-bind.bpf.c" ]; then
           echo "cannot find stock systemd socket-bind BPF source below ${pkgs.systemd.src}" >&2
           exit 1

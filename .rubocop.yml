@@ -60,7 +60,7 @@ Naming/FileName:
     - test-runner/lib/test-runner.rb
 Naming/MethodParameterName:
   Enabled: false
-Naming/PredicateName:
+Naming/PredicatePrefix:
   Enabled: false
 
 Style/CaseEquality:

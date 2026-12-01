@@ -604,7 +604,7 @@ expect_match target-config qualification_paths os/modules/config/kernel.nix
 expect_match nixos-module-registry qualification_paths os/modules/nixos-modules.nix
 expect_match os-module-registry qualification_paths os/modules/os-modules.nix
 expect_match producer-source qualification_paths os/packages/livepatch-module/default.nix
-expect_match ruby-patch qualification_paths os/packages/ruby/export-timer-functions.patch
+expect_match ruby-patch qualification_paths os/packages/ruby/namespace-support.patch
 expect_match ruby-gem-config qualification_paths os/packages/ruby-source-gem-config.nix
 expect_match osvm-ruby-source qualification_paths osvm/lib/osvm/machine.rb
 expect_match test-profile qualification_paths tests/configs/vpsadminos/livepatch-root.nix
