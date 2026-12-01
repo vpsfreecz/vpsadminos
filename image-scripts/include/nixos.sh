@@ -2,7 +2,7 @@ function nixos-template-channel {
 	case "$1" in
 		nixos-26.11) printf '%s\n' 26_11 ;;
 		nixos-unstable) printf '%s\n' unstable ;;
-		*) printf '%s\n' stable ;;
+		*) return 1 ;;
 	esac
 }
 
@@ -12,7 +12,8 @@ function build-nixos {
 	local nix_config=
 	local template_channel=
 
-	template_channel="$(nixos-template-channel "$CHANNEL")"
+	template_channel="$(nixos-template-channel "$CHANNEL")" \
+		|| fail "unsupported NixOS image channel: $CHANNEL"
 
 	[ -n "${OSCTL_IMAGE_VPSADMINOS_DIR-}" ] \
 		|| fail "path to vpsadminos sources not provided"

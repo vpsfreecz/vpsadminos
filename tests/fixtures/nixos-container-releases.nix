@@ -1,7 +1,8 @@
 { vpsadminos }:
 let
   # Source fixtures resolved from the official nixos-24.11 and nixos-25.11
-  # branches on 2026-10-14. Keep production flake inputs and locks unchanged.
+  # branches on 2026-10-14; 26.05 retains the pre-port input.
+  # Keep production flake inputs and locks unchanged.
   historical =
     locked:
     let
@@ -27,7 +28,10 @@ in
     rev = "b6018f87da91d19d0ab4cf979885689b469cdd41";
     narHash = "sha256-twXPFqFsrrY5r28Zh7Homgcp2gUMBgQ6WDS98Q/3xFI=";
   };
-  "26.05" = vpsadminos.inputs.nixpkgs;
+  "26.05" = historical {
+    rev = "9aa1957a97793db1ac0df0b9f6a9d1da286a24f9";
+    narHash = "sha256-n1a5xx+EsopmJXtW7iCKm/ZdWxndx4FJT8ZFpGbvkXo=";
+  };
   "26.11" = vpsadminos.inputs.nixpkgsContainerStable;
   unstable = vpsadminos.inputs.nixpkgsUnstable;
 }

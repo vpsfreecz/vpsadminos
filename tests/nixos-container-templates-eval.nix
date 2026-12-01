@@ -8,15 +8,14 @@ let
   system = "x86_64-linux";
   flakeLock = builtins.fromJSON (builtins.readFile ../flake.lock);
   sourceRoot = flakeLock.nodes.${flakeLock.root};
-  primaryNode = flakeLock.nodes.${sourceRoot.inputs.nixpkgs};
   containerStableNode = flakeLock.nodes.${sourceRoot.inputs.nixpkgsContainerStable};
   unstableNode = flakeLock.nodes.${sourceRoot.inputs.nixpkgsUnstable};
   impermanenceNode = flakeLock.nodes.${sourceRoot.inputs.impermanence};
   revision = vpsadminos.rev or (builtins.substring 0 40 vpsadminos.dirtyRev);
   routes = {
-    "26.05" = {
-      input = primary;
-      node = primaryNode;
+    stable = {
+      input = containerStable;
+      node = containerStableNode;
     };
     "26.11" = {
       input = containerStable;
@@ -36,8 +35,8 @@ let
       guestLib = nixpkgs.lib;
       pkgs = nixpkgs.legacyPackages.${system};
       isUnstable = route == "unstable";
-      expectedRelease = if isUnstable then guestLib.trivial.release else route;
-      expectedRef = "nixos-${route}";
+      expectedRelease = if isUnstable then guestLib.trivial.release else "26.11";
+      expectedRef = if isUnstable then "nixos-unstable" else "nixos-26.11";
       variant = if includeImpermanence then "impermanence" else "minimal";
       channel = if isUnstable then "unstable" else "stable";
       moduleDir = vpsadminos.outPath + "/os/lib/nixos-container/${channel}";
@@ -145,7 +144,7 @@ let
           inherit system pkgs specialArgs;
           modules = [ template ];
         }).config;
-      suffix = if route == "26.05" then "stable" else lib.replaceStrings [ "." ] [ "_" ] route;
+      suffix = lib.replaceStrings [ "." ] [ "_" ] route;
       package = "template-${lib.optionalString includeImpermanence "impermanence-"}${suffix}";
       build = if includeImpermanence then "impermanenceTarball" else "tarball";
       rawFile = if isUnstable then "vpsadminos.nix" else "vpsadminos-${expectedRelease}.nix";
@@ -227,13 +226,19 @@ let
   }) routes;
   packages = vpsadminos.packages.${system};
 in
+assert lib.all (name: !(builtins.hasAttr name packages)) [
+  "template-25_11"
+  "template-impermanence-25_11"
+  "template-26_05"
+  "template-impermanence-26_05"
+];
 builtins.mapAttrs (_: template: template.guest) templates
 // {
-  aliases = check "generic templates retain primary 26.05" (
+  aliases = check "generic templates track dedicated stable 26.11" (
     packages.template.drvPath == packages.template-stable.drvPath
     && packages.template-impermanence.drvPath == packages.template-impermanence-stable.drvPath
-    && packages.template-stable.drvPath != packages.template-26_11.drvPath
-    && packages.template-impermanence-stable.drvPath != packages.template-impermanence-26_11.drvPath
+    && packages.template-stable.drvPath == packages.template-26_11.drvPath
+    && packages.template-impermanence-stable.drvPath == packages.template-impermanence-26_11.drvPath
   );
   inputLocks = builtins.mapAttrs (_: template: template.inputLock) templates;
   images = builtins.mapAttrs (_: template: template.image) templates;

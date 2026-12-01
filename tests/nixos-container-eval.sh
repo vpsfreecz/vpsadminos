@@ -4,8 +4,17 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 . image-scripts/include/nixos.sh
-for route in 26.11:26_11 unstable:unstable 26.05:stable 25.11:stable 99.99:stable; do
-  [[ "$(nixos-template-channel "nixos-${route%:*}")" == "${route#*:}" ]]
+for route in 26.11:26_11 unstable:unstable; do
+  if [[ "$(nixos-template-channel "nixos-${route%:*}")" != "${route#*:}" ]]; then
+    echo "Wrong template channel for nixos-${route%:*}" >&2
+    exit 1
+  fi
+done
+for channel in nixos-25.11 nixos-26.05 nixos-99.99; do
+  if nixos-template-channel "$channel"; then
+    echo "Unsupported NixOS image channel $channel unexpectedly succeeded" >&2
+    exit 1
+  fi
 done
 
 nix eval "$@" --impure --json --file tests/nixos-container-modules-eval.nix
