@@ -585,6 +585,17 @@ let
     printf '%s%s\n' "$order" "$ordinal" > "$control/disable-order"
 
     case "$scenario:$ordinal" in
+      reverse-read-*:$ordinal)
+        printf '0\n' > "$1"
+        if [ "''${scenario##*-}" = "$ordinal" ]; then
+          printf '1\n' > "$patch/transition"
+          printf '%s\n' "$patch/enabled" > "$control/reverse-read-file"
+          printf '%s\n' "$rollback_release" > "$control/reverse-read-release"
+        else
+          printf '%s\n' "$rollback_release" > "$control/uname"
+          rm -rf "$patch"
+        fi
+        ;;
       reverse-timeout-*:$ordinal)
         failure_ordinal="''${scenario##*-}"
         printf '0\n' > "$1"
@@ -636,6 +647,55 @@ let
     fi
     rm -rf "$root/sys/module/$module_name"
   '';
+
+  # Intercept only a read armed by fakeDisable, after the real enabled read.
+  # No worker or timing assumption is needed to remove state between reads.
+  stateReadCat = pkgs.writeShellScript "livepatch-synthetic-state-cat" ''
+    control=${lib.escapeShellArg "${testRoot}/control"}
+    if [ "$#" -eq 1 ] && [ -f "$control/reverse-read-file" ] &&
+       [ "$1" = "$(${pkgs.coreutils}/bin/cat "$control/reverse-read-file")" ]; then
+      ${pkgs.coreutils}/bin/cat "$1" || exit
+      rm "$control/reverse-read-file"
+      patch="''${1%/enabled}"
+      scenario=$(${pkgs.coreutils}/bin/cat "$control/scenario")
+      release=$(${pkgs.coreutils}/bin/cat "$control/reverse-read-release")
+      printf '%s\n' "$1" > "$control/reverse-read-observed"
+      case "$scenario" in
+        reverse-read-missing-*) rm "$patch/transition" ;;
+        reverse-read-unreadable-*)
+          printf '%s\n' "$patch/transition" > "$control/unreadable-state-file"
+          ;;
+        reverse-read-invalid-*) printf 'invalid\n' > "$patch/transition" ;;
+        *)
+          rm -rf "$patch"
+          case "$scenario" in
+            reverse-read-wrong-release-*) printf 'wrong-release\n' > "$control/uname" ;;
+            reverse-read-no-release-*) rm "$control/uname" ;;
+            *) printf '%s\n' "$release" > "$control/uname" ;;
+          esac
+          case "$scenario" in
+            reverse-read-file-*) printf 'unexpected\n' > "$patch" ;;
+            reverse-read-symlink-*) ln -s "$patch-missing" "$patch" ;;
+            reverse-read-inaccessible-root-*) chmod 000 "''${patch%/*}" ;;
+          esac
+          ;;
+      esac
+      exit 0
+    fi
+    if [ "$#" -eq 1 ] && [ -f "$control/unreadable-state-file" ] &&
+       [ "$1" = "$(${pkgs.coreutils}/bin/cat "$control/unreadable-state-file")" ]; then
+      exit 42
+    fi
+    exec ${pkgs.coreutils}/bin/cat "$@"
+  '';
+  stateReadCoreutils = pkgs.symlinkJoin {
+    name = "livepatch-synthetic-coreutils";
+    paths = [ pkgs.coreutils ];
+    postBuild = ''
+      rm "$out/bin/cat"
+      ln -s ${stateReadCat} "$out/bin/cat"
+    '';
+  };
 
   syntheticLivepatchTest = {
     catalog = fullCatalog;
@@ -742,7 +802,9 @@ let
   mkSpecialArgs =
     livepatchTest:
     {
-      inherit pkgs;
+      pkgs = pkgs // {
+        coreutils = stateReadCoreutils;
+      };
       utils = { };
     }
     // lib.optionalAttrs (livepatchTest != null) { inherit livepatchTest; };

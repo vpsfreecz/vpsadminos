@@ -1066,6 +1066,15 @@ let
         fi
 
         read_runtime_state || {
+          # Reverse completion can remove sysfs state between individual reads.
+          # Verify disappearance and the predecessor before the usual cleanup.
+          if [ -d ${escapeShellArg genericRuntime.livepatchRoot} ] && \
+             [ -r ${escapeShellArg genericRuntime.livepatchRoot} ] && \
+             [ -x ${escapeShellArg genericRuntime.livepatchRoot} ] && \
+             [ ! -e "$patch_dir" ] && [ ! -L "$patch_dir" ]; then
+            check_release "$rollback_release" "unload convergence" || return 1
+            break
+          fi
           report_state
           return 1
         }

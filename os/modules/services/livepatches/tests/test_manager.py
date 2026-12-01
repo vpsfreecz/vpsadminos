@@ -475,6 +475,92 @@ class StackManagerTest(unittest.TestCase):
         self.assertEqual("3", self.control_value("disable-order"))
         self.assertEqual("", self.control_value("rmmod-order"))
 
+    def assert_reverse_read_reached(self):
+        self.assertEqual(
+            str(self.patch_dir(3) / "enabled"),
+            self.control_value("reverse-read-observed"),
+        )
+        self.assertFalse((TEST_ROOT / "control/reverse-read-file").exists())
+        self.assertEqual("3", self.control_value("disable-order"))
+
+    def assert_reverse_cleanup_retained(self):
+        for ordinal in range(1, 4):
+            self.assertTrue(self.sys_module(ordinal).is_dir())
+            self.assertTrue(self.marker(ordinal).is_file())
+            self.assert_owned_link(ordinal)
+        self.assertEqual("", self.control_value("rmmod-order"))
+
+    def test_reverse_state_disappears_between_reads_then_cleans_up_in_order(self):
+        self.load_all()
+        self.set_scenario("reverse-read-remove-3")
+        self.run_manager("unload", "3")
+        self.assert_reverse_read_reached()
+        self.assert_prefix(2)
+        self.assertEqual("3", self.control_value("rmmod-order"))
+        self.set_scenario("reverse-stable")
+        self.run_manager("unload")
+        self.assert_prefix(0)
+        self.assertEqual("321", self.control_value("disable-order"))
+        self.assertEqual("321", self.control_value("rmmod-order"))
+
+    def test_reverse_read_disappearance_requires_expected_rollback_release(self):
+        cases = (
+            ("reverse-read-wrong-release-3", "does not match expected"),
+            ("reverse-read-no-release-3", "cannot read uname release"),
+        )
+        for scenario, diagnostic in cases:
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.load_all()
+                self.set_scenario(scenario)
+                result = self.run_manager("unload", "3", expected=1)
+                self.assert_reverse_read_reached()
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(self.patch_dir(3).exists())
+                self.assert_reverse_cleanup_retained()
+
+    def test_reverse_read_present_directory_errors_keep_recovery_state(self):
+        cases = (
+            ("reverse-read-missing-3", "missing state file"),
+            ("reverse-read-unreadable-3", "cannot read state file"),
+            ("reverse-read-invalid-3", "invalid boolean state"),
+        )
+        for scenario, diagnostic in cases:
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.load_all()
+                self.set_scenario(scenario)
+                result = self.run_manager("unload", "3", expected=1)
+                self.assert_reverse_read_reached()
+                self.assertIn(diagnostic, result.stderr)
+                self.assertTrue(self.patch_dir(3).is_dir())
+                self.assert_reverse_cleanup_retained()
+
+    def test_reverse_read_unexpected_path_is_not_directory_disappearance(self):
+        for scenario in ("reverse-read-file-3", "reverse-read-symlink-3"):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.load_all()
+                self.set_scenario(scenario)
+                self.run_manager("unload", "3", expected=1)
+                self.assert_reverse_read_reached()
+                self.assertFalse(self.patch_dir(3).is_dir())
+                self.assertTrue(
+                    self.patch_dir(3).is_file() or self.patch_dir(3).is_symlink()
+                )
+                self.assert_reverse_cleanup_retained()
+
+    def test_reverse_read_inaccessible_root_is_not_verified_disappearance(self):
+        self.load_all()
+        self.set_scenario("reverse-read-inaccessible-root-3")
+        livepatch_root = TEST_ROOT / "sys/kernel/livepatch"
+        try:
+            self.run_manager("unload", "3", expected=1)
+            self.assert_reverse_read_reached()
+            self.assert_reverse_cleanup_retained()
+        finally:
+            livepatch_root.chmod(0o755)
+
     def test_failed_removal_is_visible_and_resumable_by_exact_generation(self):
         self.load_all()
         self.set_scenario("rmmod-failure-3")
