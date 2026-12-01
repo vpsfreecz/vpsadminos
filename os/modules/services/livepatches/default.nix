@@ -487,16 +487,29 @@ let
     builtins.toJSON {
       schemaVersion = 1;
       nativeModDir = kernel.modDirVersion;
-      runtime = builtins.removeAttrs genericRuntime [
-        "date"
-        "disable"
-        "insmod"
-        "rmmod"
-        "uname"
-      ];
+      runtime =
+        (builtins.removeAttrs genericRuntime [
+          "date"
+          "disable"
+          "insmod"
+          "rmmod"
+          "uname"
+          "enable"
+        ])
+        // {
+          procRoot = genericRuntime.procRoot or "/proc";
+          receiptUid = if livepatchTest == null then 0 else -1;
+        };
       commands = {
         cat = [ "${pkgs.coreutils}/bin/cat" ];
         hash = [ "${pkgs.coreutils}/bin/sha256sum" ];
+        enable = [
+          (toString (
+            genericRuntime.enable or (pkgs.writeShellScript "livepatch-enable" ''
+              printf '1\n' > "$1"
+            '')
+          ))
+        ];
       }
       // builtins.listToAttrs (
         map
@@ -555,9 +568,19 @@ let
     exec ${pkgs.python3}/bin/python3 -I ${./live_patches.py} ${genericManagerConfig} "$@"
   '';
 
-  live-patches-util = pkgs.writeScriptBin "live-patches" (
-    genericLivePatchesContent
-    + optionalString (!genericBuildEnable && !buildEnable) ''
+  genericManagerCommand = pkgs.writeScriptBin "live-patches" genericLivePatchesContent;
+  live-patches-util =
+    if genericBuildEnable then
+      pkgs.runCommand "live-patches" { } ''
+        mkdir -p $out/bin $out/share/man/man8
+        ln -s ${genericManagerCommand}/bin/live-patches $out/bin/live-patches
+        ${pkgs.asciidoctor}/bin/asciidoctor -b manpage -D $out/share/man/man8 ${./live-patches.8.adoc}
+      ''
+    else
+      scalarLivePatchesUtil;
+
+  scalarLivePatchesUtil = pkgs.writeScriptBin "live-patches" (
+    optionalString (!genericBuildEnable && !buildEnable) ''
       echo Live Patching not enabled in machine config or no patches available
       exit 0
     ''
@@ -587,7 +610,7 @@ let
     else
       "${live-patches-util}/bin/live-patches";
   automaticLoad = phase: ''
-    if ! ${escapeShellArg activationManager} load; then
+    if ! ${escapeShellArg activationManager} load${optionalString cfg.autoApproveTaskPause " --yes"}; then
       echo "live-patches: automatic ${phase} activation failed; inspect live-patches status" >&2
     fi
   '';
@@ -600,6 +623,18 @@ in
       description = ''
         Add the live-patches utility and all configured livepatch modules to
         the system.
+      '';
+    };
+
+    services.live-patches.autoApproveTaskPause = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Approve pausing and resuming refreshed persistent blocker processes for
+        this automatic load invocation. Assistance continues until convergence
+        or interruption and can include processes that arrive later. Each pause
+        is bounded, but pauses can affect container workloads, deadlines and
+        application signal handlers.
       '';
     };
 

@@ -20,17 +20,28 @@ let
   uname = if test == null then "${pkgs.coreutils}/bin/uname" else test.uname;
   manager =
     if test == null then "${config.system.build.livePatchManager}/bin/live-patches" else test.manager;
-  expectedInventory = pkgs.writeText "livepatch-autoload-readiness-inventory" (
-    lib.concatMapStringsSep "\n" (
-      release:
-      let
-        module = configuredModules.${release};
-      in
-      "ordinal=${toString module.batch.releaseOrdinal} release=${release} "
-      + "module=${module.batch.moduleName} configured=yes present=yes enabled=1 "
-      + "transition=0 replace=0 state=active"
-    ) configuredReleases
-    + "\n"
+  expectedInventory = pkgs.writeText "livepatch-autoload-readiness-inventory.json" (
+    builtins.toJSON {
+      schemaVersion = 1;
+      kind = "status";
+      complete = true;
+      currentRelease = tipRelease;
+      expectedRelease = tipRelease;
+      errors = [ ];
+      modules = map (release: {
+        ordinal = configuredModules.${release}.batch.releaseOrdinal;
+        inherit release;
+        module = configuredModules.${release}.batch.moduleName;
+        canonicalModule = configuredModules.${release}.batch.moduleName;
+        acceptedVariant = "canonical";
+        configured = true;
+        present = true;
+        enabled = 1;
+        transition = 0;
+        replace = 0;
+        state = "active";
+      }) configuredReleases;
+    }
   );
   gate = pkgs.writeShellScript "livepatch-autoload-readiness-gate" ''
     set -euo pipefail
@@ -51,10 +62,10 @@ let
     [[ "$observed_release" == ${lib.escapeShellArg tipRelease} ]] ||
       fail "uname release $observed_release does not match ${tipRelease}"
 
-    inventory=$(${manager} status) ||
+    inventory=$(${manager} status --json) ||
       fail 'production manager inventory failed'
     printf '%s\n' "$inventory" > "$runtime/inventory.actual"
-    ${pkgs.diffutils}/bin/cmp -s ${expectedInventory} "$runtime/inventory.actual" ||
+    ${pkgs.jq}/bin/jq -e -s --slurpfile expected ${expectedInventory} 'length == 1 and .[0] == $expected[0]' "$runtime/inventory.actual" >/dev/null ||
       fail 'production manager inventory does not equal the configured stack'
 
     ${pkgs.coreutils}/bin/install ${lib.optionalString (test == null) "-o 0 -g 0"} \

@@ -1,0 +1,1681 @@
+"""Private proc fixtures and bounded pidfd tests. Signals target owned children only."""
+import contextlib
+import copy
+import ctypes
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("live_patches", sys.argv[1])
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+CONFIG = json.loads(Path(sys.argv[2]).read_bytes())
+sys.argv = sys.argv[:1]
+
+
+def stat_text(pid, start=100, state="S", parent=1, flags=0):
+    fields = [state, str(parent), "0", "0", "0", "0", str(flags)] + ["0"] * 12 + [str(start)]
+    return f"{pid} (fixture) " + " ".join(fields) + "\n"
+
+
+class FakeBatch:
+    name = "lp_fixture"
+    ordinal = 1
+    def __init__(self):
+        self.value = (1, 1, 0)
+        self.data = {"published": "6.12.113.1", "rollback": "6.12.113"}
+    def state(self):
+        return self.value
+    def converged(self, target):
+        return self.value == (target, 0, 0)
+    def check_pending_release(self, target):
+        pass
+    def observation(self):
+        return self
+    def identity(self):
+        pass
+    def verify_link(self):
+        pass
+
+
+class TaskTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        boot = self.root / "sys/kernel/random/boot_id"
+        boot.parent.mkdir(parents=True)
+        boot.write_text("11111111-1111-4111-8111-111111111111\n")
+        config = copy.deepcopy(CONFIG)
+        config["runtime"]["procRoot"] = str(self.root)
+        self.now = 0
+        self.manager = cli.Manager(config, clock=lambda: self.now, sleep=self.advance)
+        self.manager.uname = lambda: "6.12.113"
+        self.manager.excluded_pids = lambda: {1}
+        self.manager.approved = True
+        self.batch = FakeBatch()
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def group(self, pid=200, tids=(200, 201), state="S", tracer=0, flags=0, patch="0", start=100):
+        process = self.root / str(pid)
+        process.mkdir(exist_ok=True)
+        (process / "stat").write_text(stat_text(pid, start, state, flags=flags))
+        for tid in tids:
+            task = process / "task" / str(tid)
+            task.mkdir(parents=True, exist_ok=True)
+            (task / "stat").write_text(stat_text(tid, start + tid, state, flags=flags))
+            (task / "status").write_text(f"Name:\tfixture\\nname\nState:\t{state} (fixture)\nTgid:\t{pid}\nPid:\t{tid}\nTracerPid:\t{tracer}\nNSpid:\t{tid} 1\n")
+            for field, value in {"patch_state": patch, "wchan": "io_cqring_wait", "stack": "[<0>] io_cqring_wait\n", "cgroup": "0::/fixture/container"}.items():
+                (task / field).write_text(value + "\n")
+        return process
+
+    def sample(self, target=1):
+        sample = cli.collect_tasks(self.manager, self.batch, target)
+        self.addCleanup(sample.close)
+        return sample
+
+    def test_full_thread_dedup_and_escaped_bounded_output(self):
+        self.group()
+        sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({200}, set(sample.groups))
+        self.assertEqual({200, 201}, set(sample.groups[200].tasks))
+        self.assertEqual([200, 1], sample.model()["processes"][0]["threads"][0]["namespacePids"])
+        self.assertIn('fixture\\\\nname', sample.render())
+        self.assertIn("Pending patch state: 0", sample.render())
+        self.batch.value = (0, 1, 0)
+        for path in self.root.glob("200/task/*/patch_state"):
+            path.write_text("1\n")
+        self.assertTrue(self.sample(0).complete)
+        self.assertIn("Pending patch state: 1", self.sample(0).render())
+
+    def test_human_blocker_layout_and_json_are_independent(self):
+        self.group(200, (200,))
+        self.group(300, (300,))
+        sample = self.sample()
+        sample.groups[200].tasks[200]["comm"] = "first"
+        sample.groups[300].tasks[300]["comm"] = "second"
+        model = json.dumps(sample.model(), sort_keys=True)
+        self.assertEqual("""Module: lp_fixture
+Ordinal: 1
+Direction: forward
+Pending patch state: 0
+
+Field       Before scan  After scan
+Enabled     1            1
+Transition  1            1
+Replace     0            0
+Release     6.12.113     6.12.113
+
+TGID  TID  COMMAND  STATE        WCHAN
+ 200  200  first    S (fixture)  io_cqring_wait
+ 300  300  second   S (fixture)  io_cqring_wait
+
+TGID 200 start=100 TID 200 start=300 boot=11111111-1111-4111-8111-111111111111 patch-state=0
+  comm=first
+  state=S (fixture)
+  wchan=io_cqring_wait
+  cgroup=0::/fixture/container
+  namespacePids=[200, 1]
+  stack: [<0>] io_cqring_wait
+
+TGID 300 start=100 TID 300 start=400 boot=11111111-1111-4111-8111-111111111111 patch-state=0
+  comm=second
+  state=S (fixture)
+  wchan=io_cqring_wait
+  cgroup=0::/fixture/container
+  namespacePids=[300, 1]
+  stack: [<0>] io_cqring_wait
+
+Discovery:           finished
+Affected processes:  2
+Blocking threads:    2
+Truncated:           false
+Discovery is a changing snapshot; each action requires its own safety checks.""", sample.render(stream=io.StringIO()))
+        self.assertEqual(model, json.dumps(sample.model(), sort_keys=True))
+        sample.after = None
+        self.assertIn("Enabled     1            not observed", sample.render(stream=io.StringIO()))
+        self.assertIsNone(sample.model()["after"])
+
+    def test_malformed_missing_unreadable_bounds_and_racing_state_are_incomplete(self):
+        self.group()
+        path = self.root / "200/task/201/patch_state"
+        path.write_text("wrong\n")
+        self.assertFalse(self.sample().complete)
+        path.unlink()
+        self.assertFalse(self.sample().complete)
+        path.write_text("0\n")
+        (path.parent / "stack").write_text("frame\n" * 33)
+        self.assertFalse(self.sample().complete)
+        (path.parent / "stack").write_text("frame\n")
+        self.group(300, tuple(range(300, 333)))
+        self.assertFalse(self.sample().complete)
+        with mock.patch.object(self.manager, "global_state", side_effect=[("lp_fixture", 1, 1, 0, "x"), ("lp_fixture", 1, 0, 0, "y")]):
+            self.assertFalse(self.sample().complete)
+
+    def assisted(self, callback=None):
+        with mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate") as revalidate, \
+             mock.patch.object(cli.PauseGuardian, "pause", side_effect=callback) as pause:
+            result = self.manager.assist(self.batch, self.batch.value[0])
+            return result, pause.call_count, revalidate.call_count
+
+    def test_unrelated_process_churn_before_open_preserves_complete_blockers(self):
+        import shutil
+        for pid in (200, 210, 220):
+            self.group(pid, (pid,))
+        vanished = set(range(300, 340))
+        for pid in vanished:
+            self.group(pid, (pid,), patch="1")
+        real_open = cli.os.open
+        def opening(path, flags, *args, **kwargs):
+            name = Path(path).name
+            if flags & os.O_DIRECTORY and name.isdecimal() and int(name) in vanished:
+                vanished.remove(int(name))
+                shutil.rmtree(self.root / name)
+            return real_open(path, flags, *args, **kwargs)
+        with mock.patch.object(cli.os, "open", side_effect=opening):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({200, 210, 220}, set(sample.groups))
+        self.assertEqual(set(), vanished)
+
+    def test_slow_discovery_finishes_without_global_wall_clock_deadline(self):
+        self.group()
+        original = cli.proc_read
+        def reading(*args, **kwargs):
+            self.now += 1
+            return original(*args, **kwargs)
+        with mock.patch.object(cli, "proc_read", side_effect=reading):
+            sample = self.sample()
+        self.assertGreater(self.now, 5)
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertTrue(sample.global_valid)
+
+    def test_discovery_ignores_births_and_drops_exited_candidate_with_reused_name(self):
+        import shutil
+        self.group(200, (200, 201))
+        original = cli.proc_read
+        changed = False
+        def reading(fd, field, *args, **kwargs):
+            nonlocal changed
+            value = original(fd, field, *args, **kwargs)
+            if not changed and field == "patch_state" and os.readlink(f"/proc/self/fd/{fd}").endswith("/task/201"):
+                changed = True
+                shutil.rmtree(self.root / "200/task/201")
+                self.group(200, (201, 202), start=999)
+                (self.root / "200/stat").write_text(stat_text(200))
+            return value
+        with mock.patch.object(cli, "proc_read", side_effect=reading):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({200}, set(sample.groups[200].tasks))
+        self.assertEqual(1, sample.skipped["threads"])
+        self.assertEqual({200, 201, 202}, set(self.sample().groups[200].tasks))
+
+    def test_partial_unrelated_process_does_not_block_safe_candidate_assistance(self):
+        self.group()
+        process = self.group(300, (300,))
+        (process / "task/300/status").unlink()
+        sample = self.sample()
+        self.assertFalse(sample.complete)
+        self.assertTrue(sample.global_valid and sample.root_valid)
+        self.assertEqual({300}, sample.ineligible)
+        self.assertEqual({200}, set(sample.groups))
+        sample.close()
+        def complete(**_):
+            self.batch.value = (1, 0, 0)
+        self.assertEqual(True, self.assisted(complete)[0])
+
+    def test_discovery_hard_caps_refuse_assistance_despite_valid_candidates(self):
+        self.group()
+        self.group(300, (300,))
+        for limit in ("DISCOVERY_PROCESS_LIMIT", "DISCOVERY_THREAD_LIMIT", "BLOCKER_LIMIT"):
+            with self.subTest(limit=limit), mock.patch.object(cli, limit, 1):
+                sample = self.sample()
+                self.assertTrue(sample.truncated)
+                self.assertFalse(sample.complete)
+                self.assertTrue(sample.global_valid)
+                sample.close()
+                self.assertEqual((False, 0, 0), self.assisted())
+
+    def test_color_is_stream_local_optional_and_escapes_process_data(self):
+        import re
+        self.group(200, (200,))
+        sample = self.sample()
+        sample.groups[200].tasks[200]["comm"] = "hostile\x1b[31m\nname"
+        plain = sample.render(stream=io.StringIO())
+        tty = io.StringIO()
+        tty.isatty = lambda: True
+        strip = lambda text: re.sub(r"\x1b\[[0-9;]*m", "", text)
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=True), mock.patch.object(cli, "JSON_OUTPUT", False):
+            colored = sample.render(stream=tty)
+            self.assertIn("\x1b[1m", colored)
+            self.assertIn("\x1b[32m", colored)
+            self.assertEqual(plain, strip(colored))
+            self.assertIn("hostile\\u001b[31m\\nname", strip(colored))
+            for environment in ({"TERM": "dumb"}, {"TERM": ""}, {}, {"TERM": "xterm", "NO_COLOR": ""}):
+                with mock.patch.dict(os.environ, environment, clear=True):
+                    self.assertEqual(plain, sample.render(stream=tty))
+            with mock.patch.object(cli, "JSON_OUTPUT", True):
+                self.assertEqual(plain, sample.render(stream=tty))
+            self.assertEqual(plain, sample.render(stream=io.StringIO()))
+            sample.incomplete("fixture warning")
+            partial = sample.render(stream=tty)
+            self.assertIn("\x1b[33m", partial)
+            self.assertEqual(sample.render(stream=io.StringIO()), strip(partial))
+
+    def test_persistent_candidate_exit_drops_old_fd_without_adopting_reused_tid(self):
+        import shutil
+        process = self.group()
+        sample = self.sample()
+        group = sample.groups[200]
+        with mock.patch.object(group, "exited", return_value=False):
+            shutil.rmtree(process / "task/200")
+            self.group(200, (200,), start=999)
+            (process / "stat").write_text(stat_text(200))
+            self.assertTrue(group.revalidate(0))
+            self.assertEqual({201}, set(group.tasks))
+            shutil.rmtree(process / "task/201")
+            self.group(200, (201,), start=1999)
+            (process / "stat").write_text(stat_text(200))
+            self.assertFalse(group.revalidate(0))
+            self.assertEqual({}, group.tasks)
+
+    def test_selected_candidate_error_is_fatal_even_after_kernel_completion(self):
+        self.group()
+        def unreadable(*_):
+            self.batch.value = (1, 0, 0)
+            raise PermissionError(13, "fixture selected candidate")
+        with mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate", side_effect=unreadable), \
+             mock.patch.object(cli.PauseGuardian, "pause") as pause:
+            with self.assertRaisesRegex(cli.TaskActionFailure, "TGID 200"):
+                self.manager.assist(self.batch, 1)
+            pause.assert_not_called()
+        self.assertTrue(self.batch.converged(1))
+
+    def test_dynamic_sibling_observation_reads_new_identities_and_proves_exits(self):
+        import shutil
+        for change in ("birth", "exit", "reuse", "stopped", "traced", "missing"):
+            with self.subTest(change=change):
+                shutil.rmtree(self.root / "300", ignore_errors=True)
+                process = self.group(300, (300, 301), patch="1")
+                fd = os.open(process, os.O_RDONLY | os.O_DIRECTORY)
+                group = cli.TaskGroup(300, fd, cli.proc_stat(fd))
+                original = cli.os.listdir
+                calls = 0
+                def listing(directory):
+                    nonlocal calls
+                    if isinstance(directory, int) and os.readlink(f"/proc/self/fd/{directory}").endswith("300/task"):
+                        calls += 1
+                        if calls == 2:
+                            if change == "exit": shutil.rmtree(process / "task/301")
+                            elif change == "reuse":
+                                shutil.rmtree(process / "task/301")
+                                self.group(300, (301,), patch="1", start=999)
+                                (process / "stat").write_text(stat_text(300))
+                            else:
+                                self.group(300, (302,), patch="1", state="T" if change == "stopped" else "S", tracer=1 if change == "traced" else 0)
+                                if change == "missing": (process / "task/302/status").unlink()
+                    return original(directory)
+                try:
+                    with mock.patch.object(cli.os, "listdir", side_effect=listing), mock.patch.object(group, "exited", return_value=False):
+                        if change == "missing":
+                            with self.assertRaises(OSError): group.resumed()
+                        else:
+                            self.assertEqual(change not in ("stopped", "traced"), group.resumed())
+                finally:
+                    group.close()
+
+    def test_continuous_sibling_births_hit_local_bound_without_leaking_fds(self):
+        process = self.group(300, (300,), patch="1")
+        before = len(os.listdir("/proc/self/fd"))
+        fd = os.open(process, os.O_RDONLY | os.O_DIRECTORY)
+        group = cli.TaskGroup(300, fd, cli.proc_stat(fd))
+        original = cli.os.listdir
+        count = 0
+        def listing(directory):
+            nonlocal count
+            if isinstance(directory, int) and os.readlink(f"/proc/self/fd/{directory}").endswith("300/task"):
+                count += 1
+                self.group(300, (300 + count,), patch="1")
+            return original(directory)
+        try:
+            with mock.patch.object(cli.os, "listdir", side_effect=listing), mock.patch.object(cli, "LOCAL_THREAD_LIMIT", 8):
+                with self.assertRaisesRegex(cli.Refusal, "local admission limit"):
+                    group.thread_observation()
+        finally:
+            group.close()
+        self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+
+    def test_before_go_callback_rechecks_variant_and_persistent_group(self):
+        self.group()
+        def action(_guard, before_stop, **_):
+            self.assertTrue(before_stop())
+            self.assertTrue(before_stop())
+            self.batch.value = (1, 0, 0)
+        with mock.patch.object(self.manager, "batch", return_value=self.batch) as selected, \
+             mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate", return_value=True), \
+             mock.patch.object(cli.PauseGuardian, "pause", autospec=True, side_effect=action):
+            self.assertTrue(self.manager.assist(self.batch, 1))
+            self.assertEqual(2, selected.call_count)
+        self.batch.value = (1, 1, 0)
+        replacement = FakeBatch()
+        replacement.name = "lp_replacement"
+        def wrong(_guard, before_stop, **_):
+            before_stop()
+        with mock.patch.object(self.manager, "batch", return_value=replacement), \
+             mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate", return_value=True), \
+             mock.patch.object(cli.PauseGuardian, "pause", autospec=True, side_effect=wrong):
+            with self.assertRaisesRegex(cli.TaskActionFailure, "variant changed"):
+                self.manager.assist(self.batch, 1)
+
+    def test_partial_candidate_group_is_excluded_but_other_group_can_act(self):
+        self.group()
+        (self.root / "200/task/201/status").unlink()
+        self.group(300, (300,))
+        actions = []
+        def complete(**_):
+            actions.append(self.manager.active_guard.group.pid)
+            self.batch.value = (1, 0, 0)
+        self.assertTrue(self.assisted(complete)[0])
+        self.assertEqual([300], actions)
+
+    def test_global_variant_observation_failure_refuses_before_prompt(self):
+        self.group()
+        with mock.patch.object(self.batch, "observation", side_effect=cli.Refusal("fixture ambiguous variant", True)), \
+             mock.patch.object(self.manager, "consent") as prompt:
+            self.assertEqual((False, 0, 0), self.assisted())
+            prompt.assert_not_called()
+
+    def test_discovery_interrupt_closes_all_retained_descriptors(self):
+        self.group(200, (200,))
+        self.group(300, (300,))
+        original = cli.proc_read
+        before = len(os.listdir("/proc/self/fd"))
+        def reading(fd, field, *args, **kwargs):
+            if os.readlink(f"/proc/self/fd/{fd}").endswith("/300"):
+                raise cli.OperationInterrupted(signal.SIGINT)
+            return original(fd, field, *args, **kwargs)
+        with mock.patch.object(cli, "proc_read", side_effect=reading), self.assertRaises(cli.OperationInterrupted):
+            cli.collect_tasks(self.manager, self.batch, 1)
+        self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+
+    def test_guardian_stop_esrch_with_original_pidfd_exit_is_a_skip(self):
+        command_read, command_write = os.pipe()
+        ack_read, ack_write = os.pipe()
+        group = mock.Mock()
+        group.exited.side_effect = [False, True]
+        group.revalidate.return_value = True
+        group.pidfd = 999
+        guard = cli.PauseGuardian(group)
+        os.write(command_write, b"GO\n")
+        def gone(_fd, sig):
+            if sig == signal.SIGSTOP:
+                raise ProcessLookupError(3, "fixture original group exited")
+        try:
+            with mock.patch.object(guard, "send", side_effect=gone):
+                result = guard.guardian(command_read, ack_write, lambda: True, lambda: False)
+            self.assertEqual("SKIPPED", result["outcome"])
+            self.assertFalse(result["stopped"])
+            self.assertEqual("", result["error"])
+        finally:
+            for fd in (command_read, command_write, ack_read, ack_write):
+                os.close(fd)
+
+    def test_guardian_stop_esrch_without_exit_proof_keeps_refusal_and_cleanup(self):
+        for readiness in (False, PermissionError(13, "fixture pidfd readiness")):
+            with self.subTest(readiness=readiness):
+                command_read, command_write = os.pipe()
+                ack_read, ack_write = os.pipe()
+                group = mock.Mock()
+                group.exited.side_effect = [False, readiness, True]
+                group.revalidate.return_value = True
+                group.pidfd = 999
+                guard = cli.PauseGuardian(group)
+                os.write(command_write, b"GO\n")
+                calls = []
+                def gone(_fd, sig):
+                    calls.append(sig)
+                    if sig == signal.SIGSTOP:
+                        raise ProcessLookupError(3, "fixture unconfirmed exit")
+                try:
+                    with mock.patch.object(guard, "send", side_effect=gone):
+                        result = guard.guardian(command_read, ack_write, lambda: True, lambda: False)
+                    self.assertEqual("REFUSED", result["outcome"])
+                    self.assertTrue(result["error"])
+                    self.assertEqual([signal.SIGSTOP, signal.SIGCONT], calls)
+                finally:
+                    for fd in (command_read, command_write, ack_read, ack_write):
+                        os.close(fd)
+
+    def test_empty_exited_directory_and_live_missing_stat_are_distinct(self):
+        process = self.root / "300"
+        process.mkdir()
+        exited = self.sample()
+        self.assertTrue(exited.complete, exited.errors)
+        self.assertEqual(1, exited.skipped["processes"])
+        exited.close()
+        (process / "task").mkdir()
+        live = self.sample()
+        self.assertFalse(live.complete)
+        self.assertEqual(0, live.skipped["processes"])
+        self.assertIn(300, live.ineligible)
+
+    def descriptor_child(self, callback):
+        pid = os.fork()
+        if pid == 0:
+            try:
+                limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, limit[1]))
+                callback()
+            except BaseException:
+                import traceback
+                traceback.print_exc()
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        self.assertTrue(os.WIFEXITED(status), status)
+        self.assertEqual(0, os.WEXITSTATUS(status))
+
+    def test_many_noncandidate_threads_fit_low_descriptor_limit(self):
+        self.group(200, (200,))
+        def collect():
+            import shutil
+            before = len(os.listdir("/proc/self/fd"))
+            peaks = []
+            real_open = cli.os.open
+            for count in (16, 128):
+                self.group(300, tuple(range(300, 300 + count)), patch="1")
+                peak = before
+                def opening(*args, **kwargs):
+                    nonlocal peak
+                    fd = real_open(*args, **kwargs)
+                    peak = max(peak, len(os.listdir("/proc/self/fd")))
+                    return fd
+                for _ in range(3):
+                    with mock.patch.object(cli.os, "open", side_effect=opening):
+                        sample = self.sample()
+                    try:
+                        self.assertTrue(sample.complete, sample.errors)
+                        self.assertEqual({200}, set(sample.groups))
+                        self.assertEqual({200}, set(sample.groups[200].tasks))
+                    finally:
+                        sample.close()
+                    self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+                peaks.append(peak)
+                shutil.rmtree(self.root / "300")
+            self.assertEqual(peaks[0], peaks[1])
+            self.assertLessEqual(max(peaks), before + 8)
+        self.descriptor_child(collect)
+
+    def test_many_siblings_stop_resume_observation_fits_low_descriptor_limit(self):
+        process = self.group(300, tuple(range(300, 428)), patch="1")
+        def observe():
+            before = len(os.listdir("/proc/self/fd"))
+            fd = os.open(process, os.O_RDONLY | os.O_DIRECTORY)
+            group = cli.TaskGroup(300, fd, cli.proc_stat(fd))
+            try:
+                with mock.patch.object(group, "exited", return_value=False):
+                    self.assertEqual(128, len(group.thread_observation()))
+                    self.assertTrue(group.resumed())
+                    self.group(300, tuple(range(300, 428)), state="T", patch="1")
+                    self.assertTrue(group.stopped())
+                    self.assertFalse(group.resumed())
+                    self.group(300, (427,), patch="1")
+                    self.assertFalse(group.stopped())
+                    self.assertFalse(group.resumed())
+            finally:
+                group.close()
+            self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+        self.descriptor_child(observe)
+
+    def test_discovery_reads_noncandidates_once_and_refuses_live_bad_fields(self):
+        import shutil
+        for change in ("membership", "malformed", "permission", "live-field"):
+            with self.subTest(change=change):
+                shutil.rmtree(self.root / "200", ignore_errors=True)
+                process = self.group()
+                task = process / "task/201"
+                (task / "patch_state").write_text("1\n")
+                if change == "membership":
+                    (task / "status").write_text((task / "status").read_text().replace("Tgid:\t200", "Tgid:\t999"))
+                elif change == "malformed": (task / "stat").write_text("malformed\n")
+                elif change == "live-field": (task / "stat").unlink()
+                original = cli.os.open
+                opened = []
+                def opening(path, flags, *args, **kwargs):
+                    if str(path) == "201" and flags & os.O_DIRECTORY:
+                        opened.append(path)
+                        if change == "permission": raise PermissionError(13, "fixture initial open")
+                    return original(path, flags, *args, **kwargs)
+                before = len(os.listdir("/proc/self/fd"))
+                with mock.patch.object(cli.os, "open", side_effect=opening):
+                    sample = self.sample()
+                self.assertEqual(1, len(opened))
+                self.assertFalse(sample.complete, sample.errors)
+                self.assertIn(200, sample.ineligible)
+                sample.close()
+                self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+
+    def churn_after_patch_state(self, replacement=False, pending=False):
+        import shutil
+        self.group(patch="0")
+        tid = 200 if pending else 201
+        if not pending:
+            (self.root / "200/task/201/patch_state").write_text("1\n")
+        real_read = cli.proc_read
+        changed = False
+        def reading(fd, field, *args, **kwargs):
+            nonlocal changed
+            value = real_read(fd, field, *args, **kwargs)
+            if not changed and field == "patch_state" and os.readlink(f"/proc/self/fd/{fd}").endswith(f"/task/{tid}"):
+                changed = True
+                shutil.rmtree(self.root / f"200/task/{tid}")
+                if replacement:
+                    self.group(200, (tid,), patch="1", start=999)
+                    (self.root / "200/stat").write_text(stat_text(200))
+            return value
+        with mock.patch.object(cli, "proc_read", side_effect=reading):
+            return self.sample()
+
+    def test_proven_nonblocking_sibling_exit_may_be_skipped(self):
+        sample = self.churn_after_patch_state()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({200}, set(sample.groups[200].tasks))
+
+    def test_exited_potential_blocker_is_dropped_before_retention(self):
+        sample = self.churn_after_patch_state(pending=True)
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual(1, sample.skipped["threads"])
+
+    def test_disappeared_noncandidate_replacement_is_a_distinct_later_observation(self):
+        sample = self.churn_after_patch_state(replacement=True)
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual(1, sample.skipped["threads"])
+
+    def test_exited_retained_blocker_is_dropped_from_discovery(self):
+        import shutil
+        self.group()
+        (self.root / "200/task/201/patch_state").write_text("1\n")
+        real_read = cli.proc_read
+        changed = False
+        def reading(fd, field, *args, **kwargs):
+            nonlocal changed
+            value = real_read(fd, field, *args, **kwargs)
+            if not changed and field == "patch_state" and os.readlink(f"/proc/self/fd/{fd}").endswith('/task/201'):
+                changed = True
+                shutil.rmtree(self.root / "200/task/200")
+            return value
+        with mock.patch.object(cli, "proc_read", side_effect=reading):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({}, sample.groups)
+        self.assertEqual(1, sample.skipped["threads"])
+
+    def test_permission_error_on_noncandidate_is_still_incomplete(self):
+        self.group(patch="1")
+        real_read = cli.proc_read
+        def reading(fd, field, *args, **kwargs):
+            if field == "status":
+                raise PermissionError(13, "fixture denied")
+            return real_read(fd, field, *args, **kwargs)
+        with mock.patch.object(cli, "proc_read", side_effect=reading):
+            self.assertFalse(self.sample().complete)
+
+    def test_fresh_samples_spacing_dedup_and_early_completion(self):
+        self.group()
+        self.group(300, (300,))
+        def complete(**_):
+            self.batch.value = (1, 0, 0)
+        result, calls, checks = self.assisted(complete)
+        self.assertTrue(result)
+        self.assertEqual(15, self.now)
+        self.assertEqual(1, calls)
+        self.assertEqual(1, checks)
+
+    def test_no_signals_on_normal_completion_empty_or_incomplete_samples(self):
+        self.batch.value = (1, 0, 0)
+        self.assertEqual((True, 0, 0), self.assisted())
+        self.batch.value = (1, 1, 0)
+        def finish(seconds):
+            self.advance(seconds)
+            if self.now >= 15:
+                self.batch.value = (1, 0, 0)
+        self.manager.sleep = finish
+        self.assertEqual((True, 0, 0), self.assisted())
+        self.batch.value = (1, 1, 0)
+        self.manager.consent_granted = False
+        self.manager.sleep = self.advance
+        self.group()
+        (self.root / "200/task/201/patch_state").unlink()
+        self.assertEqual((False, 0, 0), self.assisted())
+
+    def test_new_reused_nonpersistent_threads_are_not_actioned_in_first_round(self):
+        self.group()
+        def reuse(seconds):
+            self.advance(seconds)
+            if self.now == 1:
+                (self.root / "200/stat").write_text(stat_text(200, 999))
+                self.group(300, (300,))
+            if self.now >= 16:
+                self.batch.value = (1, 0, 0)
+        self.manager.sleep = reuse
+        self.assertEqual((True, 0, 0), self.assisted())
+
+    def test_critical_stopped_traced_ptraced_kernel_groups_refuse(self):
+        for pid, state, tracer, flags in ((1, "S", 0, 0), (200, "T", 0, 0), (200, "t", 0, 0), (200, "S", 2, 0), (200, "S", 0, 0x200000)):
+            with self.subTest(pid=pid, state=state, tracer=tracer, flags=flags):
+                self.manager.consent_granted = False
+                path = self.group(pid, (pid,), state, tracer, flags)
+                with mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+                     mock.patch.object(cli.PauseGuardian, "pause") as pause:
+                    with self.assertRaises(cli.TaskActionFailure):
+                        self.manager.assist(self.batch, 1)
+                    pause.assert_not_called()
+                import shutil
+                shutil.rmtree(path)
+
+    def test_consent_exact_yes_no_eof_slow_prompt_and_no_tty(self):
+        self.manager.approved = False
+        with mock.patch.object(sys, "stdin", io.StringIO("yes\n")):
+            self.assertFalse(self.manager.consent(self.batch, 1))
+        for value, expected in (("y\n", True), ("YES\n", True), ("no\n", False), ("", False)):
+            stream = io.StringIO(value)
+            stream.isatty = lambda: True
+            with mock.patch.object(sys, "stdin", stream), mock.patch.object(cli.select, "select", return_value=([stream], [], [])):
+                self.assertEqual(expected, self.manager.consent(self.batch, 1))
+        stream = io.StringIO("yes\n")
+        stream.isatty = lambda: True
+        waits = 0
+        def delayed(*_):
+            nonlocal waits
+            waits += 1
+            self.advance(40)
+            return ([stream], [], []) if waits == 4 else ([], [], [])
+        with mock.patch.object(sys, "stdin", stream), mock.patch.object(cli.select, "select", side_effect=delayed):
+            self.assertTrue(self.manager.consent(self.batch, 1))
+        self.assertGreater(self.now, 60)
+        self.manager.approved = True
+        self.assertTrue(self.manager.consent(self.batch, 1))
+
+    def test_delayed_approval_discards_overview_and_refreshes_new_processes(self):
+        import shutil
+        self.group()
+        def approve(*_):
+            shutil.rmtree(self.root / "200")
+            self.group(300, (300,))
+            self.advance(120)
+            return True
+        self.manager.consent = approve
+        actions = []
+        def complete(guard, **_):
+            actions.append(guard.group.pid)
+            self.batch.value = (1, 0, 0)
+        with mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate"), mock.patch.object(cli.PauseGuardian, "pause", autospec=True, side_effect=complete):
+            self.assertTrue(self.manager.assist(self.batch, 1))
+        self.assertEqual([300], actions)
+        self.assertEqual(135, self.now)
+
+    def test_verified_tid_open_exit_and_final_noncandidate_subtraction(self):
+        import shutil
+        self.group()
+        (self.root / "200/task/201/patch_state").write_text("1\n")
+        real_open = cli.os.open
+        def opening(path, flags, *args, **kwargs):
+            if str(path) == "201" and flags & os.O_DIRECTORY:
+                shutil.rmtree(self.root / "200/task/201")
+            return real_open(path, flags, *args, **kwargs)
+        before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(cli.os, "open", side_effect=opening):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual({"processes": 0, "threads": 1}, sample.model()["skippedExits"])
+        sample.close()
+        self.assertEqual(before, len(os.listdir("/proc/self/fd")))
+        self.group(200, (201,), patch="1")
+        real_list = cli.os.listdir
+        def listing(fd):
+            if isinstance(fd, int) and os.readlink(f"/proc/self/fd/{fd}").endswith("200/task"):
+                listing.count += 1
+                if listing.count == 2:
+                    shutil.rmtree(self.root / "200/task/201")
+            return real_list(fd)
+        listing.count = 0
+        with mock.patch.object(cli.os, "listdir", side_effect=listing):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual(0, sample.skipped["threads"])
+        self.assertEqual({200}, set(sample.groups[200].tasks))
+
+    def test_held_process_exit_is_benign_but_live_missing_fields_are_not(self):
+        import shutil
+        self.group(300, (300,), patch="1")
+        real_stat = cli.proc_stat
+        def reading(fd):
+            if os.readlink(f"/proc/self/fd/{fd}").endswith("/300"):
+                shutil.rmtree(self.root / "300")
+            return real_stat(fd)
+        with mock.patch.object(cli, "proc_stat", side_effect=reading):
+            sample = self.sample()
+        self.assertTrue(sample.complete, sample.errors)
+        self.assertEqual(1, sample.skipped["processes"])
+        for field in ("patch_state", "stat", "status"):
+            with self.subTest(field=field):
+                path = self.group(300, (300,), patch="1") / "task/300" / field
+                path.unlink()
+                self.assertFalse(self.sample().complete)
+                shutil.rmtree(self.root / "300")
+
+    def test_discovery_does_not_repeat_a_census_to_chase_births(self):
+        import shutil
+        for reappears in (False, True):
+            with self.subTest(reappears=reappears):
+                shutil.rmtree(self.root / "200", ignore_errors=True)
+                self.group()
+                (self.root / "200/task/201/patch_state").write_text("1\n")
+                real_list = cli.os.listdir
+                def listing(fd):
+                    if isinstance(fd, int) and os.readlink(f"/proc/self/fd/{fd}").endswith("200/task"):
+                        listing.count += 1
+                        if listing.count == 2:
+                            self.group(200, (201 if reappears else 202,), patch="1", start=999)
+                    return real_list(fd)
+                listing.count = 0
+                real_open = cli.os.open
+                def opening(path, flags, *args, **kwargs):
+                    if reappears and str(path) == "201" and flags & os.O_DIRECTORY:
+                        shutil.rmtree(self.root / "200/task/201")
+                    return real_open(path, flags, *args, **kwargs)
+                with mock.patch.object(cli.os, "listdir", side_effect=listing), mock.patch.object(cli.os, "open", side_effect=opening):
+                    self.assertTrue(self.sample().complete)
+
+    def test_json_bound_removes_whole_records_and_preserves_valid_document(self):
+        self.group()
+        sample = self.sample()
+        for task in sample.groups[200].tasks.values():
+            task["stack"] = ["\x01" * 16384] * 32
+        sample.bound()
+        data = json.loads(json.dumps(sample.model()))
+        self.assertFalse(data["complete"])
+        self.assertTrue(data["truncated"])
+        self.assertLessEqual(len(json.dumps(data).encode()), 65536)
+        self.assertNotIn("fd", json.dumps(data))
+
+    def test_phase_progress_is_tty_only_stderr_and_not_clock_driven(self):
+        import errno
+        def run(step):
+            master, slave = os.openpty()
+            output = io.StringIO()
+            try:
+                with os.fdopen(slave, "w", buffering=1) as terminal, contextlib.redirect_stderr(terminal), contextlib.redirect_stdout(output):
+                    self.manager.progress("admission fixture")
+                    self.manager.sleep = lambda seconds: self.advance(seconds * step)
+                    self.manager.space_samples(self.batch, 1)
+                    sample = self.manager.snapshot(self.batch, 1, "sample 2")
+                    sample.close()
+                    self.advance(1000)  # Clock changes alone produce no output.
+                chunks = []
+                while True:
+                    try:
+                        chunks.append(os.read(master, 8192))
+                        if not chunks[-1]:
+                            break
+                    except OSError as error:
+                        if error.errno == errno.EIO:
+                            break
+                        raise
+                return b"".join(chunks).decode().replace("\r\n", "\n"), output.getvalue()
+            finally:
+                os.close(master)
+        fast, stdout = run(20)
+        self.now = 0
+        slow, other_stdout = run(1)
+        self.assertEqual(fast, slow)
+        self.assertEqual("", stdout + other_stdout)
+        self.assertEqual(4, len(fast.splitlines()))
+        self.assertIn("waiting 15 seconds before blocker sample 2", fast)
+        self.assertNotIn("\x1b", fast)
+        redirected = io.StringIO()
+        with contextlib.redirect_stderr(redirected):
+            self.manager.progress("must be omitted")
+            self.manager.approved = True
+            self.assertTrue(self.manager.consent(self.batch, 1))
+        self.assertNotIn("must be omitted", redirected.getvalue())
+        self.assertIn("--yes approves", redirected.getvalue())
+
+    def test_interrupt_in_sampling_or_prompt_starts_no_action(self):
+        self.group()
+        previous = signal.signal(signal.SIGINT, lambda signum, _: (_ for _ in ()).throw(cli.OperationInterrupted(signum)))
+        try:
+            for phase in ("sampling", "prompt"):
+                self.manager.consent_granted = False
+                def interrupt(*_):
+                    os.kill(os.getpid(), signal.SIGINT)
+                with mock.patch.object(cli.PauseGuardian, "pause") as pause:
+                    if phase == "sampling":
+                        with mock.patch.object(self.manager, "snapshot", side_effect=interrupt), self.assertRaises(cli.OperationInterrupted):
+                            self.manager.assist(self.batch, 1)
+                    else:
+                        with mock.patch.object(self.manager, "consent", side_effect=interrupt), self.assertRaises(cli.OperationInterrupted):
+                            self.manager.assist(self.batch, 1)
+                    pause.assert_not_called()
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_benign_churn_is_complete_in_overview_and_both_fresh_samples(self):
+        import shutil
+        self.group()
+        original_collect, original_open = cli.collect_tasks, cli.os.open
+        counts = []
+        def collecting(*args):
+            self.group(300, (300,), patch="1")
+            sample = original_collect(*args)
+            counts.append((sample.complete, sample.skipped["processes"]))
+            return sample
+        def opening(path, flags, *args, **kwargs):
+            if str(path) == "300" and flags & os.O_DIRECTORY:
+                shutil.rmtree(self.root / "300")
+            return original_open(path, flags, *args, **kwargs)
+        def done(**_):
+            self.batch.value = (1, 0, 0)
+        with mock.patch.object(cli, "collect_tasks", side_effect=collecting), mock.patch.object(cli.os, "open", side_effect=opening):
+            self.assertEqual(True, self.assisted(done)[0])
+        self.assertEqual([(True, 1)] * 3, counts)
+
+    def test_inventory_enumeration_error_emits_partial_schema_instead_of_escaping(self):
+        for key in ("livepatchRoot", "sysModuleRoot", "appliedDir", "modulesRoot"):
+            path = self.root / key
+            path.mkdir()
+            self.manager.runtime[key] = str(path)
+        original = Path.iterdir
+        def enumerate_path(path):
+            if str(path) == self.manager.runtime["livepatchRoot"]:
+                raise PermissionError(13, "fixture denied")
+            return original(path)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.object(Path, "iterdir", enumerate_path):
+            self.assertEqual(1, self.manager.inventory(True))
+        data = json.loads(output.getvalue())
+        self.assertEqual([1, "status", False], [data[key] for key in ("schemaVersion", "kind", "complete")])
+        self.assertEqual(3, len(data["modules"]))
+        self.assertTrue(any("fixture denied" in error for error in data["errors"]))
+
+    def test_unattempted_final_observation_is_null_and_before_survives_boot_failure(self):
+        self.group()
+        with mock.patch.object(self.manager, "boot_id", side_effect=cli.Refusal("fixture boot unreadable", True)):
+            sample = self.sample()
+        self.assertFalse(sample.complete)
+        self.assertEqual(self.batch.value, tuple(sample.model()["before"][k] for k in ("enabled", "transition", "replace")))
+        self.assertIsNone(sample.model()["after"])
+
+    def test_later_inventory_row_io_failure_retains_first_row(self):
+        output = io.StringIO()
+        original = self.manager.batch
+        def batch(ordinal):
+            if ordinal == 2:
+                raise PermissionError(13, "fixture later row")
+            return original(ordinal)
+        with mock.patch.object(self.manager, "batch", side_effect=batch), contextlib.redirect_stdout(output):
+            self.assertEqual(1, self.manager.inventory(True))
+        data = json.loads(output.getvalue())
+        self.assertEqual([1, 3], [row["ordinal"] for row in data["modules"]])
+        self.assertIsNone(data["expectedRelease"])
+        self.assertTrue(any("ordinal 2" in error for error in data["errors"]))
+
+    def test_complete_resume_predicate_rejects_mixed_traced_empty_and_racing_threads(self):
+        import shutil
+        process = self.group()
+        fd = os.open(process, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        group = cli.TaskGroup(200, fd, cli.proc_stat(fd))
+        self.addCleanup(group.close)
+        with mock.patch.object(group, "exited", return_value=False):
+            self.assertTrue(group.resumed())
+            with self.assertRaises(cli.Refusal): group.resumed(deadline=0)
+            for state in ("T", "t"):
+                self.group(200, (201,), state=state)
+                self.assertFalse(group.resumed())
+            self.group(200, (201,), tracer=42)
+            self.assertFalse(group.resumed())
+            self.group(200, (201,))
+            path = process / "task/201/status"
+            path.write_text("malformed\n")
+            with self.assertRaises(cli.Refusal): group.resumed()
+            self.group(200, (201,))
+            (process / "task/201/stat").unlink()
+            with self.assertRaises(OSError): group.resumed()
+            self.group(200, (201,))
+            original = cli.proc_stat
+            def replaced(directory):
+                value = original(directory)
+                if value["pid"] == 201:
+                    replaced.calls += 1
+                    if replaced.calls == 2: value["start"] += 1
+                return value
+            replaced.calls = 0
+            with mock.patch.object(cli, "proc_stat", side_effect=replaced), self.assertRaises(cli.Refusal): group.resumed()
+            with mock.patch.object(cli, "proc_status", side_effect=PermissionError("denied sibling")), self.assertRaises(PermissionError):
+                group.resumed()
+            original_list = cli.os.listdir
+            def membership(directory):
+                names = original_list(directory)
+                membership.calls += 1
+                return names + ["999"] if membership.calls == 2 else names
+            membership.calls = 0
+            with mock.patch.object(cli.os, "listdir", side_effect=membership):
+                self.assertTrue(group.resumed())  # A transient birth/exit is covered by its own open attempt.
+            shutil.rmtree(process / "task")
+            (process / "task").mkdir()
+            with self.assertRaises(cli.Refusal): group.resumed()
+        with mock.patch.object(group, "exited", return_value=True):
+            self.assertTrue(group.resumed())  # Exit proof bypasses no numeric lookup.
+
+    def test_before_after_records_are_independent_on_failures_and_changed_final_state(self):
+        self.group()
+        before = self.manager.global_state(self.batch)
+        with mock.patch.object(self.manager, "global_state", side_effect=[before, PermissionError("final read")]):
+            sample = self.sample()
+        self.assertFalse(sample.complete)
+        self.assertIsNone(sample.model()["after"])
+        self.assertEqual(1, len(sample.model()["processes"]))
+        changed = (self.batch.name, 1, 0, 0, "6.12.113.1")
+        with mock.patch.object(self.manager, "global_state", side_effect=[before, changed]):
+            sample = self.sample()
+        self.assertFalse(sample.complete)
+        self.assertEqual(0, sample.model()["after"]["transition"])
+        with mock.patch.object(cli.os, "open", side_effect=PermissionError("proc root")):
+            sample = self.sample()
+        self.assertIsNotNone(sample.model()["before"])
+        self.assertIsNotNone(sample.model()["after"])
+        self.assertFalse(sample.root_valid)
+        self.assertFalse(sample.complete)
+
+    def test_partial_json_unknown_marker_and_uname_io_boundaries(self):
+        for key in ("livepatchRoot", "sysModuleRoot", "appliedDir", "modulesRoot"):
+            path = self.root / key
+            path.mkdir()
+            self.manager.runtime[key] = str(path)
+        unknown = Path(self.manager.runtime["livepatchRoot"]) / "unknown"
+        unknown.mkdir()
+        marker = Path(self.manager.runtime["appliedDir"]) / "other.applied-at"
+        marker.write_text("fixture")
+        module = Path(self.manager.runtime["sysModuleRoot"]) / "other"
+        module.mkdir()
+        original = Path.is_dir
+        for failed in (unknown, module):
+            output = io.StringIO()
+            def is_dir(path):
+                if path == failed: raise PermissionError("fixture row IO")
+                return original(path)
+            original_boolean = self.manager.boolean
+            def boolean(path):
+                if failed == unknown and path.parent == unknown: raise PermissionError("fixture row IO")
+                return original_boolean(path)
+            with mock.patch.object(Path, "is_dir", is_dir), mock.patch.object(self.manager, "boolean", side_effect=boolean), contextlib.redirect_stdout(output):
+                self.assertEqual(1, self.manager.inventory(True))
+            data = json.loads(output.getvalue())
+            self.assertFalse(data["complete"])
+            self.assertIsNone(data["expectedRelease"])
+            self.assertEqual([1, 2, 3], [row["ordinal"] for row in data["modules"] if row["configured"]])
+            self.assertTrue(any("inventory collection" in error for error in data["errors"]))
+        output = io.StringIO()
+        with mock.patch.object(self.manager, "uname", side_effect=PermissionError("uname IO")), contextlib.redirect_stdout(output):
+            self.assertEqual(1, self.manager.inventory(True))
+        self.assertIsNone(json.loads(output.getvalue())["currentRelease"])
+
+    def test_blockers_json_preserves_before_on_boot_failure_and_reads_after_separately(self):
+        self.group()
+        self.batch.patch = self.root / "patch"
+        self.batch.patch.mkdir()
+        output = io.StringIO()
+        with mock.patch.object(self.manager, "batch", return_value=self.batch), \
+             mock.patch.object(self.manager, "boot_id", side_effect=cli.Refusal("boot read", True)), contextlib.redirect_stdout(output):
+            self.assertEqual(2, self.manager.blockers(1, True))
+        data = json.loads(output.getvalue())
+        self.assertEqual(1, data["before"]["transition"])
+        self.assertIsNone(data["after"])
+        self.batch.value = (1, 0, 0)
+        output = io.StringIO()
+        before = self.manager.global_state(self.batch)
+        with mock.patch.object(self.manager, "batch", return_value=self.batch), \
+             mock.patch.object(self.manager, "global_state", side_effect=[before, before]) as states, \
+             mock.patch.object(cli, "collect_tasks", side_effect=AssertionError("no proc scan allowed")), contextlib.redirect_stdout(output):
+            self.assertEqual(0, self.manager.blockers(1, True))
+        data = json.loads(output.getvalue())
+        self.assertEqual(2, states.call_count)
+        self.assertEqual(data["before"], data["after"])
+        self.assertFalse(data["transitioning"])
+        self.assertEqual([], data["processes"])
+
+    def test_no_transition_after_read_reports_a_new_observed_transition(self):
+        self.batch.patch = self.root / "absent-patch"
+        output = io.StringIO()
+        original = cli.present
+        calls = 0
+        def presence(path):
+            nonlocal calls
+            if path == self.batch.patch:
+                calls += 1
+                return calls > 1
+            return original(path)
+        with mock.patch.object(self.manager, "batch", return_value=self.batch), \
+             mock.patch.object(cli, "present", side_effect=presence), contextlib.redirect_stdout(output):
+            self.assertEqual(2, self.manager.blockers(1, True))
+        data = json.loads(output.getvalue())
+        self.assertEqual(0, data["before"]["transition"])
+        self.assertEqual(1, data["after"]["transition"])
+        self.assertFalse(data["complete"])
+
+    def test_action_failure_stops_even_when_kernel_converges(self):
+        self.group()
+        def failed(**_):
+            self.batch.value = (1, 0, 0)
+            raise cli.Refusal("fixture guardian failure")
+        with self.assertRaises(cli.TaskActionFailure):
+            self.assisted(failed)
+
+    def test_late_completion_at_final_wait_boundary_skips_more_actions(self):
+        batch = object.__new__(cli.Batch)
+        batch.manager = mock.Mock()
+        batch.report = mock.Mock()
+        batch.wait_window = mock.Mock(return_value=False)
+        batch.converged = mock.Mock(return_value=True)
+        batch.manager.assist.return_value = False
+        batch.wait(1)
+        batch.manager.diagnose.assert_not_called()
+        batch.manager.assist.assert_called_once_with(batch, 1)
+
+    def test_five_fresh_rounds_repeat_persistent_and_include_new_identities(self):
+        self.group()
+        actions = []
+        def action(guard, **_):
+            actions.append((guard.group.pid, self.now))
+            if len(actions) == 1:
+                self.group(300, (300,))
+            if self.now >= 75:
+                self.batch.value = (1, 0, 0)
+        output = io.StringIO()
+        with mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+             mock.patch.object(cli.TaskGroup, "revalidate"), mock.patch.object(cli.PauseGuardian, "pause", autospec=True, side_effect=action), \
+             contextlib.redirect_stderr(output):
+            self.assertTrue(self.manager.assist(self.batch, 1))
+        self.assertEqual([15, 30, 45, 60, 75], [when for pid, when in actions if pid == 200])
+        self.assertEqual([30, 45, 60], [when for pid, when in actions if pid == 300])
+        self.assertIn("assistance round 5", output.getvalue())
+        self.assertIn("tgid=200, start=100, pause count=5", output.getvalue())
+        self.assertIn("current processes=2, current threads=3, eligible processes=2, new processes=1", output.getvalue())
+
+    def test_direction_change_after_consent_refuses_before_action(self):
+        self.group()
+        def consent(*_):
+            self.batch.value = (0, 1, 0)
+            return True
+        self.manager.consent = consent
+        self.assertEqual((False, 0, 0), self.assisted())
+
+
+class NativePidfdTest(unittest.TestCase):
+    def setUp(self):
+        # Only disposable children created here are ever signaled.
+        self.child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(20)"])
+        self.addCleanup(self.stop_child)
+        directory = os.open(f"/proc/{self.child.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.group = cli.TaskGroup(self.child.pid, directory, cli.proc_stat(directory))
+        self.group.bind()
+        self.addCleanup(self.group.close)
+
+    def stop_child(self):
+        if self.child.poll() is None:
+            fd = os.pidfd_open(self.child.pid, 0)
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGCONT, None, 0)
+            finally:
+                os.close(fd)
+            self.child.terminate()
+        self.child.wait(timeout=3)
+
+    def wait_stopped(self):
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            if self.group.stopped():
+                return
+            time.sleep(0.01)
+        self.fail("owned child did not stop")
+
+    def test_real_pidfd_stop_cont_and_exit_identity(self):
+        cli.PauseGuardian(self.group).pause()
+        self.assertFalse(self.group.stopped())
+        self.child.terminate()
+        self.child.wait(timeout=3)
+        self.assertTrue(self.group.exited())
+        self.assertFalse(self.group.revalidate())  # The original pidfd proves an exited group is a skip.
+
+    def test_last_boundary_convergence_disarms_guardian_without_signal(self):
+        original = cli.PauseGuardian.send
+        with mock.patch.object(cli.PauseGuardian, "send", wraps=original) as send:
+            outcome = cli.PauseGuardian(self.group).pause(before_stop=lambda: False)
+        self.assertIn("skipped", outcome)
+        self.assertEqual(0, send.call_count)
+        self.assertFalse(self.group.stopped())
+
+    def test_action_observation_budget_starts_at_stop(self):
+        start = time.monotonic()
+        guard = cli.PauseGuardian(self.group, bound=0.1)
+        with mock.patch.object(self.group, "stopped", return_value=False):
+            guard.pause()
+        self.assertGreaterEqual(time.monotonic() - start, 0.1)
+        self.assertFalse(self.group.stopped())
+
+    def test_guardian_crash_joins_before_original_pidfd_fallback(self):
+        original = cli.PauseGuardian.send
+        parent = os.getpid()
+        guard = cli.PauseGuardian(self.group)
+        def crash(fd, sig):
+            if os.getpid() == parent:
+                self.assertIsNone(guard.pid, "fallback occurred before child join")
+                self.assertEqual(signal.SIGCONT, sig)
+            original(fd, sig)
+            if os.getpid() != parent and sig == signal.SIGSTOP:
+                os._exit(3)  # Deliberate owned guardian failure, no cleanup code.
+        with mock.patch.object(cli.PauseGuardian, "send", side_effect=crash), self.assertRaises(cli.TaskActionFailure):
+            guard.pause()
+        self.assertIsNone(guard.pid)
+        self.assertFalse(self.group.stopped())
+
+    def test_stop_failure_and_interrupt_always_join_guardian(self):
+        original = cli.PauseGuardian.send
+        def fail_stop(fd, sig):
+            if sig == signal.SIGSTOP:
+                raise PermissionError("fixture STOP refusal")
+            return original(fd, sig)
+        with mock.patch.object(cli.PauseGuardian, "send", side_effect=fail_stop), self.assertRaises(cli.TaskActionFailure):
+            cli.PauseGuardian(self.group).pause()
+        self.assertFalse(self.group.stopped())
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            def handler(_signum, _frame):
+                raise InterruptedError(f"fixture signal {sig}")
+            controller = os.getpid()
+            def interrupted():
+                os.kill(controller, sig)  # Only this disposable controller.
+            previous = signal.signal(sig, handler)
+            try:
+                with mock.patch.object(self.group, "stopped", return_value=False), self.assertRaises(InterruptedError):
+                    cli.PauseGuardian(self.group).pause(progressed=interrupted)
+            finally:
+                signal.signal(sig, previous)
+            self.assertFalse(self.group.stopped())
+
+    def test_unacknowledged_stop_and_cont_failure_keep_cleanup_bounded(self):
+        with mock.patch.object(self.group, "stopped", return_value=False):
+            outcome = cli.PauseGuardian(self.group, bound=0.2).pause()
+        self.assertIn("stop-acknowledged=false", outcome)
+        self.assertFalse(self.group.stopped())
+        original = cli.PauseGuardian.send
+        def fail_cont(fd, sig):
+            if sig == signal.SIGCONT:
+                raise PermissionError("fixture CONT failure")
+            return original(fd, sig)
+        try:
+            with mock.patch.object(cli.PauseGuardian, "send", side_effect=fail_cont), self.assertRaises((cli.Refusal, PermissionError)):
+                cli.PauseGuardian(self.group, bound=0.2).pause()
+        finally:
+            original(self.group.pidfd, signal.SIGCONT)
+        deadline = time.monotonic() + 1
+        while self.group.stopped() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertFalse(self.group.stopped())
+
+    def test_natural_owned_exit_has_original_descriptor_proof(self):
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        parent = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        directory = os.open(str(child.pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            child.stdin.close()
+            self.assertEqual(0, child.wait(timeout=3))
+            self.assertTrue(cli.descriptor_exited(directory))
+        finally:
+            os.close(directory)
+            os.close(parent)
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=3)
+
+    def test_native_ctrl_c_pre_stop_observation_and_repeated_cleanup(self):
+        previous = signal.signal(signal.SIGINT, lambda signum, _: (_ for _ in ()).throw(cli.OperationInterrupted(signum)))
+        original = cli.PauseGuardian.send
+        controller = os.getpid()
+        try:
+            for phase in ("pre-stop", "observation", "cleanup"):
+                with self.subTest(phase=phase):
+                    events = []
+                    guard = cli.PauseGuardian(self.group, bound=0.25)
+                    def sending(fd, sig):
+                        events.append(sig)
+                        if phase == "cleanup" and sig == signal.SIGCONT:
+                            os.kill(controller, signal.SIGINT)
+                            os.kill(controller, signal.SIGINT)
+                        return original(fd, sig)
+                    def interrupt():
+                        os.kill(controller, signal.SIGINT)
+                    with mock.patch.object(cli.PauseGuardian, "send", side_effect=sending), \
+                         mock.patch.object(self.group, "stopped", return_value=False), self.assertRaises(cli.OperationInterrupted):
+                        guard.pause(before_stop=interrupt if phase == "pre-stop" else lambda: True,
+                                    progressed=interrupt if phase == "observation" else lambda: False)
+                    self.assertIsNone(guard.pid)
+                    self.assertIsNone(guard.ack)
+                    self.assertIsNone(guard.control)
+                    self.assertFalse(self.group.stopped())
+                    if phase == "pre-stop":
+                        self.assertNotIn(signal.SIGSTOP, events)
+                    else:
+                        self.assertTrue(guard.terminal["stopped"])
+                        self.assertTrue(guard.terminal["resumed"])
+            # A previously completed group action remains resumed when the next
+            # action is interrupted, and no new action is started afterwards.
+            cli.PauseGuardian(self.group).pause()
+            self.assertFalse(self.group.stopped())
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_broken_progress_cannot_skip_native_resume_acknowledgement(self):
+        class BrokenStream:
+            def write(self, _):
+                raise BrokenPipeError("fixture closed stderr")
+            def flush(self):
+                raise BrokenPipeError("fixture closed stderr")
+            def isatty(self):
+                return True
+        outcomes = []
+        def cleaned(outcome, stopped):
+            cli.Manager.log(f"confirmed tgid={self.group.pid} start={self.group.start} outcome={outcome}")
+            outcomes.append((outcome, stopped))
+        guard = cli.PauseGuardian(self.group, cleanup=cleaned)
+        with contextlib.redirect_stderr(BrokenStream()):
+            guard.pause()
+        self.assertEqual([("OK", True)], outcomes)
+        self.assertIsNone(guard.pid)
+        self.assertFalse(self.group.stopped())
+
+    def test_interrupt_reports_owned_identity_after_prior_resumed_group(self):
+        other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(20)"])
+        directory = os.open(f"/proc/{other.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        group = cli.TaskGroup(other.pid, directory, cli.proc_stat(directory))
+        group.bind()
+        manager = cli.Manager(CONFIG)
+        batch = FakeBatch()
+        batch.operation_path = Path("/fixture/retained.operation.json")
+        manager.current_batch, manager.current_target = batch, 1
+        manager.uname = lambda: "6.12.113"
+        output = io.StringIO()
+        previous = signal.signal(signal.SIGINT, lambda signum, _: (manager.interrupt_requested(signum), (_ for _ in ()).throw(cli.OperationInterrupted(signum))))
+        controller = os.getpid()
+        try:
+            cli.PauseGuardian(self.group).pause()
+            manager.confirmed_actions = 1
+            def cleaned(outcome, stopped):
+                manager.log(f"CONT/exit confirmed tgid={group.pid} start={group.start} outcome={outcome}")
+                manager.confirmed_actions += int(stopped)
+                manager.active_guard = None
+            guard = cli.PauseGuardian(group, cleanup=cleaned)
+            manager.active_guard = guard
+            with contextlib.redirect_stderr(output), mock.patch.object(group, "stopped", return_value=False):
+                with self.assertRaises(cli.OperationInterrupted):
+                    guard.pause(progressed=lambda: os.kill(controller, signal.SIGINT))
+                manager.interrupt_result()
+            text = output.getvalue()
+            self.assertIn(f"waiting for process to resume or exit: tgid={group.pid}, start={group.start}", text)
+            self.assertIn("earlier-resumes=1", text)
+            self.assertIn(f"CONT/exit confirmed tgid={group.pid} start={group.start}", text)
+            self.assertIn("kernel transition remains pending", text)
+            self.assertNotIn("operation completed", text)
+            self.assertFalse(self.group.stopped())
+            self.assertFalse(group.stopped())
+            self.assertIsNone(guard.pid)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            signal.pidfd_send_signal(group.pidfd, signal.SIGCONT, None, 0)
+            other.terminate()
+            other.wait(timeout=3)
+            group.close()
+
+    def test_only_guardian_signals_and_pre_go_abort_has_no_signals(self):
+        read_fd, write_fd = os.pipe()
+        original = cli.PauseGuardian.send
+        def logged(fd, sig):
+            os.write(write_fd, f"{os.getpid()} {sig}\n".encode())
+            return original(fd, sig)
+        try:
+            with mock.patch.object(cli.PauseGuardian, "send", side_effect=logged):
+                cli.PauseGuardian(self.group).pause()
+            os.close(write_fd)
+            events = [tuple(map(int, row.split())) for row in os.read(read_fd, 4096).splitlines()]
+            self.assertTrue(events)
+            self.assertTrue(all(pid != os.getpid() for pid, _ in events), events)
+            self.assertEqual([signal.SIGSTOP, signal.SIGCONT], [sig for _, sig in events])
+        finally:
+            os.close(read_fd)
+        self.assertFalse(self.group.stopped())
+
+    def test_pre_go_abort_and_expiry_disarm_before_late_go(self):
+        for mode in ("abort", "expiry", "eof"):
+            guard = cli.PauseGuardian(self.group, bound=0.05)
+            original = cli.PauseGuardian.send
+            read_fd, write_fd = os.pipe()
+            def logged(fd, sig):
+                os.write(write_fd, f"{sig}\n".encode())
+                original(fd, sig)
+            try:
+                with mock.patch.object(cli.PauseGuardian, "send", side_effect=logged):
+                    guard.arm()
+                    if mode == "eof":
+                        os.close(guard.control)
+                        guard.control = None
+                    if mode == "expiry":
+                        # Terminal acknowledgement + waitid are scheduling
+                        # barriers: no sleep/probability or future signal actor.
+                        guard.terminal = guard.read_terminal()
+                        os.waitid(os.P_PID, guard.pid, os.WEXITED | os.WNOWAIT)
+                        guard.committed = True
+                        with self.assertRaises(BrokenPipeError): guard.write_frame(guard.control, b"GO")
+                    guard.finish()
+                os.close(write_fd)
+                self.assertEqual(b"", os.read(read_fd, 4096))
+                self.assertFalse(guard.terminal["stopped"])
+                self.assertIsNone(guard.pid)
+            finally:
+                os.close(read_fd)
+
+    def test_delayed_controller_after_go_cannot_order_a_late_stop(self):
+        read_fd, write_fd = os.pipe()
+        terminal_read, terminal_write = os.pipe()
+        parent = os.getpid()
+        original_send, original_write = cli.PauseGuardian.send, cli.PauseGuardian.write_frame
+        def signal_event(fd, sig):
+            os.write(write_fd, f"{os.getpid()} {sig}\n".encode())
+            return original_send(fd, sig)
+        def frame(fd, message):
+            original_write(fd, message)
+            if os.getpid() != parent and message.startswith(b'{'):
+                os.write(terminal_write, b"T")
+            elif os.getpid() == parent and message == b"GO":
+                self.assertEqual(b"T", os.read(terminal_read, 1))
+        try:
+            with mock.patch.object(cli.PauseGuardian, "send", side_effect=signal_event), mock.patch.object(cli.PauseGuardian, "write_frame", side_effect=frame):
+                guard = cli.PauseGuardian(self.group)
+                guard.pause()
+            os.close(write_fd)
+            events = [tuple(map(int, row.split())) for row in os.read(read_fd, 4096).splitlines()]
+            self.assertEqual([signal.SIGSTOP, signal.SIGCONT], [sig for _, sig in events])
+            self.assertTrue(all(pid != parent for pid, _ in events))
+            self.assertTrue(guard.terminal["resumed"])
+            self.assertFalse(self.group.stopped())
+        finally:
+            for fd in (read_fd, terminal_read, terminal_write): os.close(fd)
+
+    def test_fragmented_and_coalesced_ipc_frames(self):
+        read_fd, write_fd = os.pipe()
+        guard = cli.PauseGuardian(self.group)
+        try:
+            with mock.patch.object(cli.select, "select", return_value=([read_fd], [], [])), \
+                 mock.patch.object(cli.os, "read", side_effect=[b"REA", b"DY\nnext\n"]):
+                self.assertEqual(b"READY", guard.read_frame(read_fd, 1))
+                self.assertEqual(b"next", guard.read_frame(read_fd, 1))
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_lost_terminal_ack_joins_before_confirmed_fallback(self):
+        parent = os.getpid()
+        original_write, original_send = cli.PauseGuardian.write_frame, cli.PauseGuardian.send
+        guard = cli.PauseGuardian(self.group)
+        def dropped(fd, message):
+            if os.getpid() != parent and message.startswith(b'{'): return
+            return original_write(fd, message)
+        def sending(fd, sig):
+            if os.getpid() == parent:
+                self.assertEqual(signal.SIGCONT, sig)
+                self.assertIsNone(guard.pid)
+            return original_send(fd, sig)
+        with mock.patch.object(cli.PauseGuardian, "write_frame", side_effect=dropped), mock.patch.object(cli.PauseGuardian, "send", side_effect=sending), self.assertRaises(cli.TaskActionFailure) as failure:
+            guard.pause()
+        self.assertTrue(failure.exception.cleanup_confirmed)
+        with mock.patch.object(cli.Manager, "run", side_effect=failure.exception), \
+             mock.patch.object(cli, "load_config", return_value=CONFIG), mock.patch.object(sys, "argv", ["fixture", "config"]):
+            self.assertEqual(1, cli.main())
+        self.assertFalse(self.group.stopped())
+        self.assertIsNone(guard.pid)
+
+    def test_ctrl_c_at_go_commit_waits_for_terminal_and_join(self):
+        parent = os.getpid()
+        original = cli.PauseGuardian.write_frame
+        previous = signal.signal(signal.SIGINT, lambda signum, _: (_ for _ in ()).throw(cli.OperationInterrupted(signum)))
+        def committed(fd, message):
+            original(fd, message)
+            if os.getpid() == parent and message == b"GO":
+                os.kill(parent, signal.SIGINT)
+                os.kill(parent, signal.SIGINT)
+        guard = cli.PauseGuardian(self.group)
+        try:
+            with mock.patch.object(cli.PauseGuardian, "write_frame", side_effect=committed), self.assertRaises(cli.OperationInterrupted):
+                guard.pause()
+            self.assertIsNone(guard.pid)
+            self.assertIsNone(guard.control)
+            self.assertIsNone(guard.ack)
+            self.assertTrue(not guard.terminal["stopped"] or guard.terminal["resumed"])
+            self.assertFalse(self.group.stopped())
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    def test_real_multithreaded_group_is_completely_resumed(self):
+        script = "import sys,threading,time; threading.Thread(target=lambda:time.sleep(20),daemon=True).start(); print('ready',flush=True); sys.stdin.read(); print('progress',flush=True)"
+        child = subprocess.Popen([sys.executable, "-I", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.assertEqual("ready\n", child.stdout.readline())
+        directory = os.open(f"/proc/{child.pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        group = cli.TaskGroup(child.pid, directory, cli.proc_stat(directory))
+        group.bind()
+        try:
+            self.assertGreaterEqual(len(group.thread_observation()), 2)
+            guard = cli.PauseGuardian(group)
+            guard.pause()
+            self.assertTrue(guard.terminal["resumed"])
+            self.assertTrue(group.resumed())
+            child.stdin.close()
+            self.assertEqual("progress\n", child.stdout.readline())
+            self.assertEqual(0, child.wait(timeout=3))
+        finally:
+            if child.poll() is None:
+                signal.pidfd_send_signal(group.pidfd, signal.SIGCONT, None, 0)
+                child.terminate()
+                child.wait(timeout=3)
+            child.stdout.close()
+            group.close()
+
+    def test_lost_ack_retains_live_guardian_until_join_before_fallback(self):
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        parent = os.getpid()
+        original_wait, original_send = cli.os.waitpid, cli.PauseGuardian.send
+        joined = False
+        def before_stop():
+            if os.getpid() != parent:
+                os.write(ready_write, b"R")
+                os.read(release_read, 1)
+            return True
+        def joining(pid, options):
+            nonlocal joined
+            self.assertEqual(b"R", os.read(ready_read, 1))
+            self.assertEqual((0, 0), original_wait(pid, os.WNOHANG))
+            os.write(release_write, b"G")
+            result = original_wait(pid, options)
+            joined = True
+            return result
+        def sending(fd, sig):
+            if os.getpid() == parent:
+                self.assertTrue(joined)
+                self.assertEqual(signal.SIGCONT, sig)
+            return original_send(fd, sig)
+        guard = cli.PauseGuardian(self.group)
+        try:
+            with mock.patch.object(guard, "read_terminal", side_effect=cli.Refusal("lost ack")), \
+                 mock.patch.object(cli.os, "waitpid", side_effect=joining), \
+                 mock.patch.object(cli.PauseGuardian, "send", side_effect=sending), self.assertRaises(cli.TaskActionFailure):
+                guard.pause(before_stop=before_stop)
+            self.assertTrue(joined)
+            self.assertIsNone(guard.pid)
+            self.assertTrue(self.group.resumed())
+        finally:
+            for fd in (ready_read, ready_write, release_read, release_write): os.close(fd)
+
+    def test_guardian_and_fallback_cannot_acknowledge_mixed_resume(self):
+        guard = cli.PauseGuardian(self.group, bound=0.05)
+        mixed = [{"State": "T", "TracerPid": 0}, {"State": "R", "TracerPid": 0}]
+        with mock.patch.object(self.group, "thread_observation", return_value=mixed), self.assertRaises(cli.TaskActionFailure):
+            guard.pause()
+        self.assertIsNone(guard.pid)
+        self.assertFalse(guard.terminal["resumed"])
+        self.assertTrue(self.group.resumed())  # Independent real predicate after injected refusal.
+
+    def test_invalid_terminal_shapes_are_refused(self):
+        guard = cli.PauseGuardian(self.group)
+        for value in (None, [], [1], {"kind": "terminal"},
+                      {"kind": "terminal", "stopped": False, "acknowledged": True, "resumed": True, "outcome": "OK", "error": ""}):
+            with mock.patch.object(guard, "read_ack", return_value=json.dumps(value).encode()), self.assertRaises(cli.Refusal):
+                guard.read_terminal()
+
+    def test_abort_write_error_still_closes_pipe_and_joins_without_signals(self):
+        guard = cli.PauseGuardian(self.group, bound=0.05)
+        guard.arm()
+        original = cli.PauseGuardian.send
+        parent = os.getpid()
+        def no_signal(fd, sig):
+            if os.getpid() == parent: self.fail("pre-GO failure sent a signal")
+            return original(fd, sig)
+        with mock.patch.object(guard, "write_frame", side_effect=OSError("pipe write failure")), \
+             mock.patch.object(cli.PauseGuardian, "send", side_effect=no_signal), self.assertRaises(cli.TaskActionFailure):
+            guard.finish()
+        self.assertIsNone(guard.control)
+        self.assertIsNone(guard.ack)
+        self.assertIsNone(guard.pid)
+        self.assertTrue(self.group.resumed())
+
+    def test_unexpected_guardian_exception_exits_in_child_before_go(self):
+        guard = cli.PauseGuardian(self.group)
+        with mock.patch.object(guard, "guardian", side_effect=RuntimeError("fixture child exception")), self.assertRaises(cli.TaskActionFailure):
+            guard.pause()
+        self.assertFalse(guard.committed)
+        self.assertIsNone(guard.pid)
+        self.assertIsNone(guard.ack)
+        self.assertIsNone(guard.control)
+        self.assertTrue(self.group.resumed())
+
+    def test_sigint_with_lost_ack_keeps_130_only_after_confirmed_fallback(self):
+        parent = os.getpid()
+        original_write = cli.PauseGuardian.write_frame
+        for confirm in (True, False):
+            with self.subTest(confirm=confirm):
+                guard = cli.PauseGuardian(self.group, bound=0.05)
+                def interrupted(signum, _):
+                    guard.interruption = cli.OperationInterrupted(signum)
+                    raise guard.interruption
+                previous = signal.signal(signal.SIGINT, interrupted)
+                def terminal(fd, message):
+                    if os.getpid() != parent and message.startswith(b'{'):
+                        os.kill(parent, signal.SIGINT)
+                        return  # Deliberately lose terminal acknowledgement.
+                    return original_write(fd, message)
+                output = io.StringIO()
+                try:
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(contextlib.redirect_stderr(output))
+                        stack.enter_context(mock.patch.object(cli.PauseGuardian, "write_frame", side_effect=terminal))
+                        if not confirm: stack.enter_context(mock.patch.object(self.group, "resumed", return_value=False))
+                        try: guard.pause()
+                        except (cli.OperationInterrupted, cli.TaskActionFailure) as error: failure = error
+                        else: self.fail("failed/interrupted action reported success")
+                    if confirm:
+                        self.assertIsInstance(failure, cli.OperationInterrupted)
+                        self.assertIn("guardian result unavailable", output.getvalue())
+                        self.assertIn("fallback resume/exit confirmed", output.getvalue())
+                    else:
+                        self.assertIsInstance(failure, cli.TaskActionFailure)
+                        self.assertFalse(failure.cleanup_confirmed)
+                        self.assertIn("URGENT", str(failure))
+                        self.assertIn("interrupted by signal", output.getvalue())
+                    with mock.patch.object(cli.Manager, "run", side_effect=failure), \
+                         mock.patch.object(cli, "load_config", return_value=CONFIG), mock.patch.object(sys, "argv", ["fixture", "config"]):
+                        self.assertEqual(130 if confirm else 1, cli.main())
+                    self.assertIsNone(guard.pid)
+                    self.assertIsNone(guard.control)
+                    self.assertIsNone(guard.ack)
+                    self.assertTrue(self.group.resumed())
+                finally:
+                    signal.signal(signal.SIGINT, previous)
+
+    def test_guardian_finalizer_exception_cannot_return_to_controller(self):
+        parent = os.getpid()
+        original_write, original_close = cli.PauseGuardian.write_frame, cli.os.close
+        finalizing = False
+        def terminal(fd, message):
+            nonlocal finalizing
+            original_write(fd, message)
+            if os.getpid() != parent and message.startswith(b'{'): finalizing = True
+        def closing(fd):
+            if os.getpid() != parent and finalizing: raise RuntimeError("fixture finalizer")
+            return original_close(fd)
+        guard = cli.PauseGuardian(self.group)
+        with mock.patch.object(cli.PauseGuardian, "write_frame", side_effect=terminal), \
+             mock.patch.object(cli.os, "close", side_effect=closing), self.assertRaises(cli.TaskActionFailure) as failure:
+            guard.pause()
+        self.assertTrue(failure.exception.cleanup_confirmed)
+        self.assertIsNone(guard.pid)
+        self.assertTrue(self.group.resumed())
+
+    def test_controller_death_after_go_is_recovered_by_guardian(self):
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(0, libc.prctl(37, ctypes.byref(previous), 0, 0, 0))
+        self.assertEqual(0, libc.prctl(36, 1, 0, 0, 0))
+        read_fd, write_fd = os.pipe()
+        controller = os.fork()
+        if controller == 0:
+            os.close(read_fd)
+            owner = os.getpid()
+            original = cli.PauseGuardian.send
+            def stop_then_lose_controller(fd, sig):
+                original(fd, sig)
+                if sig == signal.SIGSTOP:
+                    os.write(write_fd, str(os.getpid()).encode() + b"\n")
+                    os.kill(owner, signal.SIGKILL)  # Exact owned controller only.
+            with mock.patch.object(cli.PauseGuardian, "send", side_effect=stop_then_lose_controller):
+                cli.PauseGuardian(self.group, bound=0.25).pause()
+            os._exit(2)
+        os.close(write_fd)
+        try:
+            guardian = int(os.read(read_fd, 64))
+            _, controller_status = os.waitpid(controller, 0)
+            self.assertTrue(os.WIFSIGNALED(controller_status))
+            _, guardian_status = os.waitpid(guardian, 0)
+            self.assertEqual(0, guardian_status)
+            self.assertFalse(self.group.stopped())
+        finally:
+            os.close(read_fd)
+            self.assertEqual(0, libc.prctl(36, previous.value, 0, 0, 0))
+
+
+unittest.main()

@@ -743,7 +743,11 @@ let
         printf '%s\n' "$rollback_release" > "$control/uname"
         rm -rf "$patch"
         ;;
-      reverse-stable:*|rmmod-failure-*:$ordinal)
+      reverse-stable:*|cancel-forward-completion-race:*|rmmod-failure-*:$ordinal)
+        if [ "$scenario" = cancel-forward-completion-race ]; then
+          printf '%s\n' "$published_release" > "$control/uname"
+          printf 'published\n' > "$control/cancel-forward-race"
+        fi
         printf '0\n' > "$1"
         printf '1\n' > "$patch/transition"
         printf '%s\n' "$rollback_release" > "$control/uname"
@@ -842,6 +846,24 @@ let
     inherit kernelImage kernelNotes;
     runtime = {
       appliedDir = "${testRoot}/run/vpsadminos/livepatches";
+      procRoot = "${testRoot}/proc";
+      enable = pkgs.writeShellScript "livepatch-synthetic-enable" ''
+        patch="''${1%/enabled}"
+        name="''${patch##*/}"
+        case "$name" in
+          ${selectSyntheticBatch}
+          *) exit 2 ;;
+        esac
+        printf '%s\n' "$ordinal" >> ${lib.escapeShellArg "${testRoot}/control/enable-order"}
+        if [ "$(cat ${lib.escapeShellArg "${testRoot}/control/scenario"})" = cancel-lost-race ]; then
+          rm -rf "$patch"
+          printf '%s\n' "$rollback_release" > ${lib.escapeShellArg "${testRoot}/control/uname"}
+          exit 1
+        fi
+        printf '1\n' > "$1"
+        printf '0\n' > "$patch/transition"
+        printf '%s\n' "$published_release" > ${lib.escapeShellArg "${testRoot}/control/uname"}
+      '';
       date = fakeDate;
       disable = fakeDisable;
       insmod = fakeInsmod;
@@ -965,6 +987,7 @@ let
       livepatchTest ? null,
       loadOnBoot ? true,
       loadOnSwitch ? false,
+      autoApproveTaskPause ? false,
     }:
     (lib.evalModules {
       specialArgs = mkSpecialArgs livepatchTest;
@@ -1008,7 +1031,7 @@ let
             };
             services.live-patches = {
               enable = true;
-              inherit loadOnBoot loadOnSwitch;
+              inherit loadOnBoot loadOnSwitch autoApproveTaskPause;
             };
           };
         }
@@ -1087,6 +1110,12 @@ let
       livepatchTest = activationLivepatchTest;
       inherit loadOnBoot loadOnSwitch;
     };
+  approvedPolicy = evalService {
+    kernelPackage = configuredKernel;
+    livepatchTest = activationLivepatchTest;
+    autoApproveTaskPause = true;
+  };
+  approvedBoot = pkgs.writeText "livepatch-approved-boot" approvedPolicy.boot.postBootCommands;
   policy00 = mkPolicyConfig false false;
   policy01 = mkPolicyConfig false true;
   policy10 = mkPolicyConfig true false;
@@ -1296,6 +1325,8 @@ assert retiredConfig.runit.services.live-patches.run == "sleep inf";
 assert retiredConfig.runit.services.live-patches.finish == "";
 assert genericConfig.runit.services.live-patches.run == "sleep inf";
 assert genericConfig.runit.services.live-patches.finish == "";
+assert !policy11.services.live-patches.autoApproveTaskPause;
+assert lib.hasInfix "load --yes" approvedPolicy.boot.postBootCommands;
 assert policy00.boot.postBootCommands == "";
 assert policy01.boot.postBootCommands == "";
 assert !(policy00.system.activationScripts ? livePatches);
@@ -1480,6 +1511,15 @@ pkgs.runCommand "livepatch-stack-manager-unit" { nativeBuildInputs = [ pkgs.pyth
     echo 'generated manager retains boot-image or notes admission' >&2
     exit 1
   fi
+  python ${./test_tasks.py} ${../live_patches.py} ${genericConfig.system.build.livePatchManagerConfig}
+  test -s ${genericConfig.system.build.livePatchManager}/share/man/man8/live-patches.8
+  test "$(${pkgs.man-db}/bin/man -w -M ${genericConfig.system.build.livePatchManager}/share/man live-patches)" = ${genericConfig.system.build.livePatchManager}/share/man/man8/live-patches.8
+  ${pkgs.shellcheck}/bin/shellcheck -s sh ${genericConfig.system.build.livePatchManager}/bin/live-patches
+  ${pkgs.gnugrep}/bin/grep -q 'TH.*LIVE' ${genericConfig.system.build.livePatchManager}/share/man/man8/live-patches.8
+  if ${pkgs.gnugrep}/bin/grep -F '${pkgs.asciidoctor}' ${genericConfig.system.build.livePatchManager}/share/man/man8/live-patches.8; then
+    echo 'manpage retains a build-time renderer reference' >&2
+    exit 1
+  fi
   python ${./test_config.py} ${../live_patches.py} ${genericConfig.system.build.livePatchManagerConfig}
   python ${./test_manager.py} \
     ${lib.escapeShellArg pkgs.runtimeShell} \
@@ -1535,6 +1575,10 @@ pkgs.runCommand "livepatch-stack-manager-unit" { nativeBuildInputs = [ pkgs.pyth
     . "$script"
     unset -f test
   }
+
+  reset_calls
+  ${pkgs.runtimeShell} ${approvedBoot}
+  test "$(cat "$activation_root/calls")" = 'load --yes'
 
   reset_calls
   ${pkgs.runtimeShell} ${boot10}

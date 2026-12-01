@@ -109,13 +109,40 @@ let
       }
     ];
   };
+  inventory = {
+    schemaVersion = 1;
+    kind = "status";
+    complete = true;
+    currentRelease = setId;
+    expectedRelease = setId;
+    errors = [ ];
+    modules =
+      map
+        (ordinal: {
+          inherit ordinal;
+          release = "6.12.113.${toString ordinal}";
+          module = "livepatch_regression_${toString ordinal}";
+          canonicalModule = "livepatch_regression_${toString ordinal}";
+          acceptedVariant = "canonical";
+          configured = true;
+          present = true;
+          enabled = 1;
+          transition = 0;
+          replace = 0;
+          state = "active";
+        })
+        [
+          1
+          2
+        ];
+  };
+  inventoryFile = pkgs.writeText "regression-fixture-inventory.json" (builtins.toJSON inventory);
   manager = pkgs.writeShellScript "livepatch-regression-manager" ''
-    test "$#" -eq 1
+    test "$#" -eq 2
     test "$1" = status
+    test "$2" = --json
     printf 'gate\n' >> ${runtimeRoot}/events
-    printf '%s\n' \
-      'ordinal=1 release=6.12.113.1 module=livepatch_regression_1 configured=yes present=yes enabled=1 transition=0 replace=0 state=active' \
-      'ordinal=2 release=6.12.113.2 module=livepatch_regression_2 configured=yes present=yes enabled=1 transition=0 replace=0 state=active'
+    cat ${runtimeRoot}/inventory
   '';
   uname = pkgs.writeShellScript "livepatch-regression-uname" ''
     test "$#" -eq 1
@@ -289,8 +316,9 @@ let
   '';
 
   readinessManager = pkgs.writeShellScript "livepatch-autoload-readiness-manager" ''
-    test "$#" -eq 1
+    test "$#" -eq 2
     test "$1" = status
+    test "$2" = --json
     cat ${runtimeRoot}/readiness-inventory
   '';
   evaluateReadiness =
@@ -368,6 +396,8 @@ pkgs.runCommand "livepatch-regression-interface-check"
         "$root/sys/kernel/livepatch/livepatch_regression_1" \
         "$root/sys/kernel/livepatch/livepatch_regression_2"
       : > "$root/events"
+      cp ${inventoryFile} "$root/inventory"
+      chmod u+w "$root/inventory"
       printf '%s\n' ${setId} > "$root/uname"
       for ordinal in 1 2; do
         state="$root/sys/kernel/livepatch/livepatch_regression_$ordinal"
@@ -455,10 +485,8 @@ pkgs.runCommand "livepatch-regression-interface-check"
       rm -rf "$root"
       mkdir -p "$root"
       printf '%s\n' ${setId} > "$root/uname"
-      printf '%s\n' \
-        'ordinal=1 release=6.12.113.1 module=livepatch_regression_1 configured=yes present=yes enabled=1 transition=0 replace=0 state=active' \
-        'ordinal=2 release=6.12.113.2 module=livepatch_regression_2 configured=yes present=yes enabled=1 transition=0 replace=0 state=active' \
-        > "$root/readiness-inventory"
+      cp ${inventoryFile} "$root/readiness-inventory"
+      chmod u+w "$root/readiness-inventory"
     }
 
     prepare_readiness
@@ -477,19 +505,62 @@ pkgs.runCommand "livepatch-regression-interface-check"
     test ! -e "$root/run/livepatch-autoload-readiness/verified"
 
     prepare_readiness
-    sed -i 's/transition=0/transition=1/' "$root/readiness-inventory"
+    sed -i 's/"transition":0/"transition":1/g' "$root/readiness-inventory"
     if ${readinessGate} 2> "$root/readiness-transition.err"; then
       echo 'readiness gate accepted a transitioning member' >&2
       exit 1
     fi
 
     prepare_readiness
-    printf '%s\n' 'ordinal=3 release=6.12.113.3 module=unexpected configured=yes present=yes enabled=1 transition=0 replace=0 state=active' \
-      >> "$root/readiness-inventory"
+    ${pkgs.jq}/bin/jq '.modules += [.modules[0]]' "$root/readiness-inventory" > "$root/modified"
+    mv "$root/modified" "$root/readiness-inventory"
     if ${readinessGate} 2> "$root/readiness-unexpected.err"; then
       echo 'readiness gate accepted an unexpected row' >&2
       exit 1
     fi
+
+    # Both boot gates consume the exact same versioned object, fail closed,
+    # and remove stale success markers for every malformed/partial inventory.
+    for gate_kind in regression readiness; do
+      for mutation in old malformed incomplete schema missing extra type alias variant order; do
+        if [ "$gate_kind" = regression ]; then
+          prepare_runtime
+          candidate="$root/inventory"
+          gate=${gate}
+          marker="$root/run/livepatch-regression/verified"
+        else
+          prepare_readiness
+          candidate="$root/readiness-inventory"
+          gate=${readinessGate}
+          marker="$root/run/livepatch-autoload-readiness/verified"
+        fi
+        case "$mutation" in
+          old) printf '%s\n' 'ordinal=1 state=active' > "$candidate" ;;
+          malformed) printf '{' > "$candidate" ;;
+          *)
+            case "$mutation" in
+              incomplete) filter='.complete = false' ;;
+              schema) filter='.schemaVersion = 2' ;;
+              missing) filter='.modules |= .[1:]' ;;
+              extra) filter='.modules += [.modules[0]]' ;;
+              type) filter='.modules[0].enabled = "1"' ;;
+              alias) filter='.modules[0].canonicalModule = "wrong"' ;;
+              variant) filter='.modules[0].acceptedVariant = "accepted"' ;;
+              order) filter='.modules |= reverse' ;;
+            esac
+            ${pkgs.jq}/bin/jq "$filter" "$candidate" > "$root/modified"
+            mv "$root/modified" "$candidate"
+            ;;
+        esac
+        mkdir -p "$(dirname "$marker")"
+        touch "$marker"
+        if "$gate" > "$root/$gate_kind-$mutation.out" 2> "$root/$gate_kind-$mutation.err"; then
+          echo "$gate_kind gate accepted $mutation inventory" >&2
+          exit 1
+        fi
+        test ! -e "$marker"
+      done
+    done
 
     grep -F 'livepatch regression gate refused the boot; forcing guest reboot' ${postBootFile} >/dev/null
     grep -F '${reboot} -f' ${postBootFile} >/dev/null

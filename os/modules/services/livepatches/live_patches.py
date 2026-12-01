@@ -4,20 +4,67 @@ There are deliberately no environment or public command-line fixture overrides.
 Tests import this module or use a manager generated with private specialArgs.
 """
 
+import contextlib
+import datetime
+import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
+import signal
+import stat
+import uuid
 import subprocess
 import sys
 import time
+
+
+DISCOVERY_PROCESS_LIMIT = 65536
+DISCOVERY_THREAD_LIMIT = 262144
+BLOCKER_LIMIT = 32
+LOCAL_THREAD_LIMIT = 262144
+JSON_OUTPUT = False
 
 
 class Refusal(Exception):
     def __init__(self, message, collection=False):
         super().__init__(message)
         self.collection = collection
+
+
+class OperationInterrupted(KeyboardInterrupt):
+    def __init__(self, signum):
+        super().__init__(f"interrupted by signal {signum}; kernel operation intent retained")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def defer_interrupts():
+    # Resume acknowledgement is a critical section. Deliver a pending Ctrl-C
+    # only after the guardian has been joined and the original pidfd is safe.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+    failure = None
+    try:
+        yield
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        try:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        except (InterruptedError, OperationInterrupted):
+            if failure is None:
+                raise
+
+
+class TaskActionFailure(Refusal):
+    """An action/cleanup failure stops this invocation even after convergence."""
+    def __init__(self, message, cleanup_confirmed=False):
+        super().__init__(message)
+        self.cleanup_confirmed = cleanup_confirmed
 
 
 def require(condition, message, collection=False):
@@ -29,9 +76,18 @@ def present(path):
     return os.path.lexists(path)
 
 
+def unique_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON key {key}")
+        value[key] = item
+    return value
+
+
 def load_config(path):
     try:
-        data = json.loads(Path(path).read_bytes())
+        data = json.loads(Path(path).read_bytes(), object_pairs_hook=unique_object)
         require(set(data) == {"schemaVersion", "nativeModDir", "runtime", "commands", "batches"},
                 "invalid manager configuration keys")
         require(type(data["schemaVersion"]) is int and data["schemaVersion"] == 1,
@@ -40,16 +96,18 @@ def load_config(path):
                 "invalid native module release")
         runtime = data["runtime"]
         require(set(runtime) == {"appliedDir", "livepatchRoot", "sysModuleRoot", "modulesRoot", "bootedModulesTree",
-                                 "storeRoot", "lockFile", "pollAttempts", "pollInterval"}, "invalid runtime configuration")
+                                 "storeRoot", "lockFile", "pollAttempts", "pollInterval", "procRoot", "receiptUid"}, "invalid runtime configuration")
         for key, value in runtime.items():
-            if key == "pollAttempts":
+            if key == "receiptUid":
+                require(type(value) is int and value in (-1, 0), "invalid receipt owner")
+            elif key == "pollAttempts":
                 require(type(value) is int and value > 0, "invalid poll count")
             elif key == "pollInterval":
                 require(isinstance(value, str) and float(value) >= 0, "invalid poll interval")
             else:
                 require(isinstance(value, str) and value.startswith("/") and "\0" not in value,
                         "invalid runtime path")
-        require(set(data["commands"]) == {"cat", "hash", "date", "uname", "insmod", "rmmod", "disable"},
+        require(set(data["commands"]) == {"cat", "hash", "date", "uname", "insmod", "rmmod", "disable", "enable"},
                 "invalid command configuration")
         for command in data["commands"].values():
             require(isinstance(command, list) and len(command) == 1 and isinstance(command[0], str)
@@ -92,11 +150,704 @@ def load_config(path):
         raise Refusal(f"cannot read or validate manager configuration: {error}") from error
 
 
+def escaped(value):
+    return json.dumps(str(value), ensure_ascii=True)[1:-1]
+
+
+def color_enabled(stream):
+    try:
+        return (not JSON_OUTPUT and "NO_COLOR" not in os.environ
+                and os.environ.get("TERM", "") not in ("", "dumb") and stream.isatty())
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def styled(text, tone, stream):
+    codes = {"bold": "1", "red": "31", "green": "32", "yellow": "33"}
+    return f"\x1b[{codes[tone]}m{text}\x1b[0m" if tone and color_enabled(stream) else text
+
+
+def table(headers, rows, numeric=(), styles=None, stream=None):
+    stream = sys.stdout if stream is None else stream
+    values = [[escaped(value) for value in row] for row in [headers, *rows]]
+    widths = [max(len(row[i]) for row in values) for i in range(len(headers))]
+    lines = []
+    for number, row in enumerate(values):
+        cells = [value.rjust(widths[i]) if i in numeric else value.ljust(widths[i]) for i, value in enumerate(row)]
+        cells[-1] = cells[-1].rstrip()
+        lines.append("  ".join(styled(cell, styles(number, i, row[i]) if styles else "bold" if number == 0 else None, stream)
+                               for i, cell in enumerate(cells)))
+    return "\n".join(lines)
+
+
+def global_model(state):
+    if state is None:
+        return None
+    return dict(zip(("enabled", "transition", "replace", "release"), state[1:]))
+
+
+class TaskSample:
+    """One bounded snapshot; only retained descriptors authorize later binding."""
+    def __init__(self, state, boot, ordinal=None):
+        self.state, self.boot, self.ordinal = state, boot, ordinal
+        self.after = None
+        self.groups, self.errors = {}, []
+        self.complete, self.truncated = True, False
+        self.skipped = {"processes": 0, "threads": 0}
+        self.global_valid, self.root_valid = False, False
+        self.ineligible = set()
+
+    def incomplete(self, reason):
+        self.complete = False
+        if len(self.errors) < 32:
+            self.errors.append(str(reason)[:512])
+
+    def close(self):
+        for group in self.groups.values():
+            group.close()
+        self.groups.clear()
+
+    @staticmethod
+    def process(group):
+        return {"tgid": group.pid, "startTime": group.start,
+                "threads": [{"tid": task["tid"], "startTime": task["start"], "patchState": task["patchState"],
+                             **{key: task[key] for key in ("comm", "state", "wchan", "cgroup", "namespacePids", "stack")}}
+                            for task in sorted(group.tasks.values(), key=lambda task: task["tid"])]}
+
+    def model(self):
+        transitioning = self.state[2] == 1 if self.state is not None else None
+        direction = ("forward" if self.state[1] else "reverse") if transitioning else None
+        return {"schemaVersion": 1, "kind": "blockers", "ordinal": self.ordinal,
+                "module": self.state[0] if self.state else None, "bootId": self.boot,
+                "direction": direction, "pendingPatchState": 1 - self.state[1] if transitioning else None,
+                "transitioning": transitioning, "before": global_model(self.state), "after": global_model(self.after),
+                "complete": self.complete, "truncated": self.truncated,
+                "processes": [self.process(group) for group in sorted(self.groups.values(), key=lambda group: group.pid)],
+                "skippedExits": dict(self.skipped), "errors": list(self.errors)}
+
+    def bound(self):
+        if len(json.dumps(self.model(), ensure_ascii=True).encode()) <= 65536:
+            return
+        self.truncated = True
+        self.incomplete("64 KiB structured output bound exceeded")
+        # Remove whole records, never bytes from a serialized JSON document.
+        for pid in sorted(self.groups, reverse=True):
+            self.groups.pop(pid).close()
+            if len(json.dumps(self.model(), ensure_ascii=True).encode()) <= 65536:
+                break
+
+    def render(self, stream=None):
+        stream = sys.stdout if stream is None else stream
+        data = self.model()
+        rows = [f"Module: {escaped(data['module'])}",
+                f"Ordinal: {data['ordinal']}",
+                f"Direction: {data['direction']}",
+                f"Pending patch state: {data['pendingPatchState']}", ""]
+        rows.append(table(["Field", "Before scan", "After scan"],
+                          [[label, *(state[key] if state is not None else "not observed"
+                                     for state in (data["before"], data["after"]))]
+                           for key, label in (("enabled", "Enabled"), ("transition", "Transition"),
+                                              ("replace", "Replace"), ("release", "Release"))], stream=stream))
+        rows.append("")
+        tasks = [(process, task) for process in data["processes"] for task in process["threads"]]
+        rows.append(table(["TGID", "TID", "COMMAND", "STATE", "WCHAN"],
+                          [[process["tgid"], task["tid"], task["comm"], task["state"], task["wchan"]]
+                           for process, task in tasks], numeric=(0, 1),
+                          styles=lambda row, column, value: "bold" if row == 0 or column == 2 else None, stream=stream))
+        for process, task in tasks:
+            rows.append("")
+            rows.append(styled(f"TGID {process['tgid']} start={process['startTime']} TID {task['tid']} start={task['startTime']} "
+                               f"boot={escaped(self.boot)} patch-state={task['patchState']}", "bold", stream))
+            for key in ("comm", "state", "wchan", "cgroup", "namespacePids"):
+                rows.append(f"  {key}=" + styled(escaped(task[key]), "bold" if key == "comm" else None, stream))
+            rows.extend("  stack: " + escaped(line) for line in task["stack"])
+        rows.append("")
+        rows.extend(styled("discovery warning: " + escaped(reason), "yellow", stream) for reason in self.errors)
+        if self.errors:
+            rows.append("")
+        rows.append(table(["Discovery:", "finished" if self.complete else "partial"],
+                          [["Affected processes:", len(data["processes"])],
+                           ["Blocking threads:", len(tasks)],
+                           ["Truncated:", str(self.truncated).lower()]],
+                          styles=lambda row, column, value: ("bold" if column == 0 else "green" if self.complete else "yellow") if row == 0 else None,
+                          stream=stream))
+        rows.append("Discovery is a changing snapshot; each action requires its own safety checks.")
+        return "\n".join(rows)
+
+
+def proc_read(directory, name, limit=8192):
+    fd = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory)
+    try:
+        data = os.read(fd, limit + 1)
+        require(len(data) <= limit, f"proc field {name} exceeds {limit} bytes", True)
+        return data.decode("utf-8", errors="replace").rstrip("\n")
+    finally:
+        os.close(fd)
+
+
+def proc_stat(directory):
+    text = proc_read(directory, "stat")
+    end = text.rfind(")")
+    require(end > 0 and " (" in text[:end], "malformed task stat", True)
+    fields = text[end + 2:].split()
+    require(len(fields) >= 20, "short task stat", True)
+    return {"pid": int(text.split(" ", 1)[0]), "state": fields[0], "parent": int(fields[1]),
+            "flags": int(fields[6]), "start": int(fields[19])}
+
+
+def proc_status(directory):
+    text = proc_read(directory, "status", 32768)
+    fields = {}
+    for line in text.splitlines():
+        if ":" in line:
+            key, value = line.split(":", 1)
+            require(key not in fields, "duplicate proc status field", True)
+            fields[key] = value.strip()
+    for key in ("Tgid", "Pid", "TracerPid", "State", "Name"):
+        require(key in fields, f"missing proc status {key}", True)
+    for key in ("Tgid", "Pid", "TracerPid"):
+        fields[key] = int(fields[key])
+    if "NSpid" in fields:
+        fields["NSpid"] = [int(value) for value in fields["NSpid"].split()]
+    return fields
+
+
+class TaskGroup:
+    def __init__(self, pid, directory, stat):
+        self.pid, self.fd, self.start = pid, directory, stat["start"]
+        self.tasks, self.pidfd = {}, None
+
+    def close(self):
+        for task in self.tasks.values():
+            os.close(task["fd"])
+        self.tasks.clear()
+        if self.pidfd is not None:
+            os.close(self.pidfd)
+            self.pidfd = None
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def bind(self):
+        require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "native pidfd support is required")
+        self.pidfd = os.pidfd_open(self.pid, 0)
+        return self.revalidate()
+
+    def exited(self):
+        return bool(select.select([self.pidfd], [], [], 0)[0])
+
+    def persistent(self, pending):
+        live = False
+        for tid, task in list(self.tasks.items()):
+            try:
+                info, status = proc_stat(task["fd"]), proc_status(task["fd"])
+                require(info["start"] == task["start"] and info["pid"] == tid
+                        and status["Pid"] == tid and status["Tgid"] == self.pid, "consented thread identity changed")
+                value = proc_read(task["fd"], "patch_state")
+                require(value in ("-1", "0", "1"), "invalid task patch_state", True)
+                live |= value == str(pending)
+            except OSError as error:
+                if exit_error(error) and descriptor_exited(task["fd"]):
+                    os.close(task["fd"])
+                    del self.tasks[tid]
+                    continue
+                raise
+        return live
+
+    def revalidate(self, pending=None):
+        if self.exited():
+            return False
+        if pending is not None and not self.persistent(pending):
+            return False
+        self.siblings(admission=True)
+        return pending is None or self.persistent(pending)
+
+    def siblings(self, deadline=None, admission=False):
+        """Cover current siblings with finite serial reads, including new identities."""
+        def budget():
+            require(deadline is None or time.monotonic() < deadline, "thread observation deadline exceeded")
+        budget()
+        process = proc_stat(self.fd)
+        require(process["pid"] == self.pid and process["start"] == self.start, "process identity changed")
+        require(not process["flags"] & 0x200000, "kernel thread cannot be paused")
+        root = os.open("task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=self.fd)
+        observations, visited, first = {}, 0, True
+        try:
+            pending = {name for name in os.listdir(root) if name.isdecimal()}
+            require(pending, "empty live thread group")
+            while True:
+                for name in sorted(pending, key=int):
+                    budget()
+                    require(visited < LOCAL_THREAD_LIMIT, f"{LOCAL_THREAD_LIMIT}-thread local admission limit reached")
+                    visited += 1
+                    try:
+                        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=root)
+                    except OSError as error:
+                        if exit_error(error):
+                            observations.pop(name, None)
+                            continue
+                        raise
+                    try:
+                        info, status = proc_stat(fd), proc_status(fd)
+                        again, current = proc_stat(fd), proc_status(fd)
+                        require(info["pid"] == int(name) and status["Pid"] == int(name) and status["Tgid"] == self.pid
+                                and (again["pid"], again["start"]) == (info["pid"], info["start"])
+                                and current["Pid"] == int(name) and current["Tgid"] == self.pid,
+                                "thread identity or membership changed during observation")
+                        for value in (status, current):
+                            require(value["State"][:1] in set("RSDZTtXxKWPIN"), "malformed task state")
+                        old_state, new_state = status["State"][:1], current["State"][:1]
+                        require((old_state == new_state or old_state not in ("T", "t") and new_state not in ("T", "t"))
+                                and current["TracerPid"] == status["TracerPid"], "thread state changed during observation")
+                        if admission:
+                            require(current["TracerPid"] == 0 and current["State"][:1] not in ("T", "t")
+                                    and not again["flags"] & 0x200000,
+                                    "process has a stopped, traced, ptraced or kernel-thread sibling")
+                        observations[name] = current
+                    except OSError as error:
+                        if exit_error(error) and descriptor_exited(fd):
+                            observations.pop(name, None)
+                            continue
+                        raise
+                    finally:
+                        os.close(fd)
+                    budget()
+                current_names = {name for name in os.listdir(root) if name.isdecimal()}
+                for name in set(observations) - current_names:
+                    if proc_name_absent(root, name):
+                        del observations[name]
+                if first:
+                    pending, first = current_names, False
+                    continue
+                pending = current_names - observations.keys()
+                if pending:
+                    continue
+                final = proc_stat(self.fd)
+                require((final["pid"], final["start"]) == (self.pid, self.start), "process identity changed")
+                require(current_names, "empty live thread group")
+                budget()
+                return [observations[name] for name in sorted(current_names, key=int)]
+        finally:
+            os.close(root)
+
+    def thread_observation(self, deadline=None):
+        return self.siblings(deadline=time.monotonic() + 1 if deadline is None else deadline)
+
+    def stopped(self, deadline=None):
+        return all(status["State"][:1] == "T" for status in self.thread_observation(deadline))
+
+    def resumed(self, deadline=None):
+        if self.exited():
+            return True
+        return all(status["State"][:1] not in ("T", "t") and status["TracerPid"] == 0
+                   for status in self.thread_observation(deadline))
+
+
+def exit_error(error):
+    return isinstance(error, OSError) and error.errno in (errno.ENOENT, errno.ESRCH)
+
+
+def proc_name_absent(parent, name):
+    """Check only an exact numeric entry under an already retained parent."""
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return False
+    except OSError as error:
+        if not exit_error(error):
+            raise
+    return True
+
+
+def descriptor_exited(directory):
+    """Exit proof belongs to the held identity, never its reusable numeric name."""
+    try:
+        proc_stat(directory)
+        return False
+    except OSError as error:
+        if not exit_error(error):
+            raise
+        return not os.listdir(directory)
+
+
+def collect_tasks(manager, batch, target):
+    sample = TaskSample(None, None, batch.ordinal)
+    try:
+        sample.state = manager.global_state(batch.observation())
+        sample.boot = manager.boot_id()
+    except (OSError, ValueError, Refusal) as error:
+        sample.incomplete(error)
+        return sample
+    root_fd, traversed, exhausted = None, 0, False
+    try:
+        root_fd = os.open(manager.runtime["procRoot"], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        sample.root_valid = True
+        processes = sorted((name for name in os.listdir(root_fd) if name.isdecimal()), key=int)
+        if len(processes) > DISCOVERY_PROCESS_LIMIT:
+            sample.truncated = True
+            sample.incomplete(f"{DISCOVERY_PROCESS_LIMIT}-process discovery traversal limit reached")
+        for process in processes[:DISCOVERY_PROCESS_LIMIT]:
+            group, fd, gone = None, None, False
+            try:
+                try:
+                    fd = os.open(process, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=root_fd)
+                except OSError as error:
+                    if exit_error(error):
+                        sample.skipped["processes"] += 1
+                        continue
+                    raise
+                process_stat = proc_stat(fd)
+                require(process_stat["pid"] == int(process), "process identity changed", True)
+                group = TaskGroup(int(process), fd, process_stat)
+                task_root = os.open("task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    names = sorted((name for name in os.listdir(task_root) if name.isdecimal()), key=int)
+                    for name in names:
+                        if traversed >= DISCOVERY_THREAD_LIMIT:
+                            sample.truncated = exhausted = True
+                            sample.incomplete(f"{DISCOVERY_THREAD_LIMIT}-thread discovery traversal limit reached")
+                            break
+                        traversed += 1
+                        thread, pending = None, False
+                        try:
+                            try:
+                                thread = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=task_root)
+                            except OSError as error:
+                                if exit_error(error):
+                                    sample.skipped["threads"] += 1
+                                    continue
+                                raise
+                            value = proc_read(thread, "patch_state")
+                            require(value in ("-1", "0", "1"), "malformed task patch_state", True)
+                            pending = value == str(1 - target)
+                            status, info = proc_status(thread), proc_stat(thread)
+                            require(status["Tgid"] == group.pid and status["Pid"] == int(name)
+                                    and info["pid"] == int(name), "task membership changed", True)
+                            if not pending:
+                                continue
+                            if sum(len(g.tasks) for g in sample.groups.values()) + len(group.tasks) >= BLOCKER_LIMIT:
+                                sample.truncated = exhausted = True
+                                sample.incomplete(f"{BLOCKER_LIMIT}-blocker discovery record limit reached")
+                                break
+                            stack = proc_read(thread, "stack", 16384).splitlines()
+                            if len(stack) > 32:
+                                sample.truncated = True
+                                sample.incomplete(f"TID {name} stack truncated to 32 lines")
+                            group.tasks[int(name)] = {"fd": thread, "tid": int(name), "start": info["start"],
+                                                     "patchState": int(value), "comm": status["Name"], "state": status["State"],
+                                                     "wchan": proc_read(thread, "wchan"), "stack": stack[:32],
+                                                     "cgroup": proc_read(thread, "cgroup"), "namespacePids": status.get("NSpid")}
+                            thread = None
+                        except (OSError, ValueError, Refusal) as error:
+                            if thread is not None and exit_error(error) and descriptor_exited(thread):
+                                sample.skipped["threads"] += 1
+                            else:
+                                sample.ineligible.add(group.pid)
+                                sample.incomplete(f"TGID {process} TID {name} {'pending candidate' if pending else 'observation'} uninspectable: {error}")
+                        finally:
+                            if thread is not None:
+                                os.close(thread)
+                    # Only candidate identities stay pinned. Births and name reuse
+                    # outside these held identities belong to a later observation.
+                    for tid, task in list(group.tasks.items()):
+                        try:
+                            info = proc_stat(task["fd"])
+                            require(info["pid"] == tid and info["start"] == task["start"], "candidate identity changed", True)
+                        except (OSError, ValueError, Refusal) as error:
+                            if exit_error(error) and descriptor_exited(task["fd"]):
+                                os.close(task["fd"])
+                                del group.tasks[tid]
+                                sample.skipped["threads"] += 1
+                            else:
+                                sample.ineligible.add(group.pid)
+                                sample.incomplete(f"TGID {process} TID {tid} retained candidate uninspectable: {error}")
+                    current = proc_stat(fd)
+                    require(current["pid"] == group.pid and current["start"] == group.start, "process identity changed during observation", True)
+                finally:
+                    os.close(task_root)
+            except (OSError, ValueError, Refusal) as error:
+                if fd is not None and exit_error(error) and descriptor_exited(fd):
+                    sample.skipped["processes"] += 1
+                    gone = True
+                else:
+                    sample.ineligible.add(int(process))
+                    sample.incomplete(f"TGID {process} uninspectable: {error}")
+            finally:
+                if group is not None:
+                    if group.tasks and not gone:
+                        sample.groups[group.pid] = group
+                    else:
+                        group.close()
+                elif fd is not None:
+                    os.close(fd)
+            if exhausted:
+                break
+    except (OSError, ValueError, Refusal) as error:
+        sample.root_valid = False
+        sample.incomplete(error)
+    except BaseException:
+        sample.close()
+        raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    try:
+        sample.after = manager.global_state(batch.observation())
+        require(sample.after == sample.state, "global state changed during task discovery", True)
+        require(manager.boot_id() == sample.boot, "boot identity changed during task discovery", True)
+        sample.global_valid = True
+    except (OSError, ValueError, Refusal) as error:
+        sample.incomplete(error)
+    except BaseException:
+        sample.close()
+        raise
+    sample.bound()
+    return sample
+
+
+class PauseGuardian:
+    """One fork orders GO -> STOP -> mandatory CONT -> terminal -> join."""
+    def __init__(self, group, bound=2, clock=time.monotonic, cleanup=lambda *_: None):
+        self.group, self.bound, self.clock = group, min(bound, 2), clock
+        require(self.bound > 0, "per-action pause budget exhausted")
+        self.cleanup, self.stop_sent, self.committed = cleanup, False, False
+        self.pid = self.control = self.ack = None
+        self.buffers, self.terminal, self.interruption = {}, None, None
+
+    @staticmethod
+    def send(fd, sig):
+        signal.pidfd_send_signal(fd, sig, None, 0)
+
+    @staticmethod
+    def write_frame(fd, message):
+        data = message + b"\n"
+        while data:
+            written = os.write(fd, data)
+            require(written > 0, "guardian IPC write failed")
+            data = data[written:]
+
+    def read_frame(self, fd, timeout):
+        deadline = time.monotonic() + timeout
+        buffer = self.buffers.get(fd, b"")
+        while b"\n" not in buffer:
+            require(len(buffer) <= 4096, "guardian IPC frame exceeds bound")
+            require(bool(select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]),
+                    "cleanup guardian acknowledgement timed out")
+            data = os.read(fd, 4096)
+            if not data:
+                require(not buffer, "incomplete guardian IPC frame")
+                return None
+            buffer += data
+        frame, self.buffers[fd] = buffer.split(b"\n", 1)
+        require(len(frame) <= 4096, "guardian IPC frame exceeds bound")
+        return frame
+
+    def observe_resume(self):
+        deadline, error = time.monotonic() + 1, None
+        while time.monotonic() < deadline:
+            if self.group.exited():
+                return "EXIT"
+            try:
+                if self.group.resumed(deadline):
+                    return "OK"
+            except (OSError, ValueError, Refusal) as failure:
+                error = failure
+            time.sleep(0.01)
+        raise Refusal(f"complete resume/exit observation failed: {error or 'stopped/traced siblings remain'}")
+
+    def guardian(self, control, ack, before_stop, progressed):
+        result = {"kind": "terminal", "stopped": False, "acknowledged": False,
+                  "resumed": False, "outcome": "SKIPPED", "error": ""}
+        attempted = False
+        try:
+            self.write_frame(ack, b"READY")
+            try:
+                command = self.read_frame(control, self.bound)
+            except Refusal:
+                command = None  # Expiry before GO disarms without any signal.
+            if command != b"GO":
+                return result
+            if self.group.exited():
+                return result
+            if self.group.revalidate() is False:
+                return result
+            if not before_stop():
+                return result
+            if self.buffers.get(control) or select.select([control], [], [], 0)[0]:
+                return result  # Cleanup/EOF received before STOP: no action needed.
+            # No controller or independent timer can signal after this actor's
+            # terminal result. The action budget starts at the actual action.
+            deadline = time.monotonic() + self.bound
+            attempted = True
+            try:
+                self.send(self.group.pidfd, signal.SIGSTOP)
+            except ProcessLookupError:
+                if self.group.exited():
+                    attempted = False
+                    return result
+                raise
+            result["stopped"] = True
+            while time.monotonic() < deadline and not self.group.exited():
+                try:
+                    stopped = self.group.stopped(deadline)
+                except (OSError, ValueError, Refusal):
+                    stopped = False  # A group stop can be observed mid-transition.
+                if stopped:
+                    result["acknowledged"] = True
+                    break
+                if progressed() or select.select([control], [], [], 0)[0]:
+                    break  # Controller cleanup/EOF shortens observation.
+                time.sleep(0.01)
+        except BaseException as error:
+            result["outcome"], result["error"] = "REFUSED", (str(error) or type(error).__name__)[:512]
+        finally:
+            if attempted:
+                try:
+                    try:
+                        self.send(self.group.pidfd, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                    result["outcome"] = self.observe_resume()
+                    result["resumed"] = True
+                except BaseException as error:
+                    result["outcome"], result["error"] = "ERROR", (str(error) or type(error).__name__)[:512]
+                # Validation/action errors remain a refusal after safe cleanup.
+                if result["error"] and result["resumed"]:
+                    result["outcome"] = "REFUSED"
+        return result
+
+    def arm(self, before_stop=lambda: True, progressed=lambda: False):
+        command_read, command_write = os.pipe2(os.O_CLOEXEC)
+        ack_read, ack_write = os.pipe2(os.O_CLOEXEC)
+        try:
+            self.pid = os.fork()
+        except BaseException:
+            for fd in (command_read, command_write, ack_read, ack_write):
+                os.close(fd)
+            raise
+        if self.pid == 0:
+            result, exit_status = None, 1
+            try:
+                os.close(command_write)
+                os.close(ack_read)
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    signal.signal(sig, lambda *_: None)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+                result = self.guardian(command_read, ack_write, before_stop, progressed)
+                exit_status = 0 if not result["error"] else 1
+                self.write_frame(ack_write, json.dumps(result).encode())
+            except BaseException:
+                pass  # Never unwind a guardian into the controller's code.
+            finally:
+                try:
+                    try:
+                        os.close(command_read)
+                    finally:
+                        os.close(ack_write)
+                except BaseException:
+                    exit_status = 1
+                finally:
+                    os._exit(exit_status)
+        os.close(command_read)
+        os.close(ack_write)
+        self.control, self.ack = command_write, ack_read
+        require(self.read_ack(1) == b"READY", "cleanup guardian did not arm")
+
+    def read_ack(self, timeout):
+        return self.read_frame(self.ack, timeout)
+
+    def read_terminal(self):
+        raw = self.read_ack(5)
+        require(raw is not None, "guardian terminal acknowledgement lost")
+        result = json.loads(raw, object_pairs_hook=unique_object)
+        require(isinstance(result, dict) and set(result) == {"kind", "stopped", "acknowledged", "resumed", "outcome", "error"}
+                and result["kind"] == "terminal" and all(type(result[key]) is bool for key in ("stopped", "acknowledged", "resumed"))
+                and result["outcome"] in ("SKIPPED", "REFUSED", "ERROR", "OK", "EXIT") and isinstance(result["error"], str)
+                and (not result["acknowledged"] or result["stopped"])
+                and (result["outcome"] != "SKIPPED" or not result["stopped"] and not result["resumed"] and not result["error"])
+                and (result["outcome"] not in ("OK", "EXIT") or result["stopped"] and result["resumed"] and not result["error"])
+                and (result["outcome"] not in ("REFUSED", "ERROR") or bool(result["error"])), "invalid guardian terminal result")
+        return result
+
+    def finish(self):
+        with defer_interrupts():
+            failure, status = None, None
+            try:
+                if self.control is not None:
+                    control, self.control = self.control, None
+                    try:
+                        try:
+                            self.write_frame(control, b"CLEANUP" if self.committed else b"ABORT")
+                        except BrokenPipeError:
+                            pass
+                    finally:
+                        os.close(control)
+                if self.terminal is None:
+                    self.terminal = self.read_terminal()
+            except (OSError, ValueError, Refusal) as error:
+                failure = error
+            finally:
+                # Never attempt fallback CONT while this actor could still STOP.
+                if self.pid is not None:
+                    _, status = os.waitpid(self.pid, 0)
+                    self.pid = None
+                if self.ack is not None:
+                    os.close(self.ack)
+                    self.ack = None
+            if self.terminal is not None:
+                self.stop_sent = self.terminal["stopped"]
+            confirmed = self.terminal is not None and (not self.stop_sent or self.terminal["resumed"])
+            if self.committed and not confirmed:
+                try:
+                    try:
+                        self.send(self.group.pidfd, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                    outcome = self.observe_resume()
+                    confirmed = True
+                    failure = Refusal(f"guardian result unavailable; fallback resume/exit confirmed ({outcome}); {failure}")
+                except (OSError, ValueError, Refusal) as error:
+                    failure = Refusal(f"URGENT: original-pidfd cleanup unconfirmed: {error}")
+            if failure or status or self.terminal is None or self.terminal["error"]:
+                raise TaskActionFailure(f"guardian action refused for TGID {self.group.pid} start={self.group.start}: {failure or (self.terminal or {}).get('error') or 'child failed'}", cleanup_confirmed=confirmed)
+            self.cleanup(self.terminal["outcome"], self.stop_sent)
+            return self.terminal
+
+    def pause(self, progressed=lambda: False, before_stop=lambda: True):
+        try:
+            with defer_interrupts():
+                self.arm(before_stop, progressed)
+            if before_stop():
+                with defer_interrupts():
+                    self.committed = True  # A failed/uncertain write needs terminal resolution.
+                    self.write_frame(self.control, b"GO")
+                self.terminal = self.read_terminal()
+        except OperationInterrupted as error:
+            if self.interruption is None or error.signum == signal.SIGINT:
+                self.interruption = error
+            raise
+        finally:
+            if self.pid is not None:
+                try:
+                    self.finish()
+                except TaskActionFailure as failure:
+                    if self.interruption is not None and self.interruption.signum == signal.SIGINT:
+                        if failure.cleanup_confirmed:
+                            Manager.log(failure)
+                            raise self.interruption from failure
+                        Manager.log(self.interruption)
+                    raise
+        result = self.terminal
+        if not result["stopped"]:
+            return "skipped: original process group exited; SIGSTOP was not sent" if self.group.exited() else "skipped: no STOP issued"
+        return f"stop-issued=true stop-acknowledged={str(result['acknowledged']).lower()} CONT/exit confirmed"
+
+
 class Batch:
     def __init__(self, manager, data):
         self.manager, self.data = manager, data
         self.variant = data["variants"][0]
-        observed = [v for v in data["variants"] if any(present(path) for path in self.paths(v["name"])[:3])]
+        observed = [v for v in data["variants"] if any(present(path) for path in
+                    (*self.paths(v["name"])[:3], Path(manager.runtime["appliedDir"]) / (v["name"] + ".operation.json")))]
         require(len(observed) <= 1, f"ambiguous runtime variants for ordinal {self.ordinal}")
         if observed:
             self.variant = observed[0]
@@ -137,7 +888,7 @@ class Batch:
         self.manager.log(f"release={self.data['release']} ordinal={self.ordinal} expected-release={self.data['published']} current-release={release}")
         self.manager.log(f"{self.name} state enabled={fields[0]} transition={fields[1]} replace={fields[2]}")
 
-    def identity(self):
+    def identity(self, require_marker=True):
         v = self.variant
         evidence = Path(v["evidence"])
         require(all(p.is_file() for p in (Path(v["file"]), evidence / "manifest.json", evidence / "inspection.json", evidence / "closure.json")),
@@ -159,7 +910,7 @@ class Batch:
         for kind in ("inspection", "closure"):
             require(not v[kind + "Sha"] or self.manager.hash(evidence / (kind + ".json")) == v[kind + "Sha"],
                     f"{self.name} frozen {kind} evidence differs")
-        if self.accepted:
+        if self.accepted and require_marker:
             require(self.marker.is_file() and not self.marker.is_symlink(), f"{self.name} has no regular owned applied marker")
             require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", self.manager.read(self.marker)),
                     f"{self.name} has an invalid applied marker")
@@ -200,9 +951,16 @@ class Batch:
 
     def phase(self):
         patch, module, marker, link = self.patch.is_dir(), self.module.is_dir(), present(self.marker), present(self.link)
-        if marker and not self.marker.is_file():
+        if marker and (not self.marker.is_file() or self.marker.is_symlink()):
             return "inconsistent"
+        operation = self.operation()
         if not patch:
+            if operation is not None and operation["phase"] == "cleanup" and operation["goal"] == "absent":
+                return "disabled-present" if module else "cleanup-pending"
+            if operation is not None and operation["direction"] == "load" and not module and not marker and link:
+                return "insertion-pending"
+            if operation is not None and operation["direction"] == "cancel" and operation["goal"] == "absent" and not marker and link:
+                return "disabled-present" if module else "cleanup-pending"
             if not module and not marker and not link:
                 return "absent"
             if marker and link:
@@ -218,9 +976,12 @@ class Batch:
             return "inconsistent"
         if enabled and not transition and marker:
             return "active"
-        if enabled and transition and not marker:
+        if enabled and not transition and not marker:
+            return "complete-unmarked"
+        if enabled and transition and (not marker or operation is not None and operation["direction"] == "cancel"):
             return "forward-transition"
-        if not enabled and marker:
+        if not enabled and (marker or operation is not None and operation["direction"] == "cancel"):
+
             return "reverse-transition"
         return "inconsistent"
 
@@ -230,20 +991,197 @@ class Batch:
             return
         self.marker.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.marker.with_name(self.marker.name + f".tmp.{os.getpid()}")
+        created = False
         try:
             value = self.manager.command("date", "--utc", "+%Y-%m-%dT%H:%M:%SZ")
-            temporary.write_text(value + "\n")
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            created = True
+            with os.fdopen(fd, "w") as handle:
+                handle.write(value + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, self.marker)
         except (OSError, Refusal) as error:
-            temporary.unlink(missing_ok=True)
+            if created:
+                temporary.unlink(missing_ok=True)
             raise Refusal(f"cannot record {self.name} application time") from error
 
-    def load(self):
+    @property
+    def operation_path(self):
+        return self.marker.with_name(self.name + ".operation.json")
+
+    def marker_identity(self):
+        if not present(self.marker):
+            return None
+        require(self.marker.is_file() and not self.marker.is_symlink(), "applied marker is not a regular owned file")
+        return hashlib.sha256(self.marker.read_bytes()).hexdigest()
+
+    def operation_binding(self, marker_required=True):
+        self.identity(require_marker=marker_required)
+        return {"schemaVersion": 1, "bootId": self.manager.boot_id(), "module": self.name,
+                "canonicalModule": self.data["variants"][0]["name"], "ordinal": self.ordinal,
+                "moduleSha256": hashlib.sha256(Path(self.variant["file"]).read_bytes()).hexdigest(),
+                "manifestSha256": hashlib.sha256(Path(self.variant["manifest"]).read_bytes()).hexdigest(),
+                "inspectionSha256": hashlib.sha256((Path(self.variant["evidence"]) / "inspection.json").read_bytes()).hexdigest(),
+                "closureSha256": hashlib.sha256((Path(self.variant["evidence"]) / "closure.json").read_bytes()).hexdigest(),
+                "publishedRelease": self.data["published"], "predecessorRelease": self.data["rollback"],
+                "ownedLinkTarget": str(self.manager.module_tree())}
+
+    def operation_directory(self, create=False):
+        parent = self.operation_path.parent
+        if create and not present(parent):
+            parent.mkdir(mode=0o700, parents=True)
+        if present(parent):
+            info = parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == self.manager.receipt_uid and not info.st_mode & 0o022,
+                    "operation directory is not owned and protected")
+        return parent
+
+    def operation(self):
+        self.operation_directory()
+        if not present(self.operation_path):
+            return None
+        try:
+            fd = os.open(self.operation_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == self.manager.receipt_uid
+                        and not info.st_mode & 0o022 and info.st_size <= 16384, "operation receipt is not owned and protected")
+                operation = json.load(handle, object_pairs_hook=unique_object)
+            require(isinstance(operation, dict) and type(operation.get("schemaVersion")) is int
+                    and type(operation.get("ordinal")) is int, "invalid operation receipt schema")
+            cleanup = operation.get("phase") == "cleanup" and operation.get("goal") == "absent" and operation.get("direction") in ("unload", "cancel") and not present(self.patch) and not present(self.module)
+            binding = self.operation_binding(marker_required=not cleanup)
+            require(isinstance(operation, dict) and set(operation) == set(binding) | {"originalMarker", "direction", "goal", "origin", "phase"},
+                    "invalid operation receipt schema")
+            require(all(operation[key] == value for key, value in binding.items()), "operation receipt identity differs")
+            require(operation["direction"] in ("load", "unload", "cancel") and operation["goal"] in ("active", "absent")
+                    and operation["origin"] in ("load", "unload", "legacy-forward")
+                    and operation["phase"] in ("pending", "reversing", "cleanup", "lost-race"), "invalid operation intent")
+            require(operation["direction"] != "load" or operation["origin"] == "load" and operation["originalMarker"] is None,
+                    "conflicting forward receipt")
+            require(operation["direction"] != "unload" or operation["origin"] == "unload" and operation["originalMarker"] is not None,
+                    "conflicting removal receipt")
+            require(operation["direction"] != "cancel" or
+                    (operation["goal"] == "active" and operation["origin"] == "unload" and operation["originalMarker"] is not None)
+                    or (operation["goal"] == "absent" and operation["origin"] in ("load", "legacy-forward") and operation["originalMarker"] is None),
+                    "conflicting cancellation receipt")
+            require(operation["phase"] != "lost-race" or operation["direction"] == "cancel" and operation["goal"] == "active",
+                    "invalid lost-race receipt")
+            marker = operation["originalMarker"]
+            require(marker is None or isinstance(marker, str) and re.fullmatch(r"[a-f0-9]{64}", marker), "invalid original marker identity")
+            if marker is not None:
+                require(self.marker_identity() == marker or cleanup and not present(self.marker), "original applied marker changed during operation")
+            else:
+                require(not present(self.marker) or operation["direction"] == "load" and operation["goal"] == "active",
+                        "unexpected applied marker during operation")
+            require(operation["direction"] != "load" or operation["goal"] == "active", "conflicting load intent")
+            require(operation["direction"] != "unload" or operation["goal"] == "absent", "conflicting unload intent")
+            return operation
+        except (OSError, ValueError, TypeError) as error:
+            raise Refusal(f"cannot read operation receipt: {error}") from error
+
+    def write_operation(self, operation):
+        parent = self.operation_directory(create=True)
+        temporary = parent / (self.operation_path.name + f".tmp.{os.getpid()}")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump(operation, handle, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.operation_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def intent(self, direction, goal, origin=None):
+        previous = self.operation()
+        if previous is not None:
+            require(previous["direction"] == direction and previous["goal"] == goal, "another operation is unfinished; use its exact command")
+            self.manager.admitted(self, direction, 1 if goal == "active" else 0)
+            return previous
+        operation = self.operation_binding() | {"originalMarker": self.marker_identity(), "direction": direction,
+                                               "goal": goal, "origin": origin or direction, "phase": "pending"}
+        self.manager.admitted(self, direction, 1 if goal == "active" else 0)
+        self.write_operation(operation)
+        return operation
+
+    def clear_operation(self):
+        if self.operation() is not None:
+            self.operation_path.unlink()
+
+    def verify_active(self):
         self.identity()
+        require(self.module.is_dir() and self.state() == (1, 0, 0), "module is not enabled and converged")
+        self.coverage()
+        self.manager.check_release(self.data["published"], "load convergence")
+        self.verify_link()
+
+    def converged(self, target):
+        if target == 1:
+            return self.patch.is_dir() and self.state() == (1, 0, 0)
+        if present(self.patch):
+            return False
+        root = self.patch.parent
+        require(root.is_dir() and os.access(root, os.R_OK | os.X_OK), "cannot verify livepatch disappearance", True)
+        self.manager.check_release(self.data["rollback"], "unload convergence")
+        return True
+
+    def observation(self):
+        selected = self.manager.batch(self.ordinal)
+        require(selected.name == self.name, "actual livepatch variant changed during discovery", True)
+        selected.identity()
+        selected.verify_link()
+        return selected
+
+    def wait_window(self, target):
+        self.manager.progress(f"waiting for {'forward' if target else 'reverse'} convergence: ordinal {self.ordinal}, module {self.name}, up to {self.manager.runtime['pollAttempts']} polls at {self.manager.runtime['pollInterval']} seconds")
+        for attempt in range(self.manager.runtime["pollAttempts"]):
+            if self.converged(target):
+                return True
+            try:
+                enabled, transition, replace = self.state()
+            except Refusal:
+                if target == 0 and self.converged(0):
+                    return True
+                self.report()
+                raise
+            require(not replace, f"{self.name} unexpectedly has replace=1")
+            require(enabled == target and (transition == 1 or target == 0 and transition == 0),
+                    f"{self.name} entered an unexpected {'reverse ' if not target else ''}state")
+            self.manager.poll_sleep(attempt)
+        return self.converged(target)
+
+    def check_pending_release(self, target):
+        operation = self.operation()
+        current = self.manager.uname()
+        if operation is not None and operation["direction"] == "cancel":
+            allowed = (self.data["published"],) if target else (self.data["published"], self.data["rollback"])
+        else:
+            allowed = (self.data["rollback"] if target else self.data["published"],)
+        require(current in allowed, f"uname release {current} does not match expected pending operation release {allowed}")
+
+    def wait(self, target):
+        if self.wait_window(target):
+            return
+        self.report()
+        self.manager.assist(self, target)
+        if self.converged(target):
+            return
+        if self.manager.diagnose(self, target):
+            return
+        raise Refusal(f"{self.name} did not {'converge within the activation deadline' if target else 'finish reverse transition within the deadline'}")
+
+    def load(self, selective=False):
+        self.identity()
+        operation = self.operation()
+        require(operation is None or operation["direction"] == "load", "load refuses unfinished unload/cancellation intent")
         phase = self.phase()
-        if phase == "absent":
+        if phase in ("absent", "insertion-pending"):
             self.manager.check_release(self.data["rollback"], "load preflight")
             self.ensure_link()
+            self.intent("load", "active")
             print(f"live-patches: loading and applying {self.name}...")
             try:
                 self.manager.command("insmod", self.variant["file"])
@@ -251,57 +1189,83 @@ class Batch:
                 self.report()
                 raise Refusal(f"loading and applying {self.name} FAILED")
         elif phase == "forward-transition":
-            self.ensure_link()
+            self.verify_link()
+            self.manager.check_release(self.data["rollback"], "forward resumption")
+            # Exact legacy in-flight transitions are resumable only selectively.
+            require(operation is not None or selective, "markerless legacy transition requires explicit load ORDINAL")
+            self.intent("load", "active")
+        elif phase == "complete-unmarked":
+            require(operation is not None or selective, "markerless completion requires explicit load ORDINAL")
+            self.verify_active()
+            self.intent("load", "active")
         elif phase == "active":
+            self.verify_active()
+            self.manager.admitted(self, "load", 1)
+            self.clear_operation()
             return
         else:
             raise Refusal(f"{self.name} is not safe to load from state {phase}")
-        for attempt in range(self.manager.runtime["pollAttempts"]):
-            enabled, transition, replace = self.state()
-            require(not replace, f"{self.name} unexpectedly has replace=1")
-            if enabled and not transition:
-                self.coverage()
-                self.manager.check_release(self.data["published"], "load convergence")
-                self.verify_link()
-                self.publish()
-                return
-            require(enabled == transition == 1, f"{self.name} entered an unexpected state")
-            self.manager.poll_sleep(attempt)
-        self.report()
-        raise Refusal(f"{self.name} did not converge within the activation deadline")
+        self.wait(1)
+        self.verify_active()
+        self.publish()
+        self.clear_operation()
 
-    def cleanup(self):
+    def cleanup(self, marker_required=True):
+        operation = self.operation()
         self.manager.check_release(self.data["rollback"], "unload cleanup")
-        require(self.marker.is_file(), f"{self.name} has no owned applied marker")
+        require(not present(self.patch), "registered livepatch entry remains before module removal")
+        require(not marker_required or self.marker.is_file() and not self.marker.is_symlink()
+                or operation is not None and operation["phase"] == "cleanup" and not present(self.module) and not present(self.marker), f"{self.name} has no owned applied marker")
+        if operation is not None:
+            operation["phase"] = "cleanup"
+            self.write_operation(operation)
         if self.module.is_dir():
             self.verify_link()
             try:
                 self.manager.command("rmmod", self.name)
             except Refusal as error:
                 raise Refusal(f"removing {self.name} FAILED") from error
-            require(not self.module.is_dir(), f"{self.name} remains loaded after removal")
+            require(not present(self.module), f"{self.name} remains loaded after removal")
         if present(self.link):
             self.verify_link()
             self.link.unlink()
-        self.marker.unlink()
+        if present(self.marker):
+            require(marker_required and self.marker.is_file() and not self.marker.is_symlink(), "unexpected applied marker during cancellation cleanup")
+            self.marker.unlink()
+        # Original marker may now be gone; remove only the previously verified receipt.
+        if present(self.operation_path):
+            self.operation_path.unlink()
 
     def unload(self):
-        self.identity()
+        operation = self.operation()
+        self.identity(require_marker=not (operation and operation["phase"] == "cleanup" and not present(self.module)))
+        if operation is not None and operation["direction"] == "cancel":
+            require(operation["goal"] == "active" and operation["phase"] == "lost-race" and not present(self.patch),
+                    "unload refuses unfinished cancellation; use cancel ORDINAL")
+            operation = operation | {"direction": "unload", "goal": "absent", "origin": "unload", "phase": "cleanup"}
+            self.write_operation(operation)
+        else:
+            require(operation is None or operation["direction"] == "unload", "unload refuses unfinished load; use cancel ORDINAL")
         phase = self.phase()
         if phase == "absent":
             self.manager.check_release(self.data["rollback"], "unload no-op")
             return
         if phase in ("disabled-present", "cleanup-pending"):
-            self.verify_link()
+            if present(self.link) or self.module.is_dir():
+                self.verify_link()
+            if operation is None:
+                self.intent("unload", "absent")
+            else:
+                self.manager.admitted(self, "unload", 0)
             self.cleanup()
             return
-        require(phase in ("active", "reverse-transition"), f"{self.name} is not safe to unload from state {phase}")
+        require(phase in ("active", "reverse-transition"), f"{self.name} is not safe to unload from state {phase}; use cancel ORDINAL for a forward transition")
         self.verify_link()
         enabled, transition, replace = self.state()
         require(not replace, f"{self.name} unexpectedly has replace=1")
         if enabled and not transition:
-            self.coverage()
-            self.manager.check_release(self.data["published"], "unload preflight")
+            self.verify_active()
+            self.intent("unload", "absent")
             try:
                 self.manager.command("disable", str(self.patch / "enabled"))
             except Refusal:
@@ -309,38 +1273,138 @@ class Batch:
                 raise Refusal(f"disabling {self.name} FAILED")
         else:
             require(not enabled, f"{self.name} is not safe to unload")
-        for attempt in range(self.manager.runtime["pollAttempts"]):
-            if not self.patch.is_dir():
-                self.manager.check_release(self.data["rollback"], "unload convergence")
-                break
-            try:
-                enabled, transition, replace = self.state()
-            except Refusal:
-                root = self.patch.parent
-                if root.is_dir() and os.access(root, os.R_OK | os.X_OK) and not present(self.patch):
-                    self.manager.check_release(self.data["rollback"], "unload convergence")
-                    break
-                self.report()
-                raise
-            require(not replace, f"{self.name} unexpectedly has replace=1")
-            require(not enabled and transition in (0, 1), f"{self.name} entered an unexpected reverse state")
-            if not transition:
-                self.manager.check_release(self.data["rollback"], "unload convergence")
-            self.manager.poll_sleep(attempt)
-        require(not self.patch.is_dir(), f"{self.name} did not finish reverse transition within the deadline")
+            self.intent("unload", "absent")
+        self.wait(0)
         self.cleanup()
+
+    def cancel(self):
+        operation = self.operation()
+        self.identity(require_marker=not (operation and operation["phase"] == "cleanup" and not present(self.module)))
+        if present(self.link) or not (operation and operation["phase"] == "cleanup"):
+            self.verify_link()
+        if operation is None or operation["direction"] != "cancel":
+            enabled, transition, replace = self.state()
+            require(transition == 1 and replace == 0, "cancel requires an in-progress transition")
+            if enabled:
+                require(self.marker_identity() is None, "forward cancellation has unexpected applied marker")
+                self.coverage()
+                self.manager.check_release(self.data["rollback"], "cancel forward admission")
+                require(operation is None or operation["direction"] == "load", "conflicting operation during cancel")
+                origin, goal = "load" if operation else "legacy-forward", "absent"
+            else:
+                require(self.marker_identity() is not None, "reverse cancellation requires original applied marker")
+                self.coverage()
+                self.manager.check_release(self.data["published"], "cancel reverse admission")
+                require(operation is None or operation["direction"] == "unload", "conflicting operation during cancel")
+                origin, goal = "unload", "active"
+            operation = self.operation_binding() | {"originalMarker": self.marker_identity(), "direction": "cancel", "goal": goal,
+                                                   "origin": origin, "phase": "reversing"}
+            # Intent precedes the one direction-changing write.
+            self.write_operation(operation)
+        require(operation["phase"] != "lost-race", "cancel-to-active lost the reverse-completion race; use unload ORDINAL for cleanup")
+        target = 1 if operation["goal"] == "active" else 0
+        self.manager.admitted(self, "cancel", target)
+        if target == 1 and not self.patch.is_dir():
+            operation["phase"] = "lost-race"
+            self.write_operation(operation)
+            raise Refusal("cancel-to-active lost the reverse-completion race; use unload ORDINAL for cleanup")
+        if self.patch.is_dir():
+            self.coverage()
+            enabled, transition, replace = self.state()
+            require(not replace, "cancel refuses replace=1")
+            if enabled != target:
+                if target == 1 and not transition:
+                    operation["phase"] = "lost-race"
+                    self.write_operation(operation)
+                    raise Refusal("cancel-to-active lost the reverse-completion race; use unload ORDINAL for cleanup")
+                try:
+                    self.manager.command("enable" if target else "disable", str(self.patch / "enabled"))
+                except Refusal:
+                    if target and (not self.patch.is_dir() or self.state()[:2] == (0, 0)):
+                        operation["phase"] = "lost-race"
+                        self.write_operation(operation)
+                    raise
+        self.wait(target)
+        if target:
+            self.verify_active()
+            require(self.marker_identity() == operation["originalMarker"], "cancel changed original marker")
+            self.clear_operation()
+        else:
+            self.cleanup(marker_required=operation["originalMarker"] is not None)
 
 
 class Manager:
-    def __init__(self, config):
+    def __init__(self, config, clock=time.monotonic, sleep=time.sleep):
+        self.clock, self.sleep = clock, sleep
+        self.consent_granted, self.approved, self.consent_boot = False, False, None
+        self.current_batch, self.current_target, self.active_guard = None, None, None
+        self.confirmed_actions = 0
         self.config = config
         self.runtime = config["runtime"]
+        self.receipt_uid = os.geteuid() if self.runtime["receiptUid"] == -1 else self.runtime["receiptUid"]
         self.count = len(config["batches"])
         self.names = {v["name"] for b in config["batches"] for v in b["variants"]}
 
     @staticmethod
     def log(message):
-        print("live-patches: " + str(message), file=sys.stderr)
+        try:
+            text = str(message)
+            tone = None
+            if "\n" not in text:
+                if isinstance(message, Refusal) or any(word in text.lower() for word in ("refused", "urgent", "unconfirmed", "failed")):
+                    tone = "red"
+                elif any(word in text for word in (" completed:", "process resumed or exited:", "action-outcome=OK", "action-outcome=EXIT")):
+                    tone = "green"
+                elif any(word in text.lower() for word in ("pending", "partial", "warning", "proposed pause", "sigstop/sigcont")):
+                    tone = "yellow"
+            print(styled("live-patches: " + text, tone, sys.stderr), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # A closed progress stream must never bypass resume cleanup.
+
+    def progress(self, message):
+        try:
+            if sys.stderr.isatty():
+                self.log(message)
+        except (OSError, ValueError):
+            pass
+
+    def admitted(self, batch, verb, target):
+        self.current_batch, self.current_target = batch, target
+        self.progress(f"starting {verb}: ordinal {batch.ordinal}, module {batch.name}, target {'active' if target else 'absent'}")
+
+    def snapshot(self, batch, target, phase):
+        self.progress(f"collecting blocker {phase}: ordinal {batch.ordinal}, module {batch.name}")
+        sample = collect_tasks(self, batch, target)
+        self.progress(f"blocker {phase} collected: discovery={'finished' if sample.complete else 'partial'}, processes={len(sample.groups)}, threads={sum(len(group.tasks) for group in sample.groups.values())}")
+        return sample
+
+    def interrupt_requested(self, signum):
+        self.log(f"interruption requested signal={signum}; no further actions will start")
+        guard = self.active_guard
+        if guard is not None and (guard.interruption is None or signum == signal.SIGINT):
+            guard.interruption = OperationInterrupted(signum)
+        if guard is not None and guard.committed:
+            group = guard.group
+            self.log(f"waiting for process to resume or exit: tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, earlier-resumes={self.confirmed_actions}")
+        else:
+            self.log(f"no process is currently paused; earlier-resumes={self.confirmed_actions}")
+
+    def interrupt_result(self):
+        batch = self.current_batch
+        if batch is None:
+            self.log("interrupted before a batch was admitted; no livepatch operation was finalized")
+            return
+        try:
+            state = self.global_state(batch)
+            if state[2] == 1:
+                outcome = f"kernel transition remains pending state={state[1:]}"
+            elif state[1:4] == (self.current_target, 0, 0):
+                outcome = f"kernel completion observed without manager finalization state={state[1:]}"
+            else:
+                outcome = f"kernel state requires inspection state={state[1:]}"
+        except (OSError, ValueError, Refusal):
+            outcome = "kernel state unreadable"
+        self.log(f"interrupted: ordinal={batch.ordinal}, module={batch.name}; {outcome}; retained receipt={batch.operation_path}; resume the same command or run cancel {batch.ordinal} to reverse a pending transition")
 
     def command(self, name, *arguments):
         try:
@@ -405,7 +1469,7 @@ class Manager:
 
     def poll_sleep(self, attempt):
         if attempt + 1 < self.runtime["pollAttempts"]:
-            time.sleep(float(self.runtime["pollInterval"]))
+            self.sleep(float(self.runtime["pollInterval"]))
 
     def batch(self, ordinal):
         return Batch(self, self.config["batches"][ordinal - 1])
@@ -415,6 +1479,8 @@ class Manager:
         for path in root.iterdir() if root.is_dir() else ():
             require(not present(path) or path.name in self.names, f"unsupported livepatch {path.name} is present")
         root = Path(self.runtime["appliedDir"])
+        for operation in root.glob("*.operation.json"):
+            require(operation.name[:-15] in self.names, f"manager-owned module {operation.name[:-15]} has an operation receipt but is not configured")
         for marker in root.glob("*.applied-at"):
             require(marker.name[:-11] in self.names, f"manager-owned module {marker.name[:-11]} is not configured")
 
@@ -423,8 +1489,20 @@ class Manager:
         tip, pending, partial = 0, None, False
         for ordinal in range(1, self.count + 1):
             batch = self.batch(ordinal)
-            batch.identity()
+            operation = batch.operation()
+            batch.identity(require_marker=not (operation and operation["phase"] == "cleanup" and not present(batch.module)))
             phase = batch.phase()
+            if operation is not None:
+                if present(batch.link) or operation["phase"] != "cleanup":
+                    batch.verify_link()
+                if phase == "active":
+                    if operation["direction"] == "load":
+                        phase = "complete-unmarked"
+                    elif operation["direction"] == "unload" and operation["phase"] == "pending":
+                        phase = "unload-pending"
+                    else:
+                        phase = "forward-transition"
+
             if phase == "active":
                 require(not partial, f"configured stack contains a gap before ordinal {ordinal}")
                 batch.coverage()
@@ -432,7 +1510,7 @@ class Manager:
                 tip = ordinal
             elif phase == "absent":
                 partial = True
-            elif phase in ("forward-transition", "reverse-transition", "disabled-present", "cleanup-pending"):
+            elif phase in ("forward-transition", "reverse-transition", "disabled-present", "cleanup-pending", "complete-unmarked", "insertion-pending", "unload-pending"):
                 require(not partial and pending is None, f"configured stack has ambiguous partial state at ordinal {ordinal}")
                 pending = (ordinal, phase)
                 partial = True
@@ -443,117 +1521,179 @@ class Manager:
             self.check_release(self.config["nativeModDir"] if not tip else self.batch(tip).data["published"], "stack preflight")
         return tip, pending
 
-    def inventory(self):
+    def inventory(self, json_output=False):
+        errors = []
+        def diagnostic(message):
+            errors.append(str(message))
+            self.log(message)
+        current = None
         rows, seen = [], set()
         error, ambiguous, prefix, expected = False, False, True, self.config["nativeModDir"]
         for ordinal in range(1, self.count + 1):
             data = self.config["batches"][ordinal - 1]
             canonical = data["variants"][0]["name"]
-            enabled = transition = replace = "missing"
-            state, loaded, variant, name = "configured-not-loaded", "no", "canonical", canonical
+            seen.update(v["name"] for v in data["variants"])
             try:
-                batch = self.batch(ordinal)
-            except Refusal as failure:
-                self.log(failure)
+                enabled = transition = replace = "missing"
+                state, loaded, variant, name = "configured-not-loaded", "no", "canonical", canonical
+                try:
+                    batch = self.batch(ordinal)
+                except Refusal as failure:
+                    diagnostic(failure)
+                    error, ambiguous, prefix = True, True, False
+                    seen.update(v["name"] for v in data["variants"])
+                    rows.append([ordinal, data["release"], "unavailable", "yes", "yes", "unreadable", "unreadable", "unreadable", "partial/inconsistent", canonical, "ambiguous"])
+                    continue
+                name, variant = batch.name, "accepted" if batch.accepted else "canonical"
+                unfinished = False
+                try:
+                    unfinished = batch.operation() is not None
+                except Refusal as failure:
+                    diagnostic(failure)
+                    error, unfinished = True, True
+                seen.add(name)
+                if batch.patch.is_dir():
+                    loaded = "yes"
+                    states = []
+                    for field in ("enabled", "transition", "replace"):
+                        try:
+                            states.append(str(self.boolean(batch.patch / field)))
+                        except Refusal as failure:
+                            diagnostic(failure)
+                            error = True
+                            states.append("unreadable")
+                    enabled, transition, replace = states
+                    if states == ["1", "0", "0"]:
+                        state = "partial/inconsistent"
+                        if not batch.module.is_dir():
+                            diagnostic(f"kernel module {name} is missing during inventory")
+                        elif not batch.marker.is_file() or batch.marker.is_symlink():
+                            diagnostic(f"applied marker {batch.marker} is missing or not a regular owned file during inventory")
+                        if batch.module.is_dir() and batch.marker.is_file() and not batch.marker.is_symlink():
+                            try:
+                                batch.identity()
+                                batch.coverage()
+                                batch.verify_link()
+                                state = "active"
+                            except Refusal as failure:
+                                diagnostic(failure)
+                                error |= failure.collection
+                    else:
+                        state = "transitioning" if transition == "1" else "partial/inconsistent"
+                elif batch.module.is_dir() and batch.marker.is_file():
+                    loaded, enabled, transition, replace, state = "yes", "0", "0", "0", "disabled-present"
+                elif not batch.module.is_dir() and batch.marker.is_file() and present(batch.link):
+                    enabled, transition, replace, state = "0", "0", "0", "cleanup-pending"
+                elif batch.module.is_dir() or present(batch.marker) or present(batch.link):
+                    loaded = "yes" if batch.module.is_dir() or present(batch.marker) else "no"
+                    state = "partial/inconsistent"
+                if batch.accepted and state in ("disabled-present", "cleanup-pending"):
+                    try:
+                        batch.identity()
+                        batch.verify_link()
+                    except Refusal as failure:
+                        diagnostic(failure)
+                        error |= failure.collection
+                        state = "partial/inconsistent"
+                if unfinished and state == "active":
+                    state = "partial/inconsistent"
+                if state == "active":
+                    if prefix:
+                        expected = data["release"]
+                    else:
+                        state, ambiguous = "partial/inconsistent", True
+                else:
+                    if state in ("disabled-present", "cleanup-pending") and not prefix:
+                        state, ambiguous = "partial/inconsistent", True
+                    if state in ("transitioning", "partial/inconsistent"):
+                        ambiguous = True
+                    prefix = False
+                rows.append([ordinal, data["release"], name, "yes", loaded, enabled, transition, replace, state, canonical, variant])
+            except (OSError, ValueError, Refusal) as failure:
+                diagnostic(f"ordinal {ordinal} ({canonical}) inventory collection: {failure}")
                 error, ambiguous, prefix = True, True, False
-                seen.update(v["name"] for v in data["variants"])
-                rows.append([ordinal, data["release"], "unavailable", "yes", "yes", "unreadable", "unreadable", "unreadable", "partial/inconsistent", canonical, "ambiguous"])
-                continue
-            name, variant = batch.name, "accepted" if batch.accepted else "canonical"
-            seen.add(name)
-            if batch.patch.is_dir():
-                loaded = "yes"
+        root = Path(self.runtime["livepatchRoot"])
+        try:
+            entries = sorted(root.iterdir()) if root.is_dir() else []
+        except OSError as failure:
+            diagnostic(failure)
+            error, ambiguous, prefix = True, True, False
+            entries = []
+        for path in entries:
+            try:
+                if path.name in seen or not present(path):
+                    continue
+                seen.add(path.name)
                 states = []
                 for field in ("enabled", "transition", "replace"):
                     try:
-                        states.append(str(self.boolean(batch.patch / field)))
+                        states.append(str(self.boolean(path / field)))
                     except Refusal as failure:
-                        self.log(failure)
+                        diagnostic(failure)
                         error = True
                         states.append("unreadable")
-                enabled, transition, replace = states
-                if states == ["1", "0", "0"]:
-                    state = "partial/inconsistent"
-                    if not batch.module.is_dir():
-                        self.log(f"kernel module {name} is missing during inventory")
-                    elif not batch.marker.is_file() or batch.marker.is_symlink():
-                        self.log(f"applied marker {batch.marker} is missing or not a regular owned file during inventory")
-                    if batch.module.is_dir() and batch.marker.is_file() and not batch.marker.is_symlink():
-                        try:
-                            batch.identity()
-                            batch.coverage()
-                            batch.verify_link()
-                            state = "active"
-                        except Refusal as failure:
-                            self.log(failure)
-                            error |= failure.collection
-                else:
-                    state = "transitioning" if transition == "1" else "partial/inconsistent"
-            elif batch.module.is_dir() and batch.marker.is_file():
-                loaded, enabled, transition, replace, state = "yes", "0", "0", "0", "disabled-present"
-            elif not batch.module.is_dir() and batch.marker.is_file() and present(batch.link):
-                enabled, transition, replace, state = "0", "0", "0", "cleanup-pending"
-            elif batch.module.is_dir() or present(batch.marker) or present(batch.link):
-                loaded = "yes" if batch.module.is_dir() or present(batch.marker) else "no"
-                state = "partial/inconsistent"
-            if batch.accepted and state in ("disabled-present", "cleanup-pending"):
-                try:
-                    batch.identity()
-                    batch.verify_link()
-                except Refusal as failure:
-                    self.log(failure)
-                    error |= failure.collection
-                    state = "partial/inconsistent"
-            if state == "active":
-                if prefix:
-                    expected = data["release"]
-                else:
-                    state, ambiguous = "partial/inconsistent", True
-            else:
-                if state in ("disabled-present", "cleanup-pending") and not prefix:
-                    state, ambiguous = "partial/inconsistent", True
-                if state in ("transitioning", "partial/inconsistent"):
-                    ambiguous = True
-                prefix = False
-            rows.append([ordinal, data["release"], name, "yes", loaded, enabled, transition, replace, state, canonical, variant])
-        root = Path(self.runtime["livepatchRoot"])
-        for path in sorted(root.iterdir()) if root.is_dir() else ():
-            if path.name in seen or not present(path):
-                continue
-            seen.add(path.name)
-            states = []
-            for field in ("enabled", "transition", "replace"):
-                try:
-                    states.append(str(self.boolean(path / field)))
-                except Refusal as failure:
-                    self.log(failure)
-                    error = True
-                    states.append("unreadable")
-            state = "transitioning" if states[1] == "1" else "loaded-not-configured" if states[0] in ("0", "1") else "metadata-unavailable"
-            rows.append(["unavailable", "unavailable", path.name, "no", "yes", *states, state, "unavailable", "unconfigured"])
-            ambiguous = True
-        for marker in sorted(Path(self.runtime["appliedDir"]).glob("*.applied-at")):
-            name = marker.name[:-11]
-            if name in seen or not (Path(self.runtime["sysModuleRoot"]) / name).is_dir():
-                continue
-            state = "disabled-present" if marker.is_file() and not marker.is_symlink() else "partial/inconsistent"
-            rows.append(["unavailable", "unavailable", name, "no", "yes", 0, 0, 0, state, "unavailable", "unconfigured"])
-            ambiguous = True
+                state = "transitioning" if states[1] == "1" else "loaded-not-configured" if states[0] in ("0", "1") else "metadata-unavailable"
+                rows.append(["unavailable", "unavailable", path.name, "no", "yes", *states, state, "unavailable", "unconfigured"])
+                ambiguous = True
+            except (OSError, ValueError, Refusal) as failure:
+                diagnostic(f"module {path.name} inventory collection: {failure}")
+                error, ambiguous, prefix = True, True, False
+        try:
+            marker_root = Path(self.runtime["appliedDir"])
+            markers = sorted(path for path in marker_root.iterdir() if path.name.endswith(".applied-at")) if marker_root.is_dir() else []
+        except OSError as failure:
+            diagnostic(failure)
+            error, ambiguous, prefix = True, True, False
+            markers = []
+        for marker in markers:
+            try:
+                name = marker.name[:-11]
+                if name in seen or not (Path(self.runtime["sysModuleRoot"]) / name).is_dir():
+                    continue
+                state = "disabled-present" if marker.is_file() and not marker.is_symlink() else "partial/inconsistent"
+                rows.append(["unavailable", "unavailable", name, "no", "yes", 0, 0, 0, state, "unavailable", "unconfigured"])
+                ambiguous = True
+            except (OSError, ValueError, Refusal) as failure:
+                diagnostic(f"marker {marker.name} inventory collection: {failure}")
+                error, ambiguous, prefix = True, True, False
         disagreement = False
         try:
             current = self.uname()
             require(re.fullmatch(r"[0-9A-Za-z._+-]+", current), "cannot parse uname release during inventory", True)
             if not ambiguous and current != expected:
-                self.log(f"uname release {current} does not match expected {expected} during inventory")
+                diagnostic(f"uname release {current} does not match expected {expected} during inventory")
                 disagreement = True
-        except Refusal as failure:
-            self.log(failure)
+        except (OSError, ValueError, Refusal) as failure:
+            diagnostic(f"uname inventory collection: {failure}")
+            current = None
             error, disagreement = True, True
-        keys = ("ordinal", "release", "module", "configured", "present", "enabled", "transition", "replace", "state", "canonical-module", "accepted-variant")
+        keys = ("ordinal", "release", "module", "configured", "present", "enabled", "transition", "replace", "state", "canonicalModule", "acceptedVariant")
+        modules = []
         for row in rows:
             if disagreement and row[3] == "yes" and row[8] == "active":
                 row[8] = "partial/inconsistent"
-            print(" ".join(f"{k}={v}" for k, v in zip(keys, row)))
+            row = [None if value == "unavailable" else value for value in row]
+            row[3:5] = [value == "yes" for value in row[3:5]]
+            row[5:8] = [int(value) if str(value) in ("0", "1") else value for value in row[5:8]]
+            modules.append(dict(zip(keys, row)))
+        modules.sort(key=lambda row: (not row["configured"], row["ordinal"] or 0, row["module"] or ""))
+        data = {"schemaVersion": 1, "kind": "status", "complete": not error,
+                "currentRelease": current, "expectedRelease": None if ambiguous else expected,
+                "modules": modules, "errors": errors}
+        if json_output:
+            print(json.dumps(data, ensure_ascii=True))
+        else:
+            headers = ["ORDINAL", "RELEASE", "MODULE", "CONFIGURED", "PRESENT", "ENABLED", "TRANSITION", "REPLACE", "STATE", "VARIANT"]
+            fields = ("ordinal", "release", "module", "configured", "present", "enabled", "transition", "replace", "state", "acceptedVariant")
+            print(table(headers, [[row[key] if row[key] is not None else "unavailable" for key in fields] for row in modules], numeric=(0,),
+                        styles=lambda row, column, value: "bold" if row == 0 else ("green" if value == "active" else "yellow" if value != "configured-not-loaded" else None) if column == 8 else None))
+            notes = [f"Ordinal {row['ordinal']} canonical module: {escaped(row['canonicalModule'])}"
+                     for row in modules if row["canonicalModule"] is not None
+                     and row["canonicalModule"] != row["module"]]
+            notes.extend(styled("inventory: " + escaped(message), "red" if error else "yellow", sys.stdout) for message in errors)
+            if notes:
+                print()
+                print("\n".join(notes))
         if error:
             self.log("inventory collection failed; partial results shown")
         return int(error)
@@ -563,16 +1703,17 @@ class Manager:
         if verb == "load":
             if ordinal is not None:
                 if ordinal <= tip:
+                    self.admitted(self.batch(ordinal), "load", 1)
                     return
                 require(ordinal == tip + 1, f"ordinal {ordinal} is not the next configured batch")
-                require(pending is None or pending == (ordinal, "forward-transition"), f"ordinal {ordinal} cannot be loaded while ordinal {pending}")
-                self.batch(ordinal).load()
+                require(pending is None or pending[0] == ordinal and pending[1] in ("forward-transition", "complete-unmarked", "insertion-pending"), f"ordinal {ordinal} cannot be loaded while ordinal {pending}")
+                self.batch(ordinal).load(selective=True)
                 new_tip, new_pending = self.scan()
                 require(new_tip == ordinal and new_pending is None, f"ordinal {ordinal} did not become the verified active tip")
                 return
             while tip != self.count or pending:
                 next_ordinal = tip + 1
-                require(pending is None or pending == (next_ordinal, "forward-transition"), f"configured stack cannot continue from ordinal {pending}")
+                require(pending is None or pending[0] == next_ordinal and pending[1] in ("forward-transition", "complete-unmarked", "insertion-pending"), f"configured stack cannot continue from ordinal {pending}")
                 self.batch(next_ordinal).load()
                 tip, pending = self.scan()
         else:
@@ -585,7 +1726,7 @@ class Manager:
                     if pending is None and ordinal == tip + 1:
                         return
                     require(ordinal == target, f"ordinal {ordinal} is not the active tip")
-                require(pending is None or pending[1] in ("reverse-transition", "disabled-present", "cleanup-pending"),
+                require(pending is None or pending[1] in ("reverse-transition", "disabled-present", "cleanup-pending", "unload-pending"),
                         f"configured stack cannot unload from ordinal {target} state {pending}")
                 self.batch(target).unload()
                 tip, pending = self.scan()
@@ -593,28 +1734,317 @@ class Manager:
                     require(tip == ordinal - 1 and pending is None, f"ordinal {ordinal} did not leave the expected prefix")
                     return
 
-    def run(self, arguments):
-        if not arguments or arguments[0] not in ("load", "unload", "list", "status") or len(arguments) > 2:
-            raise Refusal("usage: live-patches load [N]|unload [N]|list|status")
+    def boot_id(self):
+        try:
+            value = (Path(self.runtime["procRoot"]) / "sys/kernel/random/boot_id").read_text().strip()
+            require(str(uuid.UUID(value)) == value, "invalid boot ID", True)
+            return value
+        except (OSError, ValueError) as error:
+            raise Refusal(f"cannot collect boot ID: {error}", True) from error
+
+    def global_state(self, batch):
+        return (batch.name, *batch.state(), self.uname())
+
+    def diagnose(self, batch, target):
+        if batch.converged(target):
+            return True
+        sample = collect_tasks(self, batch, target)
+        try:
+            if batch.converged(target):
+                return True
+            self.log(sample.render(stream=sys.stderr))
+            return False
+        finally:
+            sample.close()
+
+    def blockers(self, ordinal, json_output=False):
+        batch = self.batch(ordinal)
+        batch.identity()
+        sample = TaskSample(None, None, ordinal)
+        # Identity/argument errors above remain exit 1. Collection failures below
+        # produce a valid partial document and exit 2.
+        def observation():
+            return self.global_state(batch) if present(batch.patch) else (batch.name, 0, 0, 0, self.uname())
+        try:
+            before = observation()
+            require(before[3] == 0, "blockers refuses replace=1")
+            sample.state = before
+            sample.boot = self.boot_id()
+            if before[2] == 1:
+                sample = collect_tasks(self, batch, before[1])
+            else:
+                sample.after = observation()
+                require(sample.after == before, "global state changed during blocker read", True)
+        except (OSError, ValueError, Refusal) as error:
+            if isinstance(error, Refusal) and not error.collection:
+                raise
+            sample.incomplete(error)
+        try:
+            sample.bound()
+            print(json.dumps(sample.model(), ensure_ascii=True) if json_output else sample.render(stream=sys.stdout))
+            return 0 if sample.complete else 2
+        finally:
+            sample.close()
+
+    def excluded_pids(self):
+        excluded, pid = {1}, os.getpid()
+        root = Path(self.runtime["procRoot"])
+        while pid > 1:
+            require(pid not in excluded, "cyclic manager ancestry", True)
+            excluded.add(pid)
+            fd = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            try:
+                pid = proc_stat(fd)["parent"]
+            finally:
+                os.close(fd)
+        return excluded
+
+    def consent(self, batch, target):
+        self.log("This process list is an overview. If you approve assistance, the manager refreshes the list before every round and may pause processes that arrive later. A process may be paused more than once. Pauses can affect application timeouts and leases.")
+        if self.approved:
+            self.log("--yes approves pause/resume assistance for this invocation")
+            return True
+        if not sys.stdin.isatty():
+            self.log(f"no TTY: repeat the exact command with --yes to approve assistance; inspect live-patches blockers {batch.ordinal}")
+            return False
+        self.log("Pause and resume persistent blocker processes until the transition completes? [y/N]")
+        while not batch.converged(target):
+            if select.select([sys.stdin], [], [], 1)[0]:
+                return sys.stdin.readline().strip().lower() in ("y", "yes")
+        return False  # The caller checks convergence before treating this as decline.
+
+    def space_samples(self, batch, target):
+        self.progress("waiting 15 seconds before blocker sample 2")
+        start = self.clock()
+        while self.clock() - start < 15:
+            if batch.converged(target):
+                return True
+            self.sleep(min(1, 15 - (self.clock() - start)))
+        return batch.converged(target)
+
+    def assist(self, batch, target):
+        if batch.converged(target):
+            return True
+        overview, first, second = None, None, None
+        previous, repeats, round_number = set(), {}, 0
+        try:
+            batch.check_pending_release(target)
+            if not self.consent_granted:
+                overview = self.snapshot(batch, target, "overview")
+                if batch.converged(target):
+                    return True
+                require(overview.global_valid and overview.root_valid and not overview.truncated and overview.state[1:4] == (target, 1, 0), "blocker overview has invalid global state or exceeded a hard discovery limit")
+                self.log(f"current overview: {len(overview.groups)} affected processes")
+                if not overview.complete:
+                    self.log("Discovery is partial; each candidate group requires independent action checks.")
+                self.log(overview.render(stream=sys.stderr))
+                boot = overview.boot
+                overview.close()  # No overview descriptor survives a slow prompt.
+                approved = self.consent(batch, target)
+                if batch.converged(target):
+                    return True
+                require(approved, "task-pause assistance declined; transition remains pending")
+                self.consent_granted, self.consent_boot = True, boot
+            while not batch.converged(target):
+                require(self.boot_id() == self.consent_boot, "boot identity changed after approval")
+                batch.check_pending_release(target)
+                first = self.snapshot(batch, target, "sample 1")
+                if batch.converged(target):
+                    return True
+                require(first.global_valid and first.root_valid and not first.truncated and first.boot == self.consent_boot and first.state[1:4] == (target, 1, 0),
+                        "first blocker sample has invalid global state or exceeded a hard discovery limit")
+                if self.space_samples(batch, target):
+                    return True
+                second = self.snapshot(batch, target, "sample 2")
+                if batch.converged(target):
+                    return True
+                require(second.global_valid and second.root_valid and not second.truncated and first.state == second.state and first.boot == second.boot,
+                        "second blocker sample has invalid global state or exceeded a hard discovery limit")
+                groups, excluded = [], self.excluded_pids()
+                current = {(group.pid, group.start) for group in second.groups.values()}
+                thread_count = sum(len(group.tasks) for group in second.groups.values())
+                current_display = second.render(stream=sys.stderr)
+                for pid, group in second.groups.items():
+                    other = first.groups.get(pid)
+                    if pid in first.ineligible or pid in second.ineligible:
+                        self.log(f"TGID {pid} has an uninspectable observation; excluded from this action round")
+                        continue
+                    if other is None or group.start != other.start:
+                        continue
+                    retained = {tid: task for tid, task in group.tasks.items()
+                                if tid in other.tasks and task["start"] == other.tasks[tid]["start"]}
+                    for tid in set(group.tasks) - set(retained):
+                        os.close(group.tasks[tid]["fd"])
+                    group.tasks = retained
+                    if not retained:
+                        continue
+                    try:
+                        require(pid not in excluded, f"TGID {pid} is a critical process")
+                        if group.bind() is False:
+                            continue
+                    except (OSError, ValueError, Refusal) as error:
+                        if isinstance(error, ProcessLookupError) and descriptor_exited(group.fd):
+                            continue
+                        raise TaskActionFailure(f"action admission refused for TGID {pid} start={group.start}: {error}",
+                                                cleanup_confirmed=True) from error
+                    groups.append(group)
+                require(groups or not (first.ineligible | second.ineligible),
+                        f"no inspectable persistent group; uninspectable TGIDs: {sorted(first.ineligible | second.ineligible)}")
+                round_number += 1
+                self.log(f"assistance round {round_number}: current processes={len(current)}, current threads={thread_count}, eligible processes={len(groups)}, new processes={len(current - previous)}, exited processes={len(previous - current)}")
+                self.log(current_display)
+                # History is bounded to this round's live identities; it never
+                # retains descriptors or suppresses repeat actions.
+                repeats = {identity: repeats.get(identity, 0) for identity in current}
+                for group in groups:
+                    if batch.converged(target):
+                        return True
+                    require(self.global_state(batch) == second.state and self.boot_id() == second.boot,
+                            "transition identity changed after approval")
+                    batch.identity()
+                    batch.verify_link()
+                    try:
+                        if group.exited():
+                            self.log(f"TGID {group.pid} exited; skipped without signaling a replacement")
+                            continue
+                        if group.revalidate(1 - target) is False:
+                            self.log(f"TGID {group.pid} has no surviving persistent blocker; skipped this round")
+                            continue
+                    except (OSError, ValueError, Refusal) as error:
+                        if isinstance(error, OSError) and group.exited():
+                            self.log(f"TGID {group.pid} exited; skipped")
+                            continue
+                        raise TaskActionFailure(f"action admission refused for TGID {group.pid} start={group.start}: {error}",
+                                                cleanup_confirmed=True) from error
+                    identity = (group.pid, group.start)
+                    repeats[identity] += 1
+                    self.log(f"assistance round {round_number}: process tgid={group.pid}, start={group.start}, pause count={repeats[identity]}")
+                    def before_stop():
+                        if batch.converged(target):
+                            return False
+                        selected = self.batch(batch.ordinal)
+                        require(selected.name == batch.name, "actual livepatch variant changed before STOP")
+                        require(self.global_state(selected) == second.state and self.boot_id() == second.boot,
+                                "transition changed immediately before STOP")
+                        selected.identity()
+                        selected.verify_link()
+                        selected.check_pending_release(target)
+                        return group.revalidate(1 - target) is not False
+                    self.log(f"proposed pause: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, module={batch.name}, target={target}")
+                    def cleaned(outcome, stopped):
+                        if stopped:
+                            self.confirmed_actions += 1
+                            self.log(f"process resumed or exited: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, outcome={outcome}")
+                        self.active_guard = None
+                    try:
+                        self.active_guard = PauseGuardian(group, clock=self.clock, cleanup=cleaned)
+                        outcome = self.active_guard.pause(progressed=lambda: batch.converged(target), before_stop=before_stop)
+                        self.active_guard = None
+                    except InterruptedError:
+                        raise
+                    except (OSError, Refusal) as error:
+                        raise TaskActionFailure(f"task-pause action failed for TGID {group.pid} start={group.start}; cleanup attempted: {error}") from error
+                    self.log(f"action-outcome={outcome}")
+                previous = current
+                first.close()
+                second.close()
+                first = second = None
+                if not batch.converged(target):
+                    self.progress("transition is still pending; starting another blocker round")
+            return True
+        except (InterruptedError, TaskActionFailure):
+            raise
+        except (OSError, ValueError, Refusal) as failure:
+            self.log(f"task-pause assistance refused: {failure}")
+            for sample in (first, second):
+                if sample is not None:
+                    self.log(sample.render(stream=sys.stderr))
+            return False
+        finally:
+            for sample in (overview, first, second):
+                if sample is not None:
+                    sample.close()
+
+    def cancel(self, ordinal):
+        tip, pending = self.scan()
+        require(pending is not None and pending[0] == ordinal and ordinal == tip + 1,
+                "cancel requires the unique configured partial tip and absent descendants")
+        self.batch(ordinal).cancel()
+        self.scan()
+
+    @staticmethod
+    def parse(arguments, count):
+        usage = "usage: live-patches load [ORDINAL] [--yes]|unload [ORDINAL] [--yes]|cancel ORDINAL [--yes]|blockers ORDINAL [--json]|list [--json]|status [--json]|--help"
+        require(bool(arguments), usage)
         verb = arguments[0]
+        if verb == "--help":
+            require(len(arguments) == 1, usage)
+            return verb, None, False, False
+        require(verb in ("load", "unload", "cancel", "blockers", "list", "status"), usage)
+        tokens = arguments[1:]
+        mutating = verb in ("load", "unload", "cancel")
+        require(tokens.count("--yes") <= 1 and (mutating or "--yes" not in tokens), usage)
+        require(tokens.count("--json") <= 1 and (not mutating or "--json" not in tokens), usage)
+        approved, json_output = "--yes" in tokens, "--json" in tokens
+        operands = [token for token in tokens if token not in ("--yes", "--json")]
+        require(len(operands) <= 1 and (mutating or verb == "blockers" or not operands), usage)
+        require(verb not in ("cancel", "blockers") or len(operands) == 1, usage)
         ordinal = None
-        if len(arguments) == 2:
-            require(verb in ("load", "unload") and re.fullmatch(r"[1-9][0-9]*", arguments[1]) and int(arguments[1]) <= self.count,
-                    "usage: live-patches load [N]|unload [N]|list|status")
-            ordinal = int(arguments[1])
+        if operands:
+            require(re.fullmatch(r"[1-9][0-9]*", operands[0]) and int(operands[0]) <= count, usage)
+            ordinal = int(operands[0])
+        return verb, ordinal, approved, json_output
+
+    def run(self, arguments):
+        global JSON_OUTPUT
+        JSON_OUTPUT = "--json" in arguments
+        verb, ordinal, self.approved, json_output = self.parse(arguments, self.count)
+        if verb == "--help":
+            print("live-patches load [ORDINAL] [--yes]\nlive-patches unload [ORDINAL] [--yes]\nlive-patches cancel ORDINAL [--yes]\nlive-patches blockers ORDINAL [--json]\nlive-patches list|status [--json]\nlive-patches --help\nSee live-patches(8). --yes approves pause/resume assistance for this invocation. Assistance continues until convergence or Ctrl-C; each pause is bounded. --yes bypasses no safety check.")
+            return 0
         if verb in ("list", "status"):
-            return self.inventory()
+            return self.inventory(json_output)
+        if verb == "blockers":
+            return self.blockers(ordinal, json_output)
+        self.log("Persistent transition blockers may require briefly pausing and resuming complete processes, including container workloads; explicit consent is required before SIGSTOP/SIGCONT.")
+        require(os.geteuid() == self.receipt_uid, "manager mutation requires the configured receipt owner")
         lock = Path(self.runtime["lockFile"])
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("w") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            self.mutate(verb, ordinal)
+            handlers = {}
+            def interrupted(signum, _frame):
+                self.interrupt_requested(signum)
+                raise OperationInterrupted(signum)
+            try:
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    handlers[sig] = signal.signal(sig, interrupted)
+                if verb == "cancel":
+                    self.cancel(ordinal)
+                else:
+                    self.mutate(verb, ordinal)
+                batch = self.current_batch
+                self.log(f"{verb} completed: ordinal={batch.ordinal if batch else ordinal}, module={batch.name if batch else 'verified-stack'}, target={'active' if self.current_target else 'absent' if batch else 'verified'}")
+            except OperationInterrupted:
+                self.interrupt_result()
+                raise
+            except (OSError, ValueError, Refusal) as error:
+                self.log(f"{verb} refused; recorded intent was retained when present: {error}")
+                raise
+            finally:
+                for sig, previous in handlers.items():
+                    signal.signal(sig, previous)
         return 0
 
 
 def main():
+    global JSON_OUTPUT
+    JSON_OUTPUT = "--json" in sys.argv[2:]
     try:
         return Manager(load_config(sys.argv[1])).run(sys.argv[2:])
+    except OperationInterrupted as error:
+        Manager.log(f"{error}; inspect status and the retained operation receipt")
+        return 128 + error.signum
     except Refusal as error:
         Manager.log(error)
         return 1

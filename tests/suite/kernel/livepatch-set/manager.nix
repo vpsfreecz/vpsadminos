@@ -576,21 +576,33 @@ let
           Integer(guest.succeeds("cat #{STACK_VALUE}")[1].strip, 10)
         end
 
+        inventory = lambda do |guest|
+          data = JSON.parse(guest.succeeds('live-patches status --json')[1])
+          expect(data.keys.sort).to eq(%w[complete currentRelease errors expectedRelease kind modules schemaVersion].sort)
+          expect(data.values_at('schemaVersion', 'kind', 'complete')).to eq([1, 'status', true])
+          data.fetch('modules').each do |row|
+            expect(row.keys.sort).to eq(%w[ordinal release module configured present enabled transition replace state canonicalModule acceptedVariant].sort)
+            expect([true, false]).to include(row.fetch('configured'))
+            expect([true, false]).to include(row.fetch('present'))
+          end
+          data
+        end
+
         configured_modules = lambda do |guest|
-          output = guest.succeeds('live-patches status')[1]
-          modules = output.scan(/\bmodule=([a-z0-9_]+)\b/).flatten
-          expect(modules.length).to eq(3)
+          rows = inventory.call(guest).fetch('modules')
+          expect(rows.map { |row| row.fetch('ordinal') }).to eq([1, 2, 3])
+          expect(rows.map { |row| row.fetch('configured') }).to eq([true] * 3)
+          modules = rows.map { |row| row.fetch('module') }
           expect(modules.uniq.length).to eq(3)
           modules
         end
 
         status_state = lambda do |guest, ordinal, state|
-          output = guest.succeeds('live-patches status')[1]
-          row = output.lines.find { |line| line.start_with?("ordinal=#{ordinal} ") }
-          expect(row).not_to be_nil
-          expect(row).to include("ordinal=#{ordinal}")
-          expect(row).to include("state=#{state}")
-          output
+          data = inventory.call(guest)
+          rows = data.fetch('modules').select { |row| row.fetch('ordinal') == ordinal }
+          expect(rows.length).to eq(1)
+          expect(rows.first.fetch('state')).to eq(state)
+          data
         end
 
         describe 'production livepatch manager private stack', order: :defined do
@@ -634,9 +646,10 @@ let
 
           it 'reports loaded modules after a generation rollback without adopting them' do
             machine.succeeds('${rootOnlySystem}/bin/switch-to-configuration test', timeout: 180)
-            status = machine.succeeds('live-patches status')[1]
-            expect(status).to include('configured=yes present=yes')
-            expect(status.scan('configured=no present=yes').length).to eq(2)
+            rows = inventory.call(machine).fetch('modules')
+            expect(rows.length).to eq(3)
+            expect(rows.first.values_at('ordinal', 'configured', 'present', 'state')).to eq([1, true, true, 'active'])
+            expect(rows.drop(1).map { |row| row.values_at('ordinal', 'configured', 'present', 'acceptedVariant') }).to eq([[nil, false, true, 'unconfigured']] * 2)
             machine.fails('live-patches unload', timeout: 60)
             expect(machine.succeeds('uname -r')[1].strip).to eq('${kernelVersion}.3')
             expect(stack_value.call(machine)).to eq(3)

@@ -100,18 +100,28 @@ let
     true;
   configValidation = releaseValidation && configuredTargetValidation && memberValidation;
   validatedTargetEligible = targetEligible && memberValidation;
-  expectedInventory = pkgs.writeText "livepatch-regression-inventory-${setId}" (
-    lib.concatMapStringsSep "\n" (
-      index:
-      let
-        planned = builtins.elemAt plannedMembers index;
-        captured = builtins.elemAt capturedMembers index;
-      in
-      "ordinal=${toString planned.releaseOrdinal} release=${planned.release} "
-      + "module=${captured.identity.moduleName} configured=yes present=yes enabled=1 "
-      + "transition=0 replace=0 state=active"
-    ) (lib.range 0 (builtins.length plannedMembers - 1))
-    + "\n"
+  expectedInventory = pkgs.writeText "livepatch-regression-inventory-${setId}.json" (
+    builtins.toJSON {
+      schemaVersion = 1;
+      kind = "status";
+      complete = true;
+      currentRelease = qualificationSet.tipRelease;
+      expectedRelease = qualificationSet.tipRelease;
+      errors = [ ];
+      modules = lib.imap0 (index: planned: {
+        ordinal = planned.releaseOrdinal;
+        release = planned.release;
+        module = (builtins.elemAt capturedMembers index).identity.moduleName;
+        canonicalModule = configuredModules.${planned.release}.batch.moduleName;
+        acceptedVariant = "canonical";
+        configured = true;
+        present = true;
+        enabled = 1;
+        transition = 0;
+        replace = 0;
+        state = "active";
+      }) plannedMembers;
+    }
   );
   admission = {
     schemaVersion = 1;
@@ -168,10 +178,10 @@ let
       ''
     ) capturedMembers}
 
-    inventory=$(${manager} status) ||
+    inventory=$(${manager} status --json) ||
       fail 'production manager inventory failed'
     printf '%s\n' "$inventory" > ${lib.escapeShellArg (runtimePath "/run/livepatch-regression/inventory.actual")}
-    ${pkgs.diffutils}/bin/cmp -s ${expectedInventory} ${lib.escapeShellArg (runtimePath "/run/livepatch-regression/inventory.actual")} ||
+    ${pkgs.jq}/bin/jq -e -s --slurpfile expected ${expectedInventory} 'length == 1 and .[0] == $expected[0]' ${lib.escapeShellArg (runtimePath "/run/livepatch-regression/inventory.actual")} >/dev/null ||
       fail 'production manager inventory does not equal the captured stack'
 
     ${pkgs.coreutils}/bin/install ${

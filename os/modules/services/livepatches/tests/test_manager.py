@@ -36,6 +36,9 @@ class StackManagerTest(unittest.TestCase):
     def setUp(self):
         shutil.rmtree(TEST_ROOT, ignore_errors=True)
         (TEST_ROOT / "control").mkdir(parents=True)
+        boot_id = TEST_ROOT / "proc/sys/kernel/random/boot_id"
+        boot_id.parent.mkdir(parents=True)
+        boot_id.write_text("11111111-1111-4111-8111-111111111111\n")
         (TEST_ROOT / "run/booted-system").mkdir(parents=True)
         (TEST_ROOT / "run/current-system").mkdir(parents=True)
         self.booted_store_tree.mkdir(parents=True)
@@ -139,43 +142,47 @@ class StackManagerTest(unittest.TestCase):
             self.assertEqual(expected, self.marker(ordinal).is_file())
             self.assertEqual(expected, self.release_link(ordinal).is_symlink())
 
+    def inventory_rows(self, result):
+        data = json.loads(result.stdout)
+        self.assertEqual({"schemaVersion", "kind", "complete", "currentRelease", "expectedRelease", "modules", "errors"}, set(data))
+        self.assertEqual(1, data["schemaVersion"])
+        self.assertIs(type(data["schemaVersion"]), int)
+        self.assertEqual("status", data["kind"])
+        self.assertIs(type(data["complete"]), bool)
+        self.assertEqual(result.returncode == 0, data["complete"])
+        for row in data["modules"]:
+            self.assertEqual({"ordinal", "release", "module", "configured", "present", "enabled", "transition", "replace", "state", "canonicalModule", "acceptedVariant"}, set(row))
+            self.assertIs(type(row["configured"]), bool)
+            self.assertIs(type(row["present"]), bool)
+            for key in ("enabled", "transition", "replace"):
+                self.assertTrue(type(row[key]) is int and row[key] in (0, 1) or row[key] in ("missing", "unreadable"))
+        return data["modules"]
+
+    def assert_row(self, result, module, **fields):
+        rows = [row for row in self.inventory_rows(result) if row["module"] == module]
+        self.assertEqual(1, len(rows), result.stdout)
+        for key, value in fields.items():
+            self.assertEqual(value, rows[0][key], result.stdout)
+        return rows[0]
+
     def assert_status_state(self, ordinal, state, *, expected=0, manager=MANAGER):
-        result = self.run_manager("status", expected=expected, manager=manager)
-        rows = [
-            line
-            for line in result.stdout.splitlines()
-            if f"module={self.module_name(ordinal)} " in line
-        ]
-        self.assertEqual(
-            1,
-            len(rows),
-            msg=f"expected one inventory row for ordinal {ordinal}: {result.stdout!r}",
-        )
-        self.assertIn("configured=yes present=yes ", rows[0])
-        self.assertIn(f"state={state}", rows[0])
+        result = self.run_manager("status", "--json", expected=expected, manager=manager)
+        self.assert_row(result, self.module_name(ordinal), configured=True, present=True, state=state)
         return result
 
     def assert_status_states(self, states, *, expected=0, manager=MANAGER):
-        result = self.run_manager("status", expected=expected, manager=manager)
-        rows = {}
-        for line in result.stdout.splitlines():
-            fields = dict(field.split("=", 1) for field in line.split())
-            if fields.get("configured") != "yes":
-                continue
-            ordinal = int(fields["ordinal"])
-            self.assertNotIn(ordinal, rows)
-            rows[ordinal] = fields
-
-        self.assertEqual(set(states), set(rows), msg=result.stdout)
+        result = self.run_manager("status", "--json", expected=expected, manager=manager)
+        rows = {row["ordinal"]: row for row in self.inventory_rows(result) if row["configured"]}
+        self.assertEqual(set(states), set(rows), result.stdout)
         for ordinal, state in states.items():
-            self.assertEqual(state, rows[ordinal]["state"], msg=result.stdout)
+            self.assertEqual(state, rows[ordinal]["state"], result.stdout)
         return result
 
     def assert_inventory_collection_error(self, diagnostic, *, manager=MANAGER):
         status = self.assert_status_state(
             1, "partial/inconsistent", expected=1, manager=manager
         )
-        listing = self.run_manager("list", expected=1, manager=manager)
+        listing = self.run_manager("list", "--json", expected=1, manager=manager)
         self.assertEqual(status.stdout, listing.stdout)
         for result in (status, listing):
             self.assertIn(diagnostic, result.stderr)
@@ -214,6 +221,319 @@ class StackManagerTest(unittest.TestCase):
         self.assertEqual("1", self.control_value("date-count"))
         self.assertFalse(self.marker(1).exists())
 
+    def operation(self, ordinal):
+        return self.marker(ordinal).with_name(self.module_name(ordinal) + ".operation.json")
+
+    def test_feature_cli_option_placement_and_refusals(self):
+        for arguments in (("load", "--yes", "--yes"), ("status", "--yes"), ("blockers",),
+                          ("blockers", "1", "--yes"), ("cancel",), ("cancel", "01"), ("--yes", "load"),
+                          ("cancel", "1", "--yes", "--yes"), ("load", "--unknown"),
+                          ("status", "--json", "--json"), ("list", "--json", "--yes"),
+                          ("load", "--json"), ("unload", "--yes", "--json"), ("cancel", "1", "--json"),
+                          ("blockers", "--json", "1", "--json")):
+            self.run_manager(*arguments, expected=1)
+        self.run_manager("--help")
+        self.run_manager("load", "--yes", "1")
+        self.set_scenario("reverse-stable")
+        self.run_manager("unload", "1", "--yes")
+        self.assert_prefix(0)
+
+    def test_human_status_and_blockers_are_aligned_without_terminal_controls(self):
+        human = self.run_manager("status").stdout
+        self.assertEqual(human, self.run_manager("list").stdout)
+        self.assertTrue(human.startswith("ORDINAL  RELEASE"), human)
+        self.assertIn("MODULE", human.splitlines()[0])
+        self.assertNotIn("|", human)
+        self.assertNotIn("\x1b", human)
+        self.assertNotIn("\n\n", human)
+        self.assertNotIn("Collection complete", human)
+        self.assertNotIn("Current kernel release", human)
+        self.assertNotIn("Expected active release", human)
+        self.assertTrue(human.endswith("\n"))
+        self.assertFalse(human.endswith("\n\n"))
+        self.write_uname(NATIVE_RELEASE + ".99")
+        with_note = self.run_manager("status").stdout
+        self.assertEqual(f"inventory: uname release {NATIVE_RELEASE}.99 does not match expected {NATIVE_RELEASE} during inventory\n",
+                         with_note.split("\n\n")[1])
+        self.write_uname(NATIVE_RELEASE)
+        for name in MODULE_NAMES:
+            self.assertIn(name, human)
+        for args in (("blockers", "1", "--json"), ("blockers", "--json", "1")):
+            result = self.run_manager(*args)
+            data = json.loads(result.stdout)
+            self.assertEqual({"schemaVersion", "kind", "ordinal", "module", "bootId", "direction", "pendingPatchState", "transitioning", "before", "after", "complete", "truncated", "processes", "skippedExits", "errors"}, set(data))
+            self.assertEqual([1, "blockers", 1, None, None, False, True, []],
+                             [data[key] for key in ("schemaVersion", "kind", "ordinal", "direction", "pendingPatchState", "transitioning", "complete", "processes")])
+        self.set_scenario("timeout-1")
+        self.run_manager("load", "1", expected=1)
+        transition = self.run_manager("status").stdout
+        self.assertNotIn("\n\n", transition)
+        self.assertNotIn("Expected active release", transition)
+        self.assertIsNone(json.loads(self.run_manager("status", "--json").stdout)["expectedRelease"])
+        (TEST_ROOT / "proc/200").mkdir()
+        (TEST_ROOT / "proc/200/task").mkdir()  # A live missing-stat fixture must not be an empty exited directory.
+        partial = self.run_manager("blockers", "1", "--json", expected=2)
+        self.assertFalse(json.loads(partial.stdout)["complete"])
+        self.assertTrue(json.loads(partial.stdout)["errors"])
+
+    def test_real_ptys_color_streams_and_json_without_changing_plain_bytes(self):
+        import errno
+        import os
+        import re
+        def invoke(arguments, stdout_tty, stderr_tty, environment):
+            env = dict(os.environ)
+            for name in ("TERM", "NO_COLOR"):
+                env.pop(name, None)
+            env.update(environment)
+            pairs, process, slaves_open = {}, None, []
+            try:
+                for name, enabled in (("stdout", stdout_tty), ("stderr", stderr_tty)):
+                    if enabled:
+                        pairs[name] = os.openpty()
+                        slaves_open.append(pairs[name][1])
+                process = subprocess.Popen([MANAGER, *arguments], stdin=subprocess.DEVNULL,
+                                           stdout=pairs["stdout"][1] if stdout_tty else subprocess.PIPE,
+                                           stderr=pairs["stderr"][1] if stderr_tty else subprocess.PIPE, env=env)
+                for master, slave in pairs.values():
+                    os.close(slave)
+                    slaves_open.remove(slave)
+                output = dict(zip(("stdout", "stderr"), process.communicate(timeout=10)))
+                for name, (master, slave) in pairs.items():
+                    chunks = []
+                    while True:
+                        try:
+                            data = os.read(master, 8192)
+                            if not data: break
+                            chunks.append(data)
+                        except OSError as error:
+                            if error.errno == errno.EIO: break
+                            raise
+                    output[name] = b"".join(chunks)
+                return process.returncode, {name: (value or b"").decode().replace("\r\n", "\n")
+                                            for name, value in output.items()}
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+                for slave in slaves_open:
+                    os.close(slave)
+                for master, slave in pairs.values():
+                    os.close(master)
+        strip = lambda text: re.sub(r"\x1b\[[0-9;]*m", "", text)
+        plain = self.run_manager("status").stdout
+        refusal = self.run_manager("unknown", expected=1).stderr
+        for environment, enabled in (({"TERM": "xterm"}, True), ({"TERM": "dumb"}, False),
+                                     ({"TERM": ""}, False), ({}, False), ({"TERM": "xterm", "NO_COLOR": ""}, False)):
+            with self.subTest(environment=environment):
+                status, output = invoke(("status",), True, False, environment)
+                self.assertEqual(0, status)
+                self.assertEqual(enabled, "\x1b[" in output["stdout"])
+                self.assertEqual(plain, strip(output["stdout"]))
+                status, output = invoke(("unknown",), False, True, environment)
+                self.assertEqual(1, status)
+                self.assertEqual(enabled, "\x1b[31m" in output["stderr"])
+                self.assertEqual(refusal, strip(output["stderr"]))
+        status, output = invoke(("status",), False, False, {"TERM": "xterm"})
+        self.assertEqual((0, plain), (status, output["stdout"]))
+        expected = json.loads(self.run_manager("status", "--json").stdout)
+        for arguments in (("status", "--json"), ("unknown", "--json")):
+            status, output = invoke(arguments, True, True, {"TERM": "xterm"})
+            self.assertNotIn("\x1b", output["stdout"] + output["stderr"])
+            if arguments[0] == "status":
+                self.assertEqual(0, status)
+                self.assertEqual(expected, json.loads(output["stdout"]))
+            else:
+                self.assertEqual(1, status)
+
+    def test_real_tty_progress_has_same_phases_for_fast_and_slow_wait(self):
+        import errno
+        import os
+        def run(scenario):
+            self.setUp()
+            self.set_scenario(scenario)
+            master, slave = os.openpty()
+            try:
+                process = subprocess.Popen([MANAGER, "load", "1", "--yes"], stdout=subprocess.PIPE, stderr=slave, text=True, env=dict(os.environ, NO_COLOR=""))
+                os.close(slave)
+                stdout, _ = process.communicate(timeout=10)
+                self.assertEqual(0, process.returncode)
+                chunks = []
+                while True:
+                    try:
+                        value = os.read(master, 8192)
+                        if not value:
+                            break
+                        chunks.append(value)
+                    except OSError as error:
+                        if error.errno == errno.EIO:
+                            break
+                        raise
+                stderr = b"".join(chunks).decode().replace("\r\n", "\n")
+                self.assertNotIn("waiting", stdout)
+                self.assertNotIn("\x1b", stderr)
+                return [line for line in stderr.splitlines() if "starting load:" in line or "waiting for forward convergence" in line]
+            finally:
+                os.close(master)
+        fast, slow = run("stable"), run("delayed-1")
+        self.assertEqual(fast, slow)
+        self.assertEqual(2, len(fast))
+
+    def test_read_only_blockers_creates_no_lock_or_runtime_metadata(self):
+        before = {p.relative_to(TEST_ROOT) for p in TEST_ROOT.rglob("*")}
+        self.run_manager("blockers", "1")
+        self.assertEqual(before, {p.relative_to(TEST_ROOT) for p in TEST_ROOT.rglob("*")})
+        self.set_scenario("timeout-1")
+        self.run_manager("load", "1", expected=1)
+        # A concurrent reader never waits for the mutation lock.
+        import fcntl
+        with (TEST_ROOT / "run/lock/vpsadminos-livepatch").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.run_manager("blockers", "1")
+        self.assertIn("Pending patch state: 0", result.stdout)
+        (TEST_ROOT / "proc/200").mkdir()
+        (TEST_ROOT / "proc/200/task").mkdir()  # A live missing-stat fixture must not be an empty exited directory.
+        result = self.run_manager("blockers", "1", expected=2)
+        self.assertIn("Discovery:           partial\n", result.stdout)
+        self.assertEqual("1", self.control_value("insmod-order"))
+        self.assertFalse(self.marker(1).exists())
+
+    def test_late_owned_completion_resumes_without_reinsertion(self):
+        self.set_scenario("timeout-2")
+        self.run_manager("load", expected=1)
+        (self.patch_dir(2) / "transition").write_text("0\n")
+        self.write_uname(NATIVE_RELEASE + ".2")
+        self.assertTrue(self.operation(2).is_file())
+        self.assert_status_state(2, "partial/inconsistent")
+        self.set_scenario("stable")
+        self.run_manager("load")
+        self.assert_prefix(3)
+        self.assertEqual("123", self.control_value("insmod-order"))
+        self.assertFalse(self.operation(2).exists())
+
+    def test_selective_legacy_markerless_completion_only_after_full_proof(self):
+        self.set_scenario("timeout-2")
+        self.run_manager("load", expected=1)
+        self.operation(2).unlink()
+        (self.patch_dir(2) / "transition").write_text("0\n")
+        self.write_uname(NATIVE_RELEASE + ".2")
+        self.run_manager("load", expected=1)
+        self.assertFalse(self.marker(2).exists())
+        (self.patch_dir(2) / "vmlinux/patched").write_text("0\n")
+        self.run_manager("load", "2", expected=1)
+        self.assertFalse(self.marker(2).exists())
+        (self.patch_dir(2) / "vmlinux/patched").write_text("1\n")
+        self.run_manager("load", "2")
+        self.assertTrue(self.marker(2).exists())
+        self.assertEqual("12", self.control_value("insmod-order"))
+
+    def test_receipt_identity_and_symlink_refusals_precede_mutation(self):
+        self.set_scenario("timeout-1")
+        self.run_manager("load", "1", expected=1)
+        original = self.operation(1).read_bytes()
+        for mutate in (lambda d: d.update(schemaVersion=2), lambda d: d.update(schemaVersion=True),
+                       lambda d: d.update(bootId="wrong"), lambda d: d.update(moduleSha256="0" * 64),
+                       lambda d: d.update(ownedLinkTarget="/wrong"), lambda d: d.update(direction="cancel", goal="absent")):
+            data = json.loads(original)
+            mutate(data)
+            self.operation(1).write_text(json.dumps(data))
+            self.run_manager("load", "1", expected=1)
+            self.assertEqual("1", self.control_value("insmod-order"))
+        self.operation(1).write_bytes(original)
+        self.operation(1).unlink()
+        self.operation(1).symlink_to(TEST_ROOT / "control/uname")
+        self.run_manager("cancel", "1", expected=1)
+        self.assertEqual("", self.control_value("disable-order"))
+
+    def test_cancel_forward_removes_only_tip_and_never_publishes_marker(self):
+        self.set_scenario("timeout-2")
+        self.run_manager("load", expected=1)
+        self.set_scenario("reverse-stable")
+        self.run_manager("cancel", "2")
+        self.assert_prefix(1)
+        self.assertEqual("2", self.control_value("disable-order"))
+        self.assertEqual("2", self.control_value("rmmod-order"))
+        self.assertEqual("1", self.control_value("date-count"))
+        self.assertFalse(self.operation(2).exists())
+        self.run_manager("cancel", "2", expected=1)
+        self.assertEqual("2", self.control_value("disable-order"))
+
+    def test_cancel_adopts_exact_legacy_inflight_and_forward_completion_race(self):
+        self.set_scenario("timeout-1")
+        self.run_manager("load", "1", expected=1)
+        self.operation(1).unlink()
+        self.run_manager("load", expected=1)
+        self.assertEqual("1", self.control_value("insmod-order"))
+        self.set_scenario("cancel-forward-completion-race")
+        self.run_manager("cancel", "1")
+        self.assert_prefix(0)
+        self.assertEqual("published", self.control_value("cancel-forward-race"))
+        self.assertEqual("1", self.control_value("disable-order"))
+        self.assertFalse(self.marker(1).exists())
+
+    def test_cancel_forward_is_resumable_without_direction_oscillation(self):
+        self.set_scenario("timeout-1")
+        self.run_manager("load", "1", expected=1)
+        self.set_scenario("reverse-timeout-1")
+        self.run_manager("cancel", "1", expected=1)
+        self.run_manager("cancel", "1", expected=1)
+        self.assertEqual("1", self.control_value("disable-order"))
+        self.run_manager("load", "1", expected=1)
+        self.run_manager("unload", "1", expected=1)
+        shutil.rmtree(self.patch_dir(1))
+        self.write_uname(NATIVE_RELEASE)
+        self.set_scenario("rmmod-failure-1")
+        self.run_manager("cancel", "1", expected=1)
+        self.assertTrue(self.operation(1).exists())
+        self.set_scenario("reverse-stable")
+        self.run_manager("cancel", "1")
+        self.assert_prefix(0)
+        self.assertEqual("1", self.control_value("disable-order"))
+        self.assertFalse(self.operation(1).exists())
+
+    def test_cancel_reverse_restores_active_and_preserves_original_marker(self):
+        self.load_all()
+        original = self.marker(3).read_bytes(), self.marker(3).stat().st_mtime_ns
+        self.set_scenario("reverse-timeout-3")
+        self.run_manager("unload", "3", expected=1)
+        self.set_scenario("cancel-reverse-stable")
+        self.run_manager("cancel", "--yes", "3")
+        self.assert_prefix(3)
+        self.assertEqual(original, (self.marker(3).read_bytes(), self.marker(3).stat().st_mtime_ns))
+        self.assertEqual("3", self.control_value("enable-order"))
+        self.assertEqual("123", self.control_value("insmod-order"))
+        self.assertEqual("3", self.control_value("date-count"))
+        self.run_manager("cancel", "3", expected=1)
+
+    def test_reverse_cancel_lost_race_retains_evidence_for_explicit_unload(self):
+        self.load_all()
+        self.set_scenario("reverse-timeout-3")
+        self.run_manager("unload", "3", expected=1)
+        self.set_scenario("cancel-lost-race")
+        self.run_manager("cancel", "3", expected=1)
+        self.assertEqual("lost-race", json.loads(self.operation(3).read_bytes())["phase"])
+        self.assertTrue(self.marker(3).exists())
+        self.run_manager("load", "3", expected=1)
+        self.run_manager("cancel", "3", expected=1)
+        self.run_manager("unload", "3")
+        self.assert_prefix(2)
+        self.assertFalse(self.operation(3).exists())
+
+    def test_interrupted_cleanup_with_only_receipt_resumes_exact_absent_goal(self):
+        self.load_all()
+        self.set_scenario("reverse-timeout-3")
+        self.run_manager("unload", "3", expected=1)
+        receipt = json.loads(self.operation(3).read_bytes())
+        receipt["phase"] = "cleanup"
+        self.operation(3).write_text(json.dumps(receipt))
+        shutil.rmtree(self.patch_dir(3))
+        shutil.rmtree(self.sys_module(3))
+        self.release_link(3).unlink()
+        self.marker(3).unlink()
+        self.write_uname(NATIVE_RELEASE + ".2")
+        self.run_manager("unload", "3")
+        self.assert_prefix(2)
+        self.assertFalse(self.operation(3).exists())
+
     def test_exact_legacy_adoption_is_read_only_and_inventory_uses_actual_name(self):
         marker = self.load_legacy()
         before = {path.relative_to(TEST_ROOT): path.read_bytes()
@@ -224,14 +544,10 @@ class StackManagerTest(unittest.TestCase):
         after = {path.relative_to(TEST_ROOT): path.read_bytes()
                  for path in (TEST_ROOT / "sys").rglob("*") if path.is_file()}
         self.assertEqual(before, after)
-        result = self.run_manager("status", manager=COMPATIBILITY_MANAGER)
-        root_rows = [line for line in result.stdout.splitlines() if line.startswith("ordinal=1 ")]
-        self.assertEqual(1, len(root_rows))
-        self.assertIn("module=" + LEGACY_IDENTITY["module"] + " ", root_rows[0])
-        self.assertIn("state=active", root_rows[0])
-        self.assertIn("canonical-module=" + LEGACY_IDENTITY["canonicalModule"], root_rows[0])
-        self.assertIn("accepted-variant=accepted", root_rows[0])
-        self.assertNotIn("module=" + self.module_name(1) + " configured=", result.stdout)
+        result = self.run_manager("status", "--json", manager=COMPATIBILITY_MANAGER)
+        self.assert_row(result, LEGACY_IDENTITY["module"], ordinal=1, state="active",
+                        canonicalModule=LEGACY_IDENTITY["canonicalModule"], acceptedVariant="accepted")
+        self.assertNotIn(self.module_name(1), [row["module"] for row in self.inventory_rows(result)])
 
     def test_legacy_prefix_continues_and_reverses_without_replacing_predecessor(self):
         marker = self.load_legacy()
@@ -317,9 +633,9 @@ class StackManagerTest(unittest.TestCase):
                 self.assertEqual("", self.control_value("rmmod-order"))
                 self.assertFalse(self.patch_dir(2).exists())
                 if fault == "two-variants":
-                    result = self.run_manager("status", expected=1, manager=COMPATIBILITY_MANAGER)
-                    self.assertIn("accepted-variant=ambiguous", result.stdout)
-                    self.assertNotIn("state=active", result.stdout)
+                    result = self.run_manager("status", "--json", expected=1, manager=COMPATIBILITY_MANAGER)
+                    self.assertEqual("ambiguous", self.inventory_rows(result)[0]["acceptedVariant"])
+                    self.assertNotIn("active", [row["state"] for row in self.inventory_rows(result)])
 
     def test_frozen_legacy_bytes_manifest_inspection_and_closure_refuse(self):
         self.assertEqual(4, len(BROKEN_COMPATIBILITY_MANAGERS))
@@ -333,11 +649,8 @@ class StackManagerTest(unittest.TestCase):
     def test_shared_release_link_never_selects_a_runtime_variant(self):
         self.release_link(1).parent.mkdir(parents=True, exist_ok=True)
         self.release_link(1).symlink_to(self.booted_store_tree)
-        result = self.run_manager("status", manager=COMPATIBILITY_MANAGER)
-        first = result.stdout.splitlines()[0]
-        self.assertIn("module=" + self.module_name(1), first)
-        self.assertIn("present=no", first)
-        self.assertNotIn("state=active", first)
+        result = self.run_manager("status", "--json", manager=COMPATIBILITY_MANAGER)
+        self.assert_row(result, self.module_name(1), present=False, state="partial/inconsistent")
         self.run_manager("load", "1", expected=1, manager=COMPATIBILITY_MANAGER)
         self.assertEqual("", self.control_value("insmod-order"))
 
@@ -359,16 +672,12 @@ class StackManagerTest(unittest.TestCase):
                 result = self.run_manager(*arguments, expected=1)
                 self.assertIn("usage:", result.stderr)
         self.assertEqual("", self.control_value("insmod-order"))
-        status = self.run_manager("status")
-        self.assertEqual(status.stdout, self.run_manager("list").stdout)
+        status = self.run_manager("status", "--json")
+        self.assertEqual(status.stdout, self.run_manager("list", "--json").stdout)
         for ordinal in range(1, 4):
-            self.assertIn(
-                f"ordinal={ordinal} release={NATIVE_RELEASE}.{ordinal} "
-                f"module={self.module_name(ordinal)} configured=yes present=no "
-                "enabled=missing transition=missing replace=missing "
-                "state=configured-not-loaded",
-                status.stdout,
-            )
+            self.assert_row(status, self.module_name(ordinal), ordinal=ordinal,
+                            release=f"{NATIVE_RELEASE}.{ordinal}", configured=True, present=False,
+                            enabled="missing", transition="missing", replace="missing", state="configured-not-loaded")
 
     def test_bare_load_and_unload_are_ordered_and_idempotent(self):
         self.load_all()
@@ -420,15 +729,12 @@ class StackManagerTest(unittest.TestCase):
         self.assertEqual("6.12.113.2", self.uname_release)
 
         status = self.assert_status_state(2, "partial/inconsistent")
-        self.assertNotIn(
-            f"module={self.module_name(2)} configured=yes present=yes "
-            "enabled=1 transition=0 replace=0 state=active",
-            status.stdout,
-        )
-        self.assertEqual(status.stdout, self.run_manager("list").stdout)
-        result = self.run_manager("load", expected=1)
-        self.assertIn("inconsistent state at ordinal 2", result.stderr)
-        self.assertFalse(self.patch_dir(3).exists())
+        self.assertNotEqual("active", self.assert_row(status, self.module_name(2))["state"])
+        self.assertEqual(status.stdout, self.run_manager("list", "--json").stdout)
+        self.set_scenario("stable")
+        self.run_manager("load")
+        self.assert_prefix(3)
+        self.assertEqual("123", self.control_value("insmod-order"))
 
     def test_status_uses_one_whole_stack_release_authority(self):
         self.assert_status_states(
@@ -517,7 +823,7 @@ class StackManagerTest(unittest.TestCase):
             },
             expected=1,
         )
-        listing = self.run_manager("list", expected=1)
+        listing = self.run_manager("list", "--json", expected=1)
         self.assertEqual(status.stdout, listing.stdout)
         for result in (status, listing):
             self.assertEqual(1, result.stderr.count("cannot read uname release"))
@@ -728,12 +1034,9 @@ class StackManagerTest(unittest.TestCase):
         self.assertFalse(self.patch_dir(3).exists())
         self.assertTrue(self.sys_module(3).is_dir())
         self.assertTrue(self.marker(3).is_file())
-        status = self.run_manager("status")
-        self.assertIn(
-            f"module={self.module_name(3)} configured=yes present=yes "
-            "enabled=0 transition=0 replace=0 state=disabled-present",
-            status.stdout,
-        )
+        status = self.run_manager("status", "--json")
+        self.assert_row(status, self.module_name(3), configured=True, present=True,
+                        enabled=0, transition=0, replace=0, state="disabled-present")
         self.set_scenario("stable")
         self.run_manager("unload", "3")
         self.assert_prefix(2)
@@ -746,13 +1049,9 @@ class StackManagerTest(unittest.TestCase):
         for name, value in (("enabled", "1"), ("transition", "0"), ("replace", "0")):
             (unmanaged / name).write_text(f"{value}\n", encoding="utf-8")
 
-        status = self.run_manager("status")
-        self.assertIn(
-            "ordinal=unavailable release=unavailable module=external_patch "
-            "configured=no present=yes enabled=1 transition=0 replace=0 "
-            "state=loaded-not-configured",
-            status.stdout,
-        )
+        status = self.run_manager("status", "--json")
+        self.assert_row(status, "external_patch", ordinal=None, release=None, configured=False,
+                        present=True, enabled=1, transition=0, replace=0, state="loaded-not-configured")
         result = self.run_manager("load", expected=1)
         self.assertIn("unsupported livepatch external_patch", result.stderr)
         self.assertEqual("", self.control_value("insmod-order"))
@@ -760,18 +1059,11 @@ class StackManagerTest(unittest.TestCase):
 
     def test_generation_rollback_reports_unknown_exact_modules_and_refuses(self):
         self.load_all()
-        status = self.run_manager("status", manager=ROOT_ONLY_MANAGER)
-        self.assertIn(
-            f"module={self.module_name(1)} configured=yes present=yes "
-            "enabled=1 transition=0 replace=0 state=active",
-            status.stdout,
-        )
+        status = self.run_manager("status", "--json", manager=ROOT_ONLY_MANAGER)
+        self.assert_row(status, self.module_name(1), configured=True, present=True,
+                        enabled=1, transition=0, replace=0, state="active")
         for ordinal in (2, 3):
-            self.assertIn(
-                f"ordinal=unavailable release=unavailable "
-                f"module={self.module_name(ordinal)} configured=no present=yes",
-                status.stdout,
-            )
+            self.assert_row(status, self.module_name(ordinal), ordinal=None, release=None, configured=False, present=True)
 
         for command in ("load", "unload"):
             result = self.run_manager(command, expected=1, manager=ROOT_ONLY_MANAGER)
@@ -789,17 +1081,42 @@ class StackManagerTest(unittest.TestCase):
         self.set_scenario("rmmod-failure-2")
         self.run_manager("unload", "2", expected=1)
         self.assertFalse(self.patch_dir(2).exists())
-        status = self.run_manager("status", manager=ROOT_ONLY_MANAGER)
-        self.assertIn(
-            f"module={self.module_name(2)} configured=no present=yes "
-            "enabled=0 transition=0 replace=0 state=disabled-present",
-            status.stdout,
-        )
+        status = self.run_manager("status", "--json", manager=ROOT_ONLY_MANAGER)
+        self.assert_row(status, self.module_name(2), configured=False, present=True,
+                        enabled=0, transition=0, replace=0, state="disabled-present")
         result = self.run_manager("unload", expected=1, manager=ROOT_ONLY_MANAGER)
         self.assertIn("manager-owned module", result.stderr)
         self.set_scenario("stable")
         self.run_manager("unload", "2")
         self.assert_prefix(1)
+
+    def test_later_configured_and_unknown_row_io_failures_keep_partial_json(self):
+        self.load_all()
+        failed = self.patch_dir(2)
+        failed.chmod(0)
+        try:
+            result = self.run_manager("status", "--json", expected=1)
+        finally:
+            failed.chmod(0o700)
+        data = json.loads(result.stdout)
+        self.assertFalse(data["complete"])
+        self.assertIsNone(data["expectedRelease"])
+        self.assertEqual([1, 3], [row["ordinal"] for row in data["modules"]])
+        self.assertTrue(any("ordinal 2" in error for error in data["errors"]))
+        unknown = TEST_ROOT / "sys/kernel/livepatch/io_error_module"
+        unknown.mkdir()
+        for field in ("enabled", "transition", "replace"):
+            (unknown / field).write_text("0\n")
+        unknown.chmod(0)
+        try:
+            result = self.run_manager("status", "--json", expected=1)
+        finally:
+            unknown.chmod(0o700)
+        data = json.loads(result.stdout)
+        self.assertFalse(data["complete"])
+        self.assertIsNone(data["expectedRelease"])
+        self.assertEqual([1, 2, 3], [row["ordinal"] for row in data["modules"]])
+        self.assertTrue(any("io_error_module" in error for error in data["errors"]))
 
     def test_status_returns_partial_inventory_error_for_unreadable_state(self):
         unmanaged = TEST_ROOT / "sys/kernel/livepatch/unreadable_patch"
@@ -807,8 +1124,8 @@ class StackManagerTest(unittest.TestCase):
         (unmanaged / "enabled").mkdir()
         (unmanaged / "transition").write_text("0\n", encoding="utf-8")
         (unmanaged / "replace").write_text("0\n", encoding="utf-8")
-        result = self.run_manager("status", expected=1)
-        self.assertIn("module=unreadable_patch", result.stdout)
+        result = self.run_manager("status", "--json", expected=1)
+        self.assert_row(result, "unreadable_patch", enabled="unreadable")
         self.assertIn("inventory collection failed", result.stderr)
 
         self.setUp()
@@ -817,8 +1134,8 @@ class StackManagerTest(unittest.TestCase):
         (malformed / "enabled").write_text("invalid\n", encoding="utf-8")
         (malformed / "transition").write_text("0\n", encoding="utf-8")
         (malformed / "replace").write_text("0\n", encoding="utf-8")
-        result = self.run_manager("status", expected=1)
-        self.assertIn("module=malformed_patch", result.stdout)
+        result = self.run_manager("status", "--json", expected=1)
+        self.assert_row(result, "malformed_patch", enabled="unreadable")
         self.assertIn("inventory collection failed", result.stderr)
 
     def test_active_inventory_requires_runtime_and_owned_metadata(self):
@@ -1032,6 +1349,26 @@ class StackManagerTest(unittest.TestCase):
         self.assert_prefix(3)
         self.assertEqual("3", self.control_value("disable-order"))
         self.assertEqual("", self.control_value("rmmod-order"))
+        receipt = self.operation(3).read_bytes()
+        intent = json.loads(receipt)
+        self.assertEqual(("unload", "absent", "pending"), (intent["direction"], intent["goal"], intent["phase"]))
+        predecessor_markers = [(self.marker(n).read_bytes(), self.marker(n).stat().st_mtime_ns) for n in (1, 2)]
+        for arguments in (("load",), ("load", "3"), ("cancel", "3"), ("unload", "2")):
+            self.run_manager(*arguments, expected=1)
+            self.assertEqual(receipt, self.operation(3).read_bytes())
+            self.assertEqual("3", self.control_value("disable-order"))
+        changed = dict(intent, moduleSha256="0" * 64)
+        self.operation(3).write_text(json.dumps(changed))
+        self.run_manager("unload", "3", expected=1)
+        self.assertEqual("3", self.control_value("disable-order"))
+        self.operation(3).write_bytes(receipt)
+        self.set_scenario("reverse-stable")
+        self.run_manager("unload", "3")
+        self.assert_prefix(2)
+        self.assertEqual("33", self.control_value("disable-order"))
+        self.assertEqual("3", self.control_value("rmmod-order"))
+        self.assertFalse(self.operation(3).exists())
+        self.assertEqual(predecessor_markers, [(self.marker(n).read_bytes(), self.marker(n).stat().st_mtime_ns) for n in (1, 2)])
 
         self.setUp()
         self.load_all()
@@ -1045,6 +1382,22 @@ class StackManagerTest(unittest.TestCase):
         self.assertIn("not owned by this batch", result.stderr)
         self.assertEqual("", self.control_value("disable-order"))
         self.assertTrue(self.marker(3).is_file())
+
+    def test_pending_unload_intent_does_not_admit_a_descendant(self):
+        self.run_manager("load", "1")
+        self.run_manager("load", "2")
+        self.set_scenario("disable-failure-2")
+        self.run_manager("unload", "2", expected=1)
+        receipt = self.operation(2).read_bytes()
+        self.run_manager("load", "3", expected=1)
+        self.run_manager("cancel", "2", expected=1)
+        self.assertEqual(receipt, self.operation(2).read_bytes())
+        self.assertEqual("12", self.control_value("insmod-order"))
+        self.assertEqual("2", self.control_value("disable-order"))
+        self.set_scenario("reverse-stable")
+        self.run_manager("unload", "2")
+        self.assert_prefix(1)
+        self.assertEqual("22", self.control_value("disable-order"))
 
     def test_interrupted_cleanup_resumes_but_unowned_link_refuses(self):
         self.run_manager("load", "1")

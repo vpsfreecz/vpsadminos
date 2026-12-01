@@ -28,6 +28,10 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(1, len(command))
             self.assertTrue(command[0].startswith("/nix/store/"))
 
+    def test_duplicate_keys_are_refused(self):
+        with self.assertRaises(ValueError):
+            json.loads('{"schemaVersion":1,"schemaVersion":1}', object_pairs_hook=manager.unique_object)
+
     def test_invalid_configuration_is_refused_before_a_command(self):
         for mutate in (
             lambda c: c.update(schemaVersion=2),
