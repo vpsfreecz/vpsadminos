@@ -1,10 +1,26 @@
 {
   lib,
   pkgs ? null,
+  vpsadminosRetained39f,
 }:
 
 let
   livepatchLib = import ../../../livepatches/lib.nix { inherit lib; };
+  retainedPackages = import ../../linux/packages.nix {
+    inherit lib pkgs vpsadminosRetained39f;
+    config.system.vpsadminos.enableUnstable = false;
+  };
+  retainedBinding = retainedPackages.getKernelBuild {
+    kernelVersion = "6.12.113";
+    kernelBuildRevision = 2;
+  };
+  retainedLib = import (retainedBinding.recipeSource + "/os/livepatches/lib.nix") { inherit lib; };
+  retainedConfiguredA = retainedLib.mkConfiguredTarget {
+    kernel = mkKernel "a";
+    kernelVersion = "6.12.113";
+    toolchain = toolchainA;
+    zfsBuiltinPkg = null;
+  };
 
   configValues = {
     CONFIG_GCC_PLUGIN_RANDSTRUCT = "n";
@@ -53,6 +69,24 @@ let
   };
   configuredAAgain = livepatchLib.mkConfiguredTarget {
     kernel = mkKernel "a";
+    kernelVersion = "6.12.113";
+    toolchain = toolchainA;
+    zfsBuiltinPkg = null;
+  };
+  preparedKernel = mkKernel "prepared" // {
+    patches = [
+      ./fixtures/a.patch
+      ./fixtures/b.patch
+    ];
+    prePatch = "echo configured-pre-patch";
+    postPatch = "echo configured-post-patch";
+    patchFlags = [
+      "-p1"
+      "--fuzz=0"
+    ];
+  };
+  configuredPrepared = retainedLib.mkConfiguredTarget {
+    kernel = preparedKernel;
     kernelVersion = "6.12.113";
     toolchain = toolchainA;
     zfsBuiltinPkg = null;
@@ -243,6 +277,7 @@ let
     inherit builder target;
     catalog = qualificationCatalog;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   qualificationGenericRows = builtins.filter (row: row.scope == "set") qualificationCoveragePlan.rows;
@@ -251,6 +286,7 @@ let
     inherit builder target;
     catalog = mixedQualificationCatalog;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   mixedQualificationOracleRows = builtins.filter (
@@ -260,6 +296,7 @@ let
     inherit builder target;
     catalog = qualificationCatalogReleaseSelected;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   kernelCatalog = import ../../linux/available-kernels.nix { inherit lib; };
@@ -267,7 +304,7 @@ let
   realKernelDefinition = realKernel.kernelBuild.definition;
   realKernel =
     (import ../../linux/packages.nix {
-      inherit lib pkgs;
+      inherit lib pkgs vpsadminosRetained39f;
       config.system.vpsadminos.enableUnstable = false;
     }).genKernelPackage
       realVersion;
@@ -286,6 +323,38 @@ let
     zfsBuiltinPkg = null;
   };
   realConfigured = livepatchLib.mkConfiguredTarget realTargetArgs;
+  retainedRealKernel =
+    if pkgs == null then
+      null
+    else
+      retainedPackages.genKernelPackage {
+        kernelVersion = "6.12.113";
+        kernelBuildRevision = 2;
+      };
+  retainedRealArgs = {
+    kernel = retainedRealKernel;
+    kernelVersion = "6.12.113";
+    toolchain = retainedRealKernel.stdenv.cc;
+    zfsBuiltinPkg = null;
+  };
+  retainedRealConfigured = retainedLib.mkConfiguredTarget retainedRealArgs;
+  bareRetainedKernel =
+    retainedBinding.pkgs.callPackage (retainedBinding.recipeSource + "/os/packages/linux")
+      {
+        kernelVersion = "6.12.113";
+        url = "https://github.com/vpsfreecz/linux/archive/${retainedBinding.definition.rev}.tar.gz";
+        sha256 = retainedBinding.definition.sha256;
+        structuredExtraConfig = retainedBinding.definition.structuredExtraConfig or { };
+        features = retainedBinding.definition.features or { };
+      };
+  realPostConfigKernel =
+    if pkgs == null then
+      null
+    else
+      retainedRealKernel.override { postConfigPatches = [ ./fixtures/a.patch ]; };
+  realPostConfigConfigured = retainedLib.mkConfiguredTarget (
+    retainedRealArgs // { kernel = realPostConfigKernel; }
+  );
   realConfigFacts =
     if pkgs == null then
       { }
@@ -642,10 +711,41 @@ let
         ''
           mkdir -p tree/kernel-source/include/linux tree/kernel-source/scripts
           touch tree/kernel-source/Makefile
+          printf 'raw\n' > tree/kernel-source/preparation.c
+          printf '#!/usr/bin/env python3\n' > tree/kernel-source/scripts/preparation.py
+          chmod +x tree/kernel-source/scripts/preparation.py
           touch tree/kernel-source/scripts/link-vmlinux.sh
           touch tree/kernel-source/scripts/Makefile.modfinal
           tar czf "$out" -C tree kernel-source
         '';
+  preparationZfs =
+    if pkgs == null then
+      null
+    else
+      pkgs.runCommand "synthetic-livepatch-zfs-builtin" { } ''
+        mkdir -p "$out"
+        cat > "$out/copy-builtin" <<'EOF'
+        #!/bin/sh
+        set -eu
+        test "$1" = ..
+        test ! -e ../builtin-order
+        printf 'before-patch\n' > ../builtin-order
+        EOF
+        chmod +x "$out/copy-builtin"
+        patchShebangs "$out/copy-builtin"
+      '';
+  preparationPatch = ./fixtures/preparation.patch;
+  preparationPostConfigPatch =
+    if pkgs == null then
+      null
+    else
+      pkgs.writeText "synthetic-livepatch-post-config.patch" ''
+        --- a/preparation.c
+        +++ b/preparation.c
+        @@ -1 +1 @@
+        -patched
+        +post-config
+      '';
   preparationConfig =
     if pkgs == null then
       null
@@ -722,6 +822,10 @@ let
         done
         test -n "$source_root"
         test -n "$module_name"
+        grep -Fx post-config "$source_root/preparation.c"
+        grep -Fx patched-builtin "$source_root/builtin-order"
+        test "$(cat "$source_root/phase-order")" = "pre post"
+        grep -Fx '#!${pkgs.python3}/bin/python3' "$source_root/scripts/preparation.py"
         cmp -s "$source_root/Module.symvers" "$(dirname "$0")/../expected-Module.symvers"
         mkdir -p "$TEMPDIR"
         printf '%s\n' kernel/bpf/core.o > "$TEMPDIR/changed_objs"
@@ -771,14 +875,36 @@ let
           nativeBuildInputs = [
             pkgs.gnutar
             pkgs.gzip
+            pkgs.python3
           ];
+          patches = [
+            preparationPatch
+            preparationPostConfigPatch
+          ];
+          patchFlags = [
+            "-p1"
+            "--fuzz=0"
+          ];
+          prePatch = ''
+            test "$PWD" = "$sourceRoot"
+            test ! -e .config
+            cp -r ${preparationZfs} zfsBuiltin
+            chmod -R u+w zfsBuiltin
+            ( cd zfsBuiltin && ./copy-builtin .. )
+            printf pre > phase-order
+          '';
+          postPatch = ''
+            test "$(cat preparation.c)" = post-config
+            printf ' post\n' >> phase-order
+            patchShebangs scripts
+          '';
           stdenv.hostPlatform.linuxArch = "x86_64";
         };
-        configured = livepatchLib.mkConfiguredTarget {
+        configured = retainedLib.mkConfiguredTarget {
           inherit kernel;
           kernelVersion = "6.12.113";
           toolchain = preparationToolchain;
-          zfsBuiltinPkg = null;
+          zfsBuiltinPkg = preparationZfs;
         };
         batch = builtins.head (
           livepatchLib.normalizeBatches {
@@ -789,10 +915,12 @@ let
             target = configured.kernelTarget;
           }
         );
-        module = (pkgs.callPackage ../default.nix { }) {
-          inherit batch kpatchBuild;
-          targetBuild = configured.targetBuild;
-        };
+        module =
+          (pkgs.callPackage (retainedBinding.recipeSource + "/os/packages/livepatch-module/default.nix") { })
+            {
+              inherit batch kpatchBuild;
+              targetBuild = configured.targetBuild;
+            };
         fixture = module.overrideAttrs (_: {
           doCheck = false;
           installPhase = ''
@@ -846,8 +974,170 @@ let
     map (path: builtins.unsafeDiscardStringContext (toString path)) [
       preparationPayloadInput
       contextFrameworkInput
+      "${preparationPatch}"
     ]
   );
+
+  currentToolchain = {
+    outPath = "/nix/store/synthetic-current-compiler";
+    isGNU = true;
+    version = "16.2.0";
+  };
+  currentKernel = mkKernel "current" // {
+    src = {
+      outPath = "/nix/store/synthetic-current-source";
+      urls = [
+        "https://github.com/vpsfreecz/linux/archive/1dfea587406b7dd79973831d1677fb2418e5e9aa.tar.gz"
+      ];
+      hash = "sha256-IvyBosmZkpWxAK4Bz0sQ+RBwUQZwN+GtBxwjBY1lAdQ=";
+      outputHashMode = "flat";
+    };
+    stdenv = {
+      cc = currentToolchain;
+      hostPlatform = {
+        system = "x86_64-linux";
+        linuxArch = "x86_64";
+      };
+    };
+  };
+  currentPackageSource = {
+    revision = "3fdd4fc17f987c7eff63ee7f0bc376e8eb90e495";
+    narHash = "sha256-xcFPCx9jwVrzyrPS6SuFmnaHUbNlw9C5qQWEfx/ksBg=";
+    sourcePath = "/nix/store/synthetic-package-source";
+    actualPath = "/nix/store/synthetic-package-source";
+    normalCompiler = currentToolchain;
+  };
+  currentConfigured = retainedLib.mkConfiguredTarget {
+    kernel = currentKernel;
+    kernelVersion = "6.12.113";
+    toolchain = currentToolchain;
+    zfsBuiltinPkg = null;
+    packageSource = currentPackageSource;
+  };
+  selectRelease =
+    ordinal: target: context:
+    import (../../../livepatches/batches/6.12.113 + "/${ordinal}") {
+      batchLib = livepatchLib;
+      inherit target context;
+    };
+  selectExpected =
+    context: (selectRelease "1" currentConfigured.kernelTarget context).batch.build.expected;
+  originalExpected = selectExpected null;
+  currentExpected = selectExpected currentConfigured.expectationContext;
+  batch2Unit = selectRelease "2" currentConfigured.kernelTarget currentConfigured.expectationContext;
+  selectBatch2 =
+    context: (selectRelease "2" currentConfigured.kernelTarget context).batch.build.expected;
+  selectTcFunctions =
+    context:
+    (builtins.head (
+      builtins.filter (fix: fix.id == "tc-action-release-ordering")
+        (selectRelease "2" currentConfigured.kernelTarget context).batch.fixes
+    )).functions;
+  originalBatch2 = selectBatch2 null;
+  currentBatch2 = selectBatch2 currentConfigured.expectationContext;
+  originalTcFunctions = selectTcFunctions null;
+  currentTcFunctions = selectTcFunctions currentConfigured.expectationContext;
+  unmatchedContexts =
+    let
+      context = currentConfigured.expectationContext;
+      badSource = attrs: context // { packageSource = currentPackageSource // attrs; };
+      badKernel = attrs: context // { kernel = currentKernel // attrs; };
+      badArchive = attrs: badKernel { src = currentKernel.src // attrs; };
+    in
+    [
+      { }
+      (context // { packageSource = null; })
+      (badSource { actualPath = "/nix/store/different-source"; })
+      (badSource { revision = "different"; })
+      (badSource { narHash = "different"; })
+      (context // { packageSource = builtins.removeAttrs currentPackageSource [ "sourcePath" ]; })
+      (context // { packageSource = builtins.removeAttrs currentPackageSource [ "normalCompiler" ]; })
+      (badArchive { urls = [ "https://example.invalid/another-source.tar.gz" ]; })
+      (badArchive { hash = "different"; })
+      (badArchive { outputHashMode = "recursive"; })
+      (badKernel { src = builtins.removeAttrs currentKernel.src [ "hash" ]; })
+      (
+        context
+        // {
+          toolchain = currentToolchain // {
+            isGNU = false;
+          };
+        }
+      )
+      (
+        context
+        // {
+          toolchain = currentToolchain // {
+            version = "16.3.0";
+          };
+        }
+      )
+      (context // { toolchain = "unsupported"; })
+      (badKernel { dev.outPath = "/nix/store/wrong-dev"; })
+      (badKernel { configfile = "/nix/store/wrong-config"; })
+      (context // { zfsBuiltinPkg.outPath = "/nix/store/wrong-zfs"; })
+    ];
+  overlaidCompiler = currentToolchain // {
+    outPath = "/nix/store/synthetic-overlaid-compiler";
+  };
+  overlaidConfigured = retainedLib.mkConfiguredTarget {
+    kernel = currentKernel // {
+      stdenv = currentKernel.stdenv // {
+        cc = overlaidCompiler;
+      };
+    };
+    kernelVersion = "6.12.113";
+    toolchain = overlaidCompiler;
+    zfsBuiltinPkg = null;
+    packageSource = currentPackageSource;
+  };
+  invalidPackageSources = [
+    null
+    (currentPackageSource // { actualPath = "/nix/store/different-source"; })
+    (builtins.removeAttrs currentPackageSource [ "revision" ])
+    (currentPackageSource // { normalCompiler = null; })
+  ];
+  realCatalog = import ../../../livepatches/batches { inherit lib; };
+  normalizeCurrent =
+    context:
+    livepatchLib.normalizeCatalog {
+      inherit builder;
+      catalog =
+        if context == null then
+          realCatalog
+        else
+          import ../../linux/recipes/retained-39f/catalog.nix {
+            catalog = realCatalog;
+            inherit (retainedBinding) recipeSource;
+            configured = currentConfigured // {
+              expectationContext = context;
+            };
+            inherit lib;
+          };
+      target = currentConfigured.kernelTarget;
+    };
+  currentCatalog = normalizeCurrent currentConfigured.expectationContext;
+  originalCatalog = normalizeCurrent null;
+  normalizeTcFunctions =
+    functions:
+    livepatchLib.normalizeBatch {
+      inherit builder target;
+      descriptor = rootA // {
+        fixes = map (fix: fix // { inherit functions; }) rootA.fixes;
+      };
+    };
+  normalizeBatch2Ownership =
+    functions:
+    livepatchLib.normalizeBatch {
+      inherit builder;
+      target = currentConfigured.kernelTarget;
+      predecessors = [ (builtins.head currentCatalog).batch ];
+      descriptor = batch2Unit.batch // {
+        fixes = map (
+          fix: if fix.id == "tc-action-release-ordering" then fix // { inherit functions; } else fix
+        ) batch2Unit.batch.fixes;
+      };
+    };
 
   evaluationFails = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
 
@@ -1064,6 +1354,73 @@ let
       };
 in
 
+assert (builtins.head qualificationCoveragePlan.sets).targetRequirements.kernelBuildRevision == 1;
+assert (builtins.head mixedQualificationPlan.sets).targetRequirements.kernelBuildRevision == 1;
+assert (builtins.head releaseQualificationPlan.sets).targetRequirements.kernelBuildRevision == 1;
+assert builtins.all
+  (
+    kernelBuildRevision:
+    evaluationFails (qualificationPlanner {
+      inherit builder target kernelBuildRevision;
+      catalog = qualificationCatalog;
+      plan = true;
+      producerAttrs."6.12.113.1" = "synthetic-producer";
+    })
+  )
+  [
+    null
+    0
+    (-1)
+    1.5
+    "2"
+  ];
+# Preserve the complete pre-K contract alongside the retained selector cases.
+assert catalogBatch.producerDigest == catalogBatchQualificationChanged.producerDigest;
+assert catalogBatch.inputDigest == catalogBatchQualificationChanged.inputDigest;
+assert catalogBatch.moduleName == catalogBatchQualificationChanged.moduleName;
+assert evaluationFails (livepatchLib.discoverFixes ./fixtures/fix-id-mismatch);
+assert evaluationFails (validateCatalogUnit missingSeriesUnit);
+assert evaluationFails (validateCatalogUnit duplicateSeriesUnit);
+assert evaluationFails (validateCatalogUnit wrongSeriesOwnershipUnit);
+assert evaluationFails (normalize [ undeclaredSharedOwnership ]);
+assert evaluationFails (
+  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes missingOracleManifest
+);
+assert evaluationFails (
+  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes wrongOracleManifest
+);
+assert evaluationFails (
+  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes duplicateOracleManifests
+);
+assert evaluationFails (
+  livepatchLib.validateOracleClosure "synthetic" mixedOracleFixes catalogUnit.qualification.oracles
+);
+assert
+  map (manifest: manifest.fixId) (
+    livepatchLib.validateOracleClosure "synthetic" mixedOracleFixes mixedOracleManifests
+  ) == [ "fix-a" ];
+assert normalize [ ] == [ ];
+assert
+  normalizedMultiFixOracleBatch.oracleIds == [
+    "oracle-a"
+    "oracle-shared"
+    "oracle-z"
+  ];
+assert normalizedReorderedMultiFixOracleBatch.oracleIds == normalizedMultiFixOracleBatch.oracleIds;
+assert normalizedEmptyOracleBatch.oracleIds == [ ];
+assert evaluationFails (normalize [ authoredBatchOracleIds ]);
+assert normalizedRootOnly.manifest == normalizedRoot.manifest;
+assert normalizedRootOnly.moduleName == normalizedRoot.moduleName;
+assert normalizedRootOnly.manifest == normalizedRootOnlyAgain.manifest;
+assert normalizedRootOnly.producerDigest == normalizedRootOnlyAgain.producerDigest;
+assert normalizedRootOnly.inputDigest == normalizedRootOnlyAgain.inputDigest;
+assert normalizedRootOnly.moduleName == normalizedRootOnlyAgain.moduleName;
+assert normalizedContextA.producerDigest == normalizedContextB.producerDigest;
+assert normalizedContextA.inputDigest == normalizedContextB.inputDigest;
+assert normalizedContextA.moduleName == normalizedContextB.moduleName;
+assert normalizedContextA.manifest == normalizedContextB.manifest;
+assert pkgs == null || contextModuleA.drvPath == contextModuleB.drvPath;
+assert pkgs == null || contextModuleA.outPath == contextModuleB.outPath;
 assert emptyCatalog == [ ];
 assert emptyQualificationPlan.selectedSets == 0;
 assert qualificationPlan.selectedSets == 1;
@@ -1156,52 +1513,133 @@ assert
   == map (patch: removeAttrs patch [ "path" ]) catalogBatch.build.patches;
 assert catalogBatch.manifest.targets == [ "vmlinux" ];
 assert catalogBatch.manifest == catalogBatchQualificationChanged.manifest;
-assert catalogBatch.producerDigest == catalogBatchQualificationChanged.producerDigest;
-assert catalogBatch.inputDigest == catalogBatchQualificationChanged.inputDigest;
-assert catalogBatch.moduleName == catalogBatchQualificationChanged.moduleName;
-assert evaluationFails (livepatchLib.discoverFixes ./fixtures/fix-id-mismatch);
-assert evaluationFails (validateCatalogUnit missingSeriesUnit);
-assert evaluationFails (validateCatalogUnit duplicateSeriesUnit);
-assert evaluationFails (validateCatalogUnit wrongSeriesOwnershipUnit);
-assert evaluationFails (normalize [ undeclaredSharedOwnership ]);
-assert evaluationFails (
-  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes missingOracleManifest
-);
-assert evaluationFails (
-  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes wrongOracleManifest
-);
-assert evaluationFails (
-  livepatchLib.validateOracleClosure "synthetic" catalogUnit.batch.fixes duplicateOracleManifests
-);
-assert evaluationFails (
-  livepatchLib.validateOracleClosure "synthetic" mixedOracleFixes catalogUnit.qualification.oracles
-);
+assert builtins.length originalExpected.imports == 9;
 assert
-  map (manifest: manifest.fixId) (
-    livepatchLib.validateOracleClosure "synthetic" mixedOracleFixes mixedOracleManifests
-  ) == [ "fix-a" ];
-assert normalize [ ] == [ ];
+  currentExpected.imports == originalExpected.imports ++ [ ".klp.sym.vmlinux.nfs_destroy_server,1" ];
 assert
-  normalizedMultiFixOracleBatch.oracleIds == [
-    "oracle-a"
-    "oracle-shared"
-    "oracle-z"
+  builtins.removeAttrs currentExpected [ "imports" ]
+  == builtins.removeAttrs originalExpected [ "imports" ];
+assert lib.all (context: selectExpected context == originalExpected) unmatchedContexts;
+assert builtins.length originalBatch2.functions == 61;
+assert builtins.length originalBatch2.imports == 359;
+assert builtins.length currentBatch2.functions == 63;
+assert builtins.length currentBatch2.imports == 373;
+assert builtins.length originalTcFunctions == 2;
+assert builtins.length currentTcFunctions == 4;
+assert
+  builtins.removeAttrs currentBatch2 [
+    "functions"
+    "imports"
+  ] == builtins.removeAttrs originalBatch2 [
+    "functions"
+    "imports"
   ];
-assert normalizedReorderedMultiFixOracleBatch.oracleIds == normalizedMultiFixOracleBatch.oracleIds;
-assert normalizedEmptyOracleBatch.oracleIds == [ ];
-assert evaluationFails (normalize [ authoredBatchOracleIds ]);
-assert normalizedRootOnly.manifest == normalizedRoot.manifest;
-assert normalizedRootOnly.moduleName == normalizedRoot.moduleName;
-assert normalizedRootOnly.manifest == normalizedRootOnlyAgain.manifest;
-assert normalizedRootOnly.producerDigest == normalizedRootOnlyAgain.producerDigest;
-assert normalizedRootOnly.inputDigest == normalizedRootOnlyAgain.inputDigest;
-assert normalizedRootOnly.moduleName == normalizedRootOnlyAgain.moduleName;
-assert normalizedContextA.producerDigest == normalizedContextB.producerDigest;
-assert normalizedContextA.inputDigest == normalizedContextB.inputDigest;
-assert normalizedContextA.moduleName == normalizedContextB.moduleName;
-assert normalizedContextA.manifest == normalizedContextB.manifest;
-assert pkgs == null || contextModuleA.drvPath == contextModuleB.drvPath;
-assert pkgs == null || contextModuleA.outPath == contextModuleB.outPath;
+assert lib.all (
+  context: selectBatch2 context == originalBatch2 && selectTcFunctions context == originalTcFunctions
+) unmatchedContexts;
+assert
+  (selectRelease "2" overlaidConfigured.kernelTarget overlaidConfigured.expectationContext)
+  .batch.build.expected == originalBatch2;
+assert
+  (builtins.head (
+    builtins.filter (fix: fix.id == "tc-action-release-ordering")
+      (selectRelease "2" overlaidConfigured.kernelTarget overlaidConfigured.expectationContext)
+      .batch.fixes
+  )).functions == originalTcFunctions;
+assert lib.all (functions: evaluationFails (normalizeTcFunctions functions)) [
+  1
+  (_: "invalid")
+  (_: { functions = [ ]; })
+];
+assert evaluationFails (normalizeBatch2Ownership originalTcFunctions);
+assert evaluationFails (
+  normalizeBatch2Ownership (
+    currentTcFunctions
+    ++ [
+      {
+        object = "vmlinux";
+        symbol = "unexpected";
+        sympos = 1;
+      }
+    ]
+  )
+);
+assert evaluationFails (
+  normalizeBatch2Ownership (
+    map (function: function // { sympos = function.sympos + 1; }) currentTcFunctions
+  )
+);
+assert
+  (selectRelease "1" overlaidConfigured.kernelTarget overlaidConfigured.expectationContext)
+  .batch.build.expected == originalExpected;
+assert lib.all (
+  packageSource:
+  (retainedLib.mkConfiguredTarget {
+    inherit packageSource;
+    kernel = currentKernel;
+    kernelVersion = "6.12.113";
+    toolchain = currentToolchain;
+    zfsBuiltinPkg = null;
+  }).expectationContext.packageSource == null
+) invalidPackageSources;
+assert
+  (selectRelease "1" (
+    currentConfigured.kernelTarget // { vermagic = "unsupported"; }
+  ) currentConfigured.expectationContext).batch.build.expected == originalExpected;
+assert evaluationFails (
+  livepatchLib.normalizeBatch {
+    inherit builder target;
+    descriptor = rootA // {
+      build = rootA.build // {
+        expected = 1;
+      };
+    };
+  }
+);
+assert evaluationFails (
+  livepatchLib.normalizeBatch {
+    inherit builder target;
+    descriptor = rootA // {
+      build = rootA.build // {
+        expected = _: "invalid";
+      };
+    };
+  }
+);
+assert evaluationFails (
+  livepatchLib.normalizeBatch {
+    inherit builder target;
+    descriptor = rootA // {
+      build = rootA.build // {
+        expected = _: rootA.build.expected // { unexpected = true; };
+      };
+    };
+  }
+);
+assert builtins.length currentCatalog == 7;
+assert
+  map (entry: entry.batch.release) currentCatalog == [
+    "6.12.113.1"
+    "6.12.113.2"
+    "6.12.113.3"
+    "6.12.113.4"
+    "6.12.113.5"
+    "6.12.113.6"
+    "6.12.113.7"
+  ];
+assert (builtins.head currentCatalog).compatibility == [ ];
+assert (builtins.head originalCatalog).compatibility == [ ];
+assert lib.all (
+  unit:
+  builtins.isAttrs unit.batch.build.expected
+  && builtins.all (fix: builtins.isList fix.functions) unit.batch.fixes
+  && builtins.isAttrs (
+    unit.compatibility or {
+      schemaVersion = 1;
+      variants = [ ];
+    }
+  )
+) realCatalog;
 assert
   pkgs == null || catalogContextModule.drvPath == catalogContextQualificationChangedModule.drvPath;
 assert
@@ -1221,6 +1659,9 @@ assert
   pkgs == null
   || lib.hasInfix "${builtins.unsafeDiscardStringContext (toString preparationGood.dev)}/lib/modules/6.12.113/build/scripts/module.lds" preparationGood.module.drvAttrs.buildPhase;
 assert pkgs == null || preparationBuildPathInputs == preparationExpectedBuildPathInputs;
+assert
+  pkgs == null
+  || builtins.hasAttr (builtins.unsafeDiscardStringContext preparationPostConfigPatch.drvPath) preparationBuildInputs;
 assert
   pkgs == null || preparationGood.batch.kernelTarget == preparationGood.configured.kernelTarget;
 assert normalizedRootOnly.unameLevel.releaseOrdinal == 1;
@@ -1277,6 +1718,65 @@ assert
     "zfsBuiltin"
   ];
 assert configuredA.targetBuild.identity == target.identity;
+assert
+  retainedConfiguredA.targetBuild.sourcePreparation == {
+    patches = [ ];
+    prePatch = "";
+    postPatch = "";
+    patchFlags = [ "-p1" ];
+  };
+assert
+  configuredPrepared.targetBuild.sourcePreparation == {
+    inherit (preparedKernel)
+      patches
+      prePatch
+      postPatch
+      patchFlags
+      ;
+  };
+assert configuredPrepared.targetBuild.identity.kernelSource == toString preparedKernel.src;
+assert configuredPrepared.targetBuild.sourcePreparation.patches == preparedKernel.patches;
+assert pkgs == null || (!retainedRealKernel.buildDTBs && retainedRealKernel.target == "bzImage");
+assert pkgs == null || retainedRealKernel.drvPath == bareRetainedKernel.drvPath;
+assert pkgs == null || retainedRealKernel.outPath == bareRetainedKernel.outPath;
+assert pkgs == null || retainedRealKernel.dev.outPath == bareRetainedKernel.dev.outPath;
+assert
+  pkgs == null
+  ||
+    realPostConfigConfigured.targetBuild.sourcePreparation.patches
+    == retainedRealKernel.patches ++ [ ./fixtures/a.patch ];
+assert
+  pkgs == null
+  ||
+    retainedRealConfigured.targetBuild.sourcePreparation == {
+      inherit (retainedRealKernel) patches prePatch postPatch;
+      patchFlags = retainedRealKernel.patchFlags or [ "-p1" ];
+    };
+assert configuredPrepared.targetBuild.identity.configFile == toString preparedKernel.configfile;
+assert configuredPrepared.targetBuild.nativeBuildInputs == preparedKernel.nativeBuildInputs;
+assert builtins.all
+  (
+    override:
+    evaluationFails (
+      retainedLib.mkConfiguredTarget {
+        kernel = preparedKernel // override;
+        kernelVersion = "6.12.113";
+        toolchain = toolchainA;
+        zfsBuiltinPkg = null;
+      }
+    )
+  )
+  [
+    { patchPhase = "customPatch"; }
+    { prePatchHooks = [ "customPrePatch" ]; }
+    { postPatchHooks = [ "customPostPatch" ]; }
+    { unpackPhase = "customUnpack"; }
+    { preUnpack = "customPreUnpack"; }
+    { postUnpack = "customPostUnpack"; }
+    { dontPatch = true; }
+    { dontUnpack = true; }
+    { patchFlags = [ 1 ]; }
+  ];
 assert configuredVersionOnly.targetBuild.vermagic == "6.12.113";
 assert configuredSmpOnly.targetBuild.vermagic == "6.12.113 SMP";
 assert configuredA.targetBuild.vermagic == "6.12.113 SMP preempt mod_unload modversions";

@@ -26,12 +26,18 @@ let
   buildEnable = (patchVersion > 0) && cfg.enable;
 
   kernel = config.boot.kernelPackage;
-  kernelPkgs = config.boot.kernelBuild.pkgs;
-  bindNativeTools = config.boot.kernelBuild.bindNativeTools or true;
-  preserveTargetSymvers = config.boot.kernelBuild.preserveTargetSymvers or false;
-  kpatch-build = kernelPkgs.callPackage (import ../../../packages/kpatch-build/default.nix) {
-    inherit bindNativeTools preserveTargetSymvers;
-  };
+  kernelBuild = config.boot.kernelBuild;
+  kernelPkgs = kernelBuild.pkgs;
+  retained = (kernelBuild.definition.recipe or "v1") == "retained-39f";
+  bindNativeTools = kernelBuild.bindNativeTools or true;
+  preserveTargetSymvers = kernelBuild.preserveTargetSymvers or false;
+  kpatch-build =
+    if retained then
+      kernelPkgs.callPackage (kernelBuild.recipeSource + "/os/packages/kpatch-build") { }
+    else
+      kernelPkgs.callPackage (import ../../../packages/kpatch-build/default.nix) {
+        inherit bindNativeTools preserveTargetSymvers;
+      };
 
   livepatchLib = import ../../../livepatches/lib.nix { inherit lib; };
   registeredCatalog =
@@ -45,6 +51,16 @@ let
     && unit.batch.kernelVersion == kernel.modDirVersion
   ) registeredCatalog;
   selectedCatalog = configuredCatalog;
+  boundCatalog =
+    if retained then
+      import ../../../packages/linux/recipes/retained-39f/catalog.nix {
+        catalog = selectedCatalog;
+        configured = configuredTarget;
+        inherit (kernelBuild) recipeSource;
+        lib = kernelPkgs.lib;
+      }
+    else
+      selectedCatalog;
   genericKpatchBuild = if livepatchTest == null then kpatch-build else livepatchTest.kpatchBuild;
   genericBuilder =
     if livepatchTest == null then
@@ -58,23 +74,35 @@ let
     if selectedCatalog == [ ] then
       null
     else
-      livepatchLib.mkConfiguredTarget {
-        inherit kernel zfsBuiltinPkg;
-        kernelVersion = config.boot.kernelVersion;
-        toolchain = kernel.stdenv.cc;
-      };
+      (
+        if retained then
+          import (kernelBuild.recipeSource + "/os/livepatches/lib.nix") { lib = kernelPkgs.lib; }
+        else
+          livepatchLib
+      ).mkConfiguredTarget
+        (
+          {
+            inherit kernel zfsBuiltinPkg;
+            kernelVersion = config.boot.kernelVersion;
+            toolchain = kernel.stdenv.cc;
+          }
+          // lib.optionalAttrs retained { packageSource = kernelBuild.packageSource; }
+        );
   normalizedGenericCatalog =
     if configuredTarget == null then
       [ ]
     else
       livepatchLib.normalizeCatalog {
         builder = genericBuilder;
-        catalog = selectedCatalog;
+        catalog = boundCatalog;
         target = configuredTarget.kernelTarget;
       };
   livepatchModule =
     if livepatchTest == null then
-      kernelPkgs.callPackage ../../../packages/livepatch-module/default.nix { inherit bindNativeTools; }
+      if retained then
+        kernelPkgs.callPackage (kernelBuild.recipeSource + "/os/packages/livepatch-module/default.nix") { }
+      else
+        kernelPkgs.callPackage ../../../packages/livepatch-module/default.nix { inherit bindNativeTools; }
     else
       livepatchTest.livepatchModule;
   genericDeployments = imap0 (

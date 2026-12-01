@@ -171,6 +171,12 @@ validate_plan() {
       .dormant == false
       and (.sets | all(
         (.id | stable_id)
+        and (.targetRequirements.kernelBuildRevision | type == "number" and floor == . and . > 0)
+        and .targetRequirements == {
+          kernelVersion: .kernelVersion,
+          kernelBuildRevision: .targetRequirements.kernelBuildRevision,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"
+        }
         and (.members | type == "array" and length > 0)
         and (.oracleIds | type == "array")
       ))

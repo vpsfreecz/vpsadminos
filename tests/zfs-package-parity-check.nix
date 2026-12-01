@@ -8,6 +8,11 @@ let
     patches = map (patch: builtins.unsafeDiscardStringContext (toString patch)) package.patches;
   };
 
+  tupleMetadata = tuple: {
+    inherit (tuple) rev sha256;
+    patches = map (patch: builtins.unsafeDiscardStringContext (toString patch)) (tuple.patches or [ ]);
+  };
+
   checkSelection =
     {
       name,
@@ -36,7 +41,9 @@ let
       expectedVersion =
         if kernelVersion == null then availableKernels.stableKernelVersion else kernelVersion;
       selectedRevision = builtin.boot.kernelBuildRevision;
-      tuple = builtin.boot.kernelBuild.definition.zfs;
+      tuple = builtin.boot.kernelBuild.effectiveZfs;
+      declaredZfs = tupleMetadata builtin.boot.kernelBuild.definition.zfs;
+      effectiveZfs = tupleMetadata tuple;
       expected = metadata {
         src = builtin.boot.kernelBuild.pkgs.fetchFromGitHub {
           owner = "vpsfreecz";
@@ -53,6 +60,8 @@ let
         name
         selectedVersion
         selectedRevision
+        declaredZfs
+        effectiveZfs
         expected
         builtinPackage
         externalPackage
@@ -71,10 +80,10 @@ let
         ) "${name}: unexpected kernel build revision")
         (lib.assertMsg (
           builtinPackage == expected
-        ) "${name}: builtin ZFS differs from the declared source or ordered patches")
+        ) "${name}: builtin ZFS differs from the effective source or ordered patches")
         (lib.assertMsg (
           externalPackage == expected
-        ) "${name}: external ZFS differs from the declared source or ordered patches")
+        ) "${name}: external ZFS differs from the effective source or ordered patches")
         (lib.assertMsg (
           builtinPackage == externalPackage
         ) "${name}: builtin and external ZFS source or ordered patches differ")

@@ -1,0 +1,12 @@
+{
+  "bindNativeTools": false,
+  "preserveTargetSymvers": false,
+  "mergeZfsFeatures": true,
+  "protectedSources": [
+    "os/packages/linux/nixpkgs.nix",
+    "os/packages/linux/recipes/retained-39f/environment.nix",
+    "os/packages/linux/recipes/retained-39f/default.nix",
+    "os/packages/linux/recipes/retained-39f/catalog.nix",
+    "os/livepatches/6.12.113-current-target.nix"
+  ]
+}

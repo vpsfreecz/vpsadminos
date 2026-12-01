@@ -67,6 +67,7 @@ import ../../make-template.nix (
         target = import ../../machines/vpsadminos/with-empty.nix {
           inherit pkgs;
           config = {
+            _module.args.livepatchQualificationExact = true;
             imports = [
               ../../configs/vpsadminos/livepatch.nix
             ]

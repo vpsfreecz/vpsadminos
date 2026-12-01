@@ -228,6 +228,7 @@ in
   target,
   normalizedReleases ? null,
   plan ? false,
+  kernelBuildRevision ? null,
   producerAttrs ? { },
   sourceRevision ? null,
   system ? "x86_64-linux",
@@ -432,6 +433,9 @@ let
             ordinals == genList (index: index + 1) (length ordinals)
           ) "release ordinals must be contiguous from one")
           (require context (selectedFixIds != [ ]) "selected set must contain a fix")
+          (require context (
+            builtins.isInt kernelBuildRevision && kernelBuildRevision > 0
+          ) "active plans require a positive kernelBuildRevision")
           (require context (uniqueList selectedFixIds) "fix IDs must be unique across the active set")
           (require context (
             sorted profileFixIds == sorted oracleFixIds
@@ -479,6 +483,7 @@ let
               kernelVersion = target.kernelVersion;
               tipRelease = tip.batch.release;
               targetRequirements = {
+                inherit kernelBuildRevision;
                 kernelVersion = target.kernelVersion;
                 mode = "additive";
                 unameProtocol = "vpsadminos-additive-uname-v1";

@@ -110,6 +110,30 @@ available development bytes, generated configuration/image equality, producer
 qualification or runtime kernel admission. Numbered livepatch artifacts remain
 bound to their exact produced target; earlier qualification cannot be reassigned.
 
+### Retained-39f build 2
+
+Build 2 for 6.12.113 and 6.12.48 uses recipe `retained-39f`, nixpkgs
+`3fdd4fc17f987c7eff63ee7f0bc376e8eb90e495` with tree hash
+`sha256-xcFPCx9jwVrzyrPS6SuFmnaHUbNlw9C5qQWEfx/ksBg=`, and the frozen
+vpsAdminOS constructor at `39fcd309b5c9889e0cb716477d42c764b84a8832`, NAR
+`sha256-N4rheGpZ7E+a78ugnr+yDB0nBs6UWXa2dxzN5yWlh4E=`. These exact inputs
+preserve the retained GCC16 construction, including its kernel preparation and
+built-in ZFS patch paths. The selected package set comes from that frozen
+constructor with the literal kernel pin, independently of the current host.
+An attribute-only adapter attaches `kernelBuild` without changing the kernel's
+derivation or output paths.
+
+Public livepatch packages and qualification contexts select this revision.
+Ordinary version aliases, default build selection and recovery fixtures remain
+on build 1. Its definitions and shared builders stay immutable. The existing
+retention mechanism keeps the frozen recipe source with the selected build's
+inputs.
+
+Release 6.12.113.7 is derived on the same revision-2 target as its predecessors.
+It requires new artifact inspection, capture and complete-stack qualification;
+its build-1 receipt and earlier releases' results do not transfer. All selected
+modules still require final-source CI and the applicable runtime qualification.
+
 ## Establish the source and target
 
 Record the requested upstream version, stable/unstable role, and whether the

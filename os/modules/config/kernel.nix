@@ -45,11 +45,11 @@ let
           (super.callPackage ../../packages/zfs {
             configFile = "kernel";
             kernel = origKernel;
-            inherit (kernelBuild.definition.zfs) rev sha256;
+            inherit (kernelBuild.effectiveZfs) rev sha256;
           }).zfsStable
             {
               enableDebug = config.system.vpsadminos.zfsDebug;
-              extraPatches = kernelBuild.definition.zfs.patches or [ ];
+              extraPatches = kernelBuild.effectiveZfs.patches or [ ];
             }
         else
           (super.stdenv.mkDerivation {

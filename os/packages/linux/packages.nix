@@ -2,6 +2,7 @@
   config,
   lib,
   pkgs,
+  vpsadminosRetained39f ? config._module.args.vpsadminosRetained39f or null,
   ...
 }:
 let
@@ -56,7 +57,12 @@ let
             if definition.recipe == "v1" then
               import ./nixpkgs.nix definition.nixpkgs
             else
-              import (./recipes + "/${definition.recipe}/environment.nix") definition.nixpkgs;
+              import (./recipes + "/${definition.recipe}/environment.nix") (
+                definition.nixpkgs
+                // lib.optionalAttrs (definition.recipe == "retained-39f") {
+                  inherit vpsadminosRetained39f;
+                }
+              );
         }) (builtins.attrValues entry.builds)
       ) (builtins.attrValues kernels)
     )
@@ -73,6 +79,25 @@ let
       resolved = pinned.${pinKey definition};
       policy = recipePolicy definition.recipe;
       recipeDirectory = "os/packages/linux/recipes/${definition.recipe}";
+      effectiveZfs =
+        if definition.recipe == "retained-39f" then
+          let
+            original = import (resolved.recipeSource + "/os/packages/linux/available-kernels.nix") {
+              lib = resolved.pkgs.lib;
+            };
+            frozen = original.kernels.${version}.zfs;
+          in
+          # Retained builders consume the frozen ordered patch paths. Keep the
+          # current declaration as metadata, but refuse a different source pin.
+          assert lib.assertMsg (
+            frozen.rev == definition.zfs.rev
+          ) "Retained ZFS revision differs from its declaration";
+          assert lib.assertMsg (
+            frozen.sha256 == definition.zfs.sha256
+          ) "Retained ZFS hash differs from its declaration";
+          frozen
+        else
+          definition.zfs;
     in
     if
       !builtins.isAttrs selected
@@ -96,9 +121,16 @@ let
     else
       {
         kernelVersion = version;
-        inherit revision definition;
+        inherit revision definition effectiveZfs;
         inherit (resolved) pkgs;
         nixpkgsSource = resolved.source;
+        packageSource = {
+          revision = definition.nixpkgs.rev;
+          narHash = definition.nixpkgs.narHash;
+          sourcePath = resolved.source;
+          actualPath = resolved.pkgs.path;
+          normalCompiler = resolved.normalCompiler or resolved.pkgs.stdenv.cc;
+        };
         inherit (policy) bindNativeTools preserveTargetSymvers;
         recipeSources = map (path: ../../.. + "/${path}") (
           policy.protectedSources
@@ -119,7 +151,14 @@ let
       definition.recipe != "historical-9e13"
       || ((definition.features or { }) == { } && (definition.zfs.patches or [ ]) == [ ]);
     kernelBuild.pkgs.callPackage
-      (if definition.recipe == "historical-9e13" then ./recipes/historical-9e13 else ./default.nix)
+      (
+        if definition.recipe == "historical-9e13" then
+          ./recipes/historical-9e13
+        else if definition.recipe == "retained-39f" then
+          ./recipes/retained-39f
+        else
+          ./default.nix
+      )
       (
         {
           inherit kernelBuild;
@@ -163,13 +202,14 @@ let
     let
       kernelBuild = kernel.kernelBuild or (throw "Builtin ZFS requires a kernel.kernelBuild binding");
       historical = kernelBuild.definition.recipe == "historical-9e13";
+      retained = kernelBuild.definition.recipe == "retained-39f";
     in
     (kernelBuild.pkgs.callPackage
-      (if historical then kernelBuild.recipeSource + "/os/packages/zfs" else ../zfs)
+      (if historical || retained then kernelBuild.recipeSource + "/os/packages/zfs" else ../zfs)
       {
         configFile = "builtin";
         inherit kernel;
-        inherit (kernelBuild.definition.zfs) rev sha256;
+        inherit (kernelBuild.effectiveZfs) rev sha256;
       }
     ).zfsStable
       (
@@ -177,7 +217,7 @@ let
           enableDebug = config.system.vpsadminos.zfsDebug;
         }
         // kernelBuild.pkgs.lib.optionalAttrs (!historical) {
-          extraPatches = kernelBuild.definition.zfs.patches or [ ];
+          extraPatches = kernelBuild.effectiveZfs.patches or [ ];
         }
       );
 

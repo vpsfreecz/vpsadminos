@@ -206,6 +206,32 @@ build evidence. Treat `livepatch-evidence/build.log` as a per-realization audit
 record. Its raw bytes are not cross-run identity and must not be compared with
 an earlier tracked hash.
 
+`build.expected` is a static attribute set and `fix.functions` is a static list.
+Resolve any configured-target selection while importing the batch declaration,
+before catalog normalization. Production and qualification planning must bind
+the same validated target and package-source context. Default imports retain
+the batch's original declarations.
+
+The normalizer validates the selected closure, exact function ownership and
+lineage before deriving producer identity and module names. Compatibility stays
+an attrs declaration: validate every variant, filter by the exact target, then
+strictly validate the selected pair. A different target must not inherit an
+older compatibility or qualification claim.
+
+Each target-dependent expectation selects one exact closure. The inspector
+compares the full closure exactly, including its import set. Changing an
+expectation creates a new realization of the authored release, which requires
+fresh artifact inspection and qualification. Earlier qualification applies only
+to its captured realization.
+
+A new target or toolchain can emit additional transitive replacements for the
+same canonical source fix. Record the source relationship and exact target
+symbol bindings before authoring that build's expectation and function
+ownership. The new realization retains the source fix, payload bytes and order,
+and release ordinal. A new source fix still requires a new ordinal after
+publication. Expectation selectors must use the declared target context and
+must not select from observed build output.
+
 ## Backport selection and livepatch safety
 
 When the task is to discover and select security fixes from a stable release
@@ -437,7 +463,8 @@ identity.
 | Change | Required response |
 | --- | --- |
 | Documentation, qualification profile, oracle, helper or validator only | Keep producer identity and module bytes unchanged. Re-run the affected qualification or documentation checks. |
-| Payload bytes, patch order, affected-function declaration, payload revision or semantic-union lineage | This is a semantic payload change. Before publication, rebuild and qualify it as a changed candidate. After publication, use a new ordinal. |
+| Payload bytes, patch order, source-fix semantics, payload revision or semantic-union lineage | This is a semantic payload change. Before publication, rebuild and qualify it as a changed candidate. After publication, use a new ordinal. |
+| Target-selected emitted-function ownership or expected closure for the same canonical source fix | Prove its source relationship and target bindings, then derive, strictly inspect, capture and qualify the new realization. Earlier artifact and runtime results do not transfer. |
 | Livepatch release framework or kpatch builder | Derive a new current candidate and inspect the complete emitted closure. Any changed module or closure needs fresh qualification. |
 | Selected kernel nixpkgs pin, build revision/recipe, compiler, binutils, kernel package/configuration, built-in module input or another target-build dependency | Evaluate the final configured producer. If its inputs or artifact change, capture and qualify the new realization, including the intended older-boot/newer-configuration path. |
 | Module already loaded from an earlier generation | Retain that generation for managed removal. A new generation must not adopt a different module identity. |

@@ -176,9 +176,13 @@ let
       configurationKernel = config.boot.kernelForBuiltinsConfig;
       kernelBuild = config.boot.kernelBuild;
       zfs = if config.boot.zfsBuiltin then config.boot.zfsBuiltinPkg else config.boot.kernelPackages.zfs;
-      kpatch = kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") {
-        inherit (kernelBuild) bindNativeTools preserveTargetSymvers;
-      };
+      kpatch =
+        if kernelBuild.definition.recipe == "retained-39f" then
+          kernelBuild.pkgs.callPackage (kernelBuild.recipeSource + "/os/packages/kpatch-build") { }
+        else
+          kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") {
+            inherit (kernelBuild) bindNativeTools preserveTargetSymvers;
+          };
       # Finite direct inputs of the selected native builders, not the recursive
       # build graph or a guarantee that every bootstrap input remains available.
       nativeInputs =
@@ -271,7 +275,9 @@ let
           flakeVersionInfoModule
           sourceVersionModule
         ];
-        extraArgs = specialArgs;
+        extraArgs = specialArgs // {
+          inherit (inputs) vpsadminosRetained39f;
+        };
         inherit (inputs) netlinkrb ruby-lxc;
       }
       // nixpkgs.lib.optionalAttrs (configuration != null) { inherit configuration; }
@@ -298,7 +304,19 @@ let
             modules = [
               (root + "/os/configs/qemu.nix")
               (root + "/tests/configs/vpsadminos/livepatch.nix")
-              { boot.kernelVersion = kernelVersion; }
+              {
+                boot.kernelVersion = kernelVersion;
+                boot.kernelBuildRevision =
+                  if
+                    builtins.elem kernelVersion [
+                      "6.12.113"
+                      "6.12.48"
+                    ]
+                  then
+                    2
+                  else
+                    1;
+              }
             ];
           };
         }) catalogKernelVersions
@@ -312,14 +330,34 @@ let
           zfsBuiltinPkg =
             if livepatchSystem.config.boot.zfsBuiltin then livepatchSystem.config.boot.zfsBuiltinPkg else null;
           kernelBuild = livepatchSystem.config.boot.kernelBuild;
-          kpatchBuild = kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") {
-            inherit (kernelBuild) bindNativeTools preserveTargetSymvers;
-          };
-          configured = (import (root + "/os/livepatches/lib.nix") { lib = pkgs.lib; }).mkConfiguredTarget {
-            inherit kernel zfsBuiltinPkg;
-            inherit kernelVersion;
-            toolchain = kernel.stdenv.cc;
-          };
+          retained = kernelBuild.definition.recipe == "retained-39f";
+          kpatchBuild =
+            if retained then
+              kernelBuild.pkgs.callPackage (kernelBuild.recipeSource + "/os/packages/kpatch-build") { }
+            else
+              kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") {
+                inherit (kernelBuild) bindNativeTools preserveTargetSymvers;
+              };
+          targetLib = import (
+            (if retained then kernelBuild.recipeSource else root) + "/os/livepatches/lib.nix"
+          ) { lib = pkgs.lib; };
+          configured = targetLib.mkConfiguredTarget (
+            {
+              inherit kernel zfsBuiltinPkg kernelVersion;
+              toolchain = kernel.stdenv.cc;
+            }
+            // pkgs.lib.optionalAttrs retained { packageSource = kernelBuild.packageSource; }
+          );
+          configuredCatalog =
+            if retained then
+              import (root + "/os/packages/linux/recipes/retained-39f/catalog.nix") {
+                catalog = planCatalog;
+                inherit configured;
+                inherit (kernelBuild) recipeSource;
+                lib = pkgs.lib;
+              }
+            else
+              planCatalog;
           selected = builtins.filter (unit: unit.batch.kernelVersion == kernelVersion) planCatalog;
           producerAttrs = builtins.listToAttrs (
             map (unit: {
@@ -333,9 +371,10 @@ let
             kpatchBuild = toString kpatchBuild;
             kpatchRevision = kpatchBuild.src.rev or "bea635fbbeb11c5f0f5c0d4ffce34c2e9d2e8a6a";
           };
-          catalog = planCatalog;
+          catalog = configuredCatalog;
           inherit producerAttrs system;
           target = configured.kernelTarget;
+          kernelBuildRevision = kernelBuild.revision;
           plan = true;
           sourceRevision = if vpsadminosGithubRev == null then "unversioned" else vpsadminosGithubRev;
         };

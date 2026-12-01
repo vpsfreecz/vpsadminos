@@ -81,6 +81,8 @@ jq -n \
       sets: [{
         id: "6.12.113.1",
         kernelVersion: "6.12.113",
+        targetRequirements: {kernelVersion: "6.12.113", kernelBuildRevision: 1,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
         tipRelease: "6.12.113.1",
         oracleIds: [],
         oracles: [],
