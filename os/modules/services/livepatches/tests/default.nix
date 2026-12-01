@@ -1480,6 +1480,7 @@ pkgs.runCommand "livepatch-stack-manager-unit" { nativeBuildInputs = [ pkgs.pyth
     echo 'generated manager retains boot-image or notes admission' >&2
     exit 1
   fi
+  python ${./test_config.py} ${../live_patches.py} ${genericConfig.system.build.livePatchManagerConfig}
   python ${./test_manager.py} \
     ${lib.escapeShellArg pkgs.runtimeShell} \
     "$manager" \

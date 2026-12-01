@@ -114,7 +114,7 @@ class StackManagerTest(unittest.TestCase):
 
     def run_manager(self, *arguments, expected=0, manager=MANAGER):
         result = subprocess.run(
-            [RUNTIME_SHELL, manager, *arguments],
+            [manager, *arguments],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
