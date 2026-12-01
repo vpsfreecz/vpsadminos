@@ -1,15 +1,24 @@
 # Porting vpsAdminOS to a New Nixpkgs Release
 
-This document describes the expected process for moving vpsAdminOS from one
-NixOS/nixpkgs release to another, for example from `25.11` to `26.05`.
+This document describes how to move vpsAdminOS between NixOS/nixpkgs releases.
 
 The main rule is to keep the port reviewable. Compatibility changes, release
 version changes, and generated gem metadata belong in separate commits.
 
+vpsAdminOS supports only the current stable NixOS/nixpkgs release. A port
+replaces support for the previous release. Use the current release's APIs
+directly and remove version checks, option probes and fallback implementations
+that exist only to support older releases.
+
+A new nixpkgs release alone is not a reason to change `system.stateVersion` or
+remove persisted-state upgrade tests. Preserve recovery records and supported
+kernel and runtime ABI contracts.
+
 ## Preparation
 
-1. Read the NixOS release announcement and release notes for the target
-   release.
+1. Read the target NixOS and nixpkgs release notes, and the release announcement if
+   available. Follow linked migration guidance that applies to the packages and
+   services used by the port.
 2. Create a feature branch and worktree.
 3. Confirm the current base branch and recent generated gem commit.
 4. Enter the development shell before running repository tools:
@@ -27,7 +36,8 @@ overcommit --install
 
 ## Update Nixpkgs
 
-Change `inputs.nixpkgs.url` in `flake.nix` to the target release:
+Set `inputs.nixpkgs.url` in `flake.nix` to the branch selected for the port.
+A released NixOS channel uses:
 
 ```nix
 inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-<release>";
@@ -38,6 +48,8 @@ Then update the lock file:
 ```shell
 nix flake lock --update-input nixpkgs
 ```
+
+Verify that the locked snapshot reports the target release.
 
 Keep unrelated inputs unchanged unless evaluation or build failures show that
 they must move as part of the same port.
@@ -71,13 +83,16 @@ For a stable NixOS release port, update the stable container surface:
 1. Add `os/lib/nixos-container/stable/vpsadminos-<release>.nix`.
 2. Keep `os/lib/nixos-container/stable/vpsadminos.nix` compatible with the
    current stable release.
-3. Export the versioned module from `flake.nix` as
-   `nixosModules.container_<release_with_underscores>`.
+3. Register the versioned module in `nix/flake/containers.nix`. Its release map
+   supplies the grouped `nixosModules.containers` exports and underscore aliases.
+   Stable guest templates use `nixpkgsContainerStable` independently of the
+   host's primary input. Update this guest input's channel and lock for the
+   release. Keep unstable on its own input.
 4. Add image scripts under:
    - `image-scripts/images/nixos-<release>/`
    - `image-scripts/images/nixos-<release>-impermanence/`
 5. Move `latest` and `stable` tags in `os/configs/image-repository.nix` only
-   after the corresponding templates build.
+   after the official release is confirmed and the corresponding templates build.
 
 Build the templates:
 
@@ -100,36 +115,31 @@ module fixes, package fixes, or template logic.
 
 ## Gem Rebuilds
 
-When Ruby code or gem versions change, rebuild packaged gems. Use one build id
-for the whole generated package set:
+The Nix packages build vpsAdminOS gems from local source. When their versions
+change, update the exact local gem requirements in `os/packages/*/Gemfile`, then
+regenerate the package metadata:
 
 ```shell
-BUILD_ID=$(date -u +%Y%m%d%H%M%S)
-make gems BUILD_ID=$BUILD_ID
-make osctl-env-exec BUILD_ID=$BUILD_ID
+make -B gems
 ```
 
-`make gems` rebuilds the main vpsAdminOS gems. `osctl-env-exec` has a separate
-Makefile target and should be rebuilt with the same build id when its gemspec
-version changed.
+This includes `osctl-env-exec`. Use `-B` because the `osctl-exportfs` and
+`osctl-image` targets share their names with directories; Make can otherwise
+consider them up to date.
+The generator reads local gemspecs and the locked `netlinkrb` and `ruby-lxc`
+sources, then restores each package's canonical Gemfile. The version target
+does not update these Gemfile requirements.
 
-If a native dependency fails to build, fix and publish that dependency first,
-then update the relevant vpsAdminOS gemspec and rerun the gem rebuild. For
-example, `osctld` depends on `ruby-lxc`, so a Ruby C API break in `ruby-lxc`
-must be fixed before regenerating the `osctld` package metadata.
+This step does not create a build ID or upload gems. Review external dependency
+changes and keep unrelated updates out of the port. If a native
+dependency fails against the new toolchain, fix the owning dependency and update
+its source pin separately before regenerating affected metadata.
 
-Generated gem metadata is committed separately. The generated gem commit should
-contain only:
-
-- `.build_id`;
-- `os/packages/**/Gemfile`;
-- `os/packages/**/Gemfile.lock`;
-- `os/packages/**/gemset.nix`.
-
-Use the existing generated commit subject style:
+Commit `os/packages/*/{Gemfile,Gemfile.lock,gemset.nix}` separately from source
+version changes. Use this subject-only message:
 
 ```text
-os: update gems to <version>.build<build_id>
+os: update packaged gem dependencies
 ```
 
 ## Validation
@@ -143,12 +153,9 @@ nix build .#template-stable .#template-impermanence-stable --no-link
 nix build .#toplevel --no-link
 ```
 
-Search for stale generated pins after gem rebuilds:
-
-```shell
-rg '<old-version>|<old-build-id>|<old-native-gem-version>' \
-  os/packages osctld/osctld.gemspec .build_id
-```
+After regeneration, check the local gem versions in package Gemfiles, normalized
+locks and gemsets against the source gemspecs. Look for stale local requirements
+and unintended changes to third-party versions or hashes.
 
 Run targeted tests according to the affected surface. For container template
 ports, prefer image repository and NixOS container smoke tests first, then
@@ -165,7 +172,7 @@ Use this order:
    - Local overlay/package fixes.
    - Dependency version requirements such as native gem dependencies.
 2. vpsAdminOS version bump from `make version`.
-3. Generated packaged gem update from `make gems` and related targets.
+3. Generated packaged gem update from `make -B gems`.
 4. Documentation or follow-up notes.
 
 Each non-generated commit message must explain why the change is needed.
