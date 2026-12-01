@@ -5,11 +5,8 @@
   modulesPath,
   impermanence,
   impermanenceNode,
-  impermanenceNixpkgsNode,
-  homeManagerNode,
+  flakeLock,
   nixpkgsNode,
-  stableNixpkgsNode,
-  unstableNixpkgsNode,
   vpsadminosGithubRev ? null,
   ...
 }:
@@ -27,14 +24,10 @@ let
   };
   flakeLockClone = import ../template-flake-lock.nix {
     inherit
-      homeManagerNode
       lib
-      impermanenceNode
-      impermanenceNixpkgsNode
       nixpkgsNode
       pkgs
-      stableNixpkgsNode
-      unstableNixpkgsNode
+      flakeLock
       vpsadminosGithubRev
       ;
     includeImpermanence = true;

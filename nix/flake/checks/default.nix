@@ -37,7 +37,6 @@
         source = root;
         inherit
           system
-          nixpkgs
           nixpkgsUnstable
           impermanence
           ;
