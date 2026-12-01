@@ -31,6 +31,7 @@ test = TestRunner::Test.new(
   attempts: data.fetch('attempts'),
   expect_failure: data.fetch('expectFailure'),
   test_script_jobs: data.fetch('testScriptJobs', {}),
+  resources: data['resources'],
   tags: data.fetch('tags'),
   labels: data.fetch('labels'),
   test_scripts: data.fetch('testScripts')
