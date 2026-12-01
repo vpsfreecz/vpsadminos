@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'fileutils'
+require 'shellwords'
 require 'spec_helper'
 
 RSpec.describe OsCtl::Exporter::Collectors::KernelProtection do
@@ -19,11 +20,12 @@ RSpec.describe OsCtl::Exporter::Collectors::KernelProtection do
     collect_with_registry_swap(registry, collector, build_disconnected_osctld_client)
   end
 
-  def write_livepatch_state(sysfs, mod, enabled: 1, transition: 0)
+  def write_livepatch_state(sysfs, mod, enabled: 1, transition: 0, replace: 0)
     path = File.join(sysfs, mod)
     FileUtils.mkdir_p(path)
     File.write(File.join(path, 'enabled'), "#{enabled}\n")
     File.write(File.join(path, 'transition'), "#{transition}\n")
+    File.write(File.join(path, 'replace'), "#{replace}\n")
   end
 
   it 'exports required and attached BPF livepatch programs' do
@@ -162,6 +164,7 @@ RSpec.describe OsCtl::Exporter::Collectors::KernelProtection do
       stub_const("#{described_class}::BOOTED_LIVEPATCH_CONFIG_PATH", booted)
       stub_const("#{described_class}::KERNEL_NOTES_PATH", running)
       stub_const("#{described_class}::LIVEPATCH_SYSFS", sysfs)
+      stub_const("#{described_class}::MODULE_SYSFS", File.join(dir, 'modules'))
       stub_const("#{described_class}::BOOTED_KERNEL_IMAGE_PATH", booted_image)
       File.write(image, 'kernel-image')
       File.symlink(image, booted_image)
@@ -173,6 +176,381 @@ RSpec.describe OsCtl::Exporter::Collectors::KernelProtection do
                  })
       write_livepatch_state(sysfs, 'livepatch_6_nfs_cancel')
       yield booted, running, expected, sysfs
+    end
+  end
+
+  def variant_config
+    old = JSON.parse(File.read(described_class::LIVEPATCH_CONFIG_PATH))
+    entry = old.slice('module', 'patchVersion', 'kernelNotes', 'kernelImage').merge(
+      'patchVersion' => 1, 'patches' => [],
+      'acceptedVariants' => [
+        { 'module' => old.fetch('module'), 'buildIdHex' => '63616e6f6e6963616c' },
+        { 'module' => 'lp_published_root', 'buildIdHex' => '7075626c6973686564' }
+      ]
+    )
+    { 'schemaVersion' => 3, 'kernelVersion' => '6.12.113',
+      'appliedMarkerDirectory' => File.join(File.dirname(old.fetch('kernelNotes')), 'markers'),
+      'kernelImage' => old.fetch('kernelImage'), 'kernelNotes' => old.fetch('kernelNotes'),
+      'modules' => [entry] }
+  end
+
+  def write_module_note(mod, bytes)
+    directory = File.join(described_class::MODULE_SYSFS, mod, 'notes')
+    FileUtils.mkdir_p(directory)
+    File.binwrite(File.join(directory, '.note.gnu.build-id'), bytes)
+    marker_directory = JSON.parse(File.read(described_class::LIVEPATCH_CONFIG_PATH)).fetch('appliedMarkerDirectory')
+    FileUtils.mkdir_p(marker_directory)
+    File.write(File.join(marker_directory, "#{mod}.applied-at"), "2026-12-01T00:00:00Z\n")
+  end
+
+  it 'reports the one exact observed published variant without a phantom canonical requirement' do
+    with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+      cfg = variant_config
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+      FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+      write_livepatch_state(sysfs, 'lp_published_root')
+      write_module_note('lp_published_root', 'published')
+      allow(File).to receive(:read).and_wrap_original do |original, path, *args|
+        raise 'runtime Nix input is forbidden' if path.end_with?('.nix')
+
+        original.call(path, *args)
+      end
+      allow(Open3).to receive(:capture3).and_call_original
+      collect
+      expect(Open3).not_to have_received(:capture3)
+      labels = { module: 'lp_published_root', patch_version: '1' }
+      expect(metric_values(registry.get(:kernel_livepatch_required))).to eq({ labels => 1.0 })
+      expect(metric_values(registry.get(:kernel_livepatch_loaded))).to eq({ labels => 1.0 })
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 1.0 }
+      )
+    end
+  end
+
+  it 'retains canonical observation in the versioned variant schema' do
+    with_livepatch_kernel_configs do
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, variant_config)
+      write_module_note('livepatch_6_nfs_cancel', 'canonical')
+      FileUtils.mkdir_p(File.join(described_class::MODULE_SYSFS, 'unrelated_driver'))
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded))).to eq(
+        { { module: 'livepatch_6_nfs_cancel', patch_version: '1' } => 1.0 }
+      )
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 1.0 }
+      )
+    end
+  end
+
+  it 'refuses a module-only residue of the other exact accepted variant' do
+    %w[canonical published].each do |active|
+      with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+        cfg = variant_config
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+        selected, residue = cfg.fetch('modules').first.fetch('acceptedVariants')
+        selected, residue = residue, selected if active == 'published'
+        write_livepatch_state(sysfs, selected.fetch('module'))
+        write_module_note(selected.fetch('module'), active)
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        FileUtils.mkdir_p(File.join(described_class::MODULE_SYSFS, residue.fetch('module')))
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'refuses a module-only accepted instance with no livepatch state' do
+    with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, variant_config)
+      FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+      write_module_note('lp_published_root', 'published')
+      cfg = JSON.parse(File.read(described_class::LIVEPATCH_CONFIG_PATH))
+      File.unlink(File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_published_root.applied-at'))
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 0.0 }
+      )
+    end
+  end
+
+  it 'counts dangling exact module entries as ambiguous residue' do
+    with_livepatch_kernel_configs do
+      cfg = variant_config
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+      write_module_note('livepatch_6_nfs_cancel', 'canonical')
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+      File.symlink('/absent-module', File.join(described_class::MODULE_SYSFS, 'lp_published_root'))
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 0.0 }
+      )
+    end
+  end
+
+  it 'refuses another variant marker including dangling symlinks' do
+    %w[canonical published].product(%w[regular dangling]).each do |active, kind|
+      with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+        cfg = variant_config
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+        selected, residue = cfg.fetch('modules').first.fetch('acceptedVariants')
+        selected, residue = residue, selected if active == 'published'
+        write_livepatch_state(sysfs, selected.fetch('module'))
+        write_module_note(selected.fetch('module'), active)
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        FileUtils.mkdir_p(cfg.fetch('appliedMarkerDirectory'))
+        marker = File.join(cfg.fetch('appliedMarkerDirectory'), "#{residue.fetch('module')}.applied-at")
+        if kind == 'regular'
+          File.write(marker, 'retained marker')
+        else
+          File.symlink(File.join(cfg.fetch('appliedMarkerDirectory'), 'absent'), marker)
+        end
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'refuses marker-only residue and unreadable marker observations' do
+    %w[marker-only unreadable].each do |fault|
+      with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+        cfg = variant_config
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        FileUtils.mkdir_p(cfg.fetch('appliedMarkerDirectory'))
+        marker = File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_published_root.applied-at')
+        if fault == 'marker-only'
+          FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+          File.write(marker, 'retained marker')
+        else
+          write_module_note('livepatch_6_nfs_cancel', 'canonical')
+          allow(File).to receive(:lstat).and_call_original
+          allow(File).to receive(:lstat).with(marker).and_raise(Errno::EACCES)
+        end
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'refuses missing or invalid selected markers and invalid directory observations' do
+    %w[missing symlink timestamp oversized unreadable-marker unreadable-directory invalid-directory].each do |fault|
+      with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+        cfg = variant_config
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+        write_livepatch_state(sysfs, 'lp_published_root')
+        write_module_note('lp_published_root', 'published')
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        directory = cfg.fetch('appliedMarkerDirectory')
+        marker = File.join(directory, 'lp_published_root.applied-at')
+        case fault
+        when 'missing' then File.unlink(marker)
+        when 'symlink'
+          File.unlink(marker)
+          File.symlink('/absent-marker', marker)
+        when 'timestamp' then File.write(marker, 'invalid timestamp')
+        when 'oversized' then File.write(marker, '0' * 65)
+        when 'unreadable-marker'
+          allow(File).to receive(:open).and_call_original
+          allow(File).to receive(:open).with(marker, anything).and_raise(Errno::EACCES)
+        when 'unreadable-directory'
+          allow(Dir).to receive(:children).and_call_original
+          allow(Dir).to receive(:children).with(directory).and_raise(Errno::EACCES)
+        when 'invalid-directory'
+          FileUtils.rm_rf(directory)
+          File.write(directory, 'not a directory')
+        end
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'refuses unknown owned modules while ignoring stale unknown markers and temporary files' do
+    with_livepatch_kernel_configs do
+      cfg = variant_config
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+      write_module_note('livepatch_6_nfs_cancel', 'canonical')
+      directory = cfg.fetch('appliedMarkerDirectory')
+      File.write(File.join(directory, 'same_ordinal_fake.applied-at'), 'stale')
+      File.write(File.join(directory, 'unrelated.tmp'), 'not a marker')
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 1.0 }
+      )
+      FileUtils.mkdir_p(File.join(described_class::MODULE_SYSFS, 'same_ordinal_fake'))
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 0.0 }
+      )
+    end
+  end
+
+  it 'requires a regular canonical marker without imposing the predecessor timestamp contract' do
+    %w[missing symlink].each do |fault|
+      with_livepatch_kernel_configs do
+        cfg = variant_config
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        write_module_note('livepatch_6_nfs_cancel', 'canonical')
+        marker = File.join(cfg.fetch('appliedMarkerDirectory'), 'livepatch_6_nfs_cancel.applied-at')
+        File.write(marker, 'canonical marker contents are not a timestamp authority')
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        File.unlink(marker)
+        File.symlink(cfg.fetch('kernelNotes'), marker) if fault == 'symlink'
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'allows an untouched native boot with no marker directory' do
+    with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, variant_config)
+      FileUtils.rm_rf(sysfs)
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 1.0 }
+      )
+    end
+  end
+
+  it 'fails closed for duplicate, unknown, missing-note and malformed selected runtime states' do
+    %w[two-variants unknown missing-note wrong-note replace missing-state].each do |fault|
+      with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, variant_config)
+        write_module_note('livepatch_6_nfs_cancel', 'canonical')
+        case fault
+        when 'two-variants'
+          write_livepatch_state(sysfs, 'lp_published_root')
+          write_module_note('lp_published_root', 'published')
+        when 'unknown'
+          write_livepatch_state(sysfs, 'same_ordinal_fake')
+        when 'missing-note'
+          File.unlink(File.join(described_class::MODULE_SYSFS, 'livepatch_6_nfs_cancel/notes/.note.gnu.build-id'))
+        when 'wrong-note'
+          write_module_note('livepatch_6_nfs_cancel', 'wrong')
+        when 'replace'
+          File.write(File.join(sysfs, 'livepatch_6_nfs_cancel/replace'), "1\n")
+        when 'missing-state'
+          File.unlink(File.join(sysfs, 'livepatch_6_nfs_cancel/transition'))
+        end
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+      end
+    end
+  end
+
+  it 'never drops new selected-stack requirements through a booted-generation fallback' do
+    with_livepatch_kernel_configs do |booted|
+      cfg = variant_config
+      cfg['kernelImage'] = '/different-kernel'
+      cfg['modules'] << cfg.fetch('modules').first.except('acceptedVariants').merge(
+        'module' => 'next_required_member', 'patchVersion' => 2
+      )
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+      write_json(booted, { 'module' => 'old_requirement', 'patchVersion' => 1 })
+      allow(File).to receive(:read).and_call_original
+      collect
+      expect(File).not_to have_received(:read).with(booted)
+      expect(metric_values(registry.get(:kernel_livepatch_required)).keys).to contain_exactly(
+        { module: 'livepatch_6_nfs_cancel', patch_version: '1' },
+        { module: 'next_required_member', patch_version: '2' }
+      )
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 0.0 }
+      )
+    end
+  end
+
+  it 'rejects malformed or ambiguous versioned compatibility metadata' do
+    with_livepatch_kernel_configs do
+      original = variant_config
+      invalid = [
+        original.merge('unexpected' => true),
+        original.merge('schemaVersion' => 3.0),
+        original.merge('kernelNotes' => nil),
+        original.except('appliedMarkerDirectory'),
+        original.merge('appliedMarkerDirectory' => 'relative'),
+        original.merge('appliedMarkerDirectory' => '/'),
+        original.merge('appliedMarkerDirectory' => '/run/../markers'),
+        original.merge('appliedMarkerDirectory' => '/run//markers'),
+        original.merge('appliedMarkerDirectory' => '/run/markers/'),
+        original.merge('modules' => [original.fetch('modules').first.except('acceptedVariants').merge('module' => '../fake')]),
+        original.merge('modules' => [original.fetch('modules').first.merge('patchVersion' => 2)]),
+        original.merge('modules' => [original.fetch('modules').first.merge('acceptedVariants' => [])]),
+        original.merge('modules' => [original.fetch('modules').first.merge('acceptedVariants' => [
+                                                                             { 'module' => 'lp_published_root', 'buildIdHex' => '00' },
+                                                                             { 'module' => 'lp_published_root', 'buildIdHex' => '00' }
+                                                                           ])])
+      ]
+      invalid.each do |cfg|
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+        collect
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 0.0 }
+        )
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+      end
+    end
+  end
+
+  it 'uses the actual observed variant in the rendered ordinary exporter test helper' do
+    source = File.read(File.expand_path('../../../../../tests/suite/prometheus/exporters.nix', __dir__))
+    helper_source = source[/      def livepatch_monitor_entries\n.*?(?=      def expect_livepatch_stack)/m]
+    expect(helper_source).not_to be_nil
+    helper = Object.new.extend(RSpec::Matchers)
+    helper.instance_eval(helper_source)
+    machine = instance_double(Class.new do
+      def execute(_command); end
+    end)
+    helper.define_singleton_method(:machine) { machine }
+    cfg = { 'schemaVersion' => 3, 'appliedMarkerDirectory' => '/manager-markers', 'modules' => [{ 'module' => 'canonical', 'patchVersion' => 1,
+                                                                                                  'acceptedVariants' => [{ 'module' => 'canonical' }, { 'module' => 'published' }] }] }
+    observed_paths = ['/sys/kernel/livepatch/published', '/sys/module/published', '/manager-markers/published.applied-at']
+    allow(machine).to receive(:execute) do |command|
+      case command
+      when %r{cat /etc/vpsadminos/livepatch-monitor.json} then [0, JSON.generate(cfg)]
+      else
+        probes = command.split(' || ').map { |part| Shellwords.split(part) }
+        expect(probes.map { |probe| probe.take(2) }.uniq).to eq([%w[test -e], %w[test -L]])
+        [probes.any? { |probe| observed_paths.include?(probe.fetch(2)) } ? 0 : 1, '']
+      end
+    end
+    expect(helper.livepatch_monitor_entries).to eq([{ module: 'published', patch_version: '1' }])
+    ['/sys/module/canonical', '/manager-markers/canonical.applied-at'].each do |residue|
+      observed_paths << residue
+      expect { helper.livepatch_monitor_entries }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
+      observed_paths.delete(residue)
     end
   end
 

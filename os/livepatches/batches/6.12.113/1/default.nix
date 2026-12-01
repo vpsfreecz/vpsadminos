@@ -56,6 +56,8 @@
     };
   };
 
+  compatibility = import ./compatibility.nix;
+
   qualification = import ./qualification;
 
   documentation = {

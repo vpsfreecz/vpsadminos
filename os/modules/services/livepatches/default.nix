@@ -104,13 +104,34 @@ let
     assert module.batch.kernelTarget.identity == configuredTarget.targetBuild.identity;
     {
       inherit batch catalogEntry module;
+      compatibility = map (
+        compatibility:
+        let
+          retainedModule =
+            if livepatchTest != null && livepatchTest ? retainedModule then
+              livepatchTest.retainedModule
+            else
+              pkgs.callPackage ../../../packages/livepatch-module/retained.nix { };
+        in
+        {
+          inherit compatibility;
+          module = retainedModule { artifact = compatibility.artifact; };
+          expectedManifest = pkgs.writeText "${compatibility.artifact.moduleName}-runtime-manifest.json" (
+            builtins.toJSON compatibility.manifest
+          );
+        }
+      ) catalogEntry.compatibility;
       expectedManifest = pkgs.writeText "${batch.moduleName}-runtime-manifest.json" (
         builtins.toJSON batch.manifest
       );
     }
   ) normalizedGenericCatalog;
   genericBatches = map (deployment: deployment.batch) genericDeployments;
-  genericModulePackages = map (deployment: deployment.module) genericDeployments;
+  genericModulePackages =
+    map (deployment: deployment.module) genericDeployments
+    ++ concatMap (
+      deployment: map (variant: variant.module) deployment.compatibility
+    ) genericDeployments;
   genericBuildEnable = genericDeployments != [ ] && cfg.enable;
 
   patchName = "${toString patchVersion}";
@@ -472,7 +493,28 @@ let
       ${toString batch.unameLevel.releaseOrdinal})
         batch_release=${escapeShellArg batch.release}
         batch_ordinal=${escapeShellArg (toString batch.unameLevel.releaseOrdinal)}
-        module_name=${escapeShellArg batch.moduleName}
+        canonical_module_name=${escapeShellArg batch.moduleName}
+        module_name=$canonical_module_name
+        runtime_variant=canonical
+        variant_names=${
+          escapeShellArg (
+            concatStringsSep " " (
+              [ batch.moduleName ]
+              ++ map (variant: variant.compatibility.artifact.moduleName) deployment.compatibility
+            )
+          )
+        }
+        required_module_sha=${
+          escapeShellArg (
+            if deployment.compatibility == [ ] then
+              ""
+            else
+              (builtins.head deployment.compatibility).compatibility.canonical.moduleSha256
+          )
+        }
+        required_inspection_sha=
+        required_closure_sha=
+        expected_build_id=
         module_file=${escapeShellArg moduleFile}
         evidence_dir=${escapeShellArg evidenceDir}
         expected_manifest=${escapeShellArg deployment.expectedManifest}
@@ -486,7 +528,33 @@ let
     ''
   ) genericDeployments;
   genericConfiguredNameCases = concatMapStringsSep "\n" (
-    deployment: "${escapeShellArg deployment.batch.moduleName}) return 0 ;;"
+    deployment:
+    concatMapStringsSep "\n" (name: "${escapeShellArg name}) return 0 ;;") (
+      [ deployment.batch.moduleName ]
+      ++ map (variant: variant.compatibility.artifact.moduleName) deployment.compatibility
+    )
+  ) genericDeployments;
+  genericVariantCases = concatMapStringsSep "\n" (
+    deployment:
+    concatMapStringsSep "\n" (
+      variant:
+      let
+        artifact = variant.compatibility.artifact;
+      in
+      ''
+        ${escapeShellArg "${toString deployment.batch.releaseOrdinal}:${artifact.moduleName}"})
+          module_name=${escapeShellArg artifact.moduleName}
+          module_file=${escapeShellArg "${variant.module}/${artifact.installPath}"}
+          evidence_dir=${escapeShellArg "${variant.module}/share/vpsadminos-livepatch"}
+          expected_manifest=${escapeShellArg variant.expectedManifest}
+          required_module_sha=${escapeShellArg artifact.moduleSha256}
+          required_inspection_sha=${escapeShellArg artifact.inspectionSha256}
+          required_closure_sha=${escapeShellArg artifact.closureSha256}
+          expected_build_id=${escapeShellArg "${variant.module}/share/vpsadminos-livepatch/build-id.note"}
+          runtime_variant=accepted
+          ;;
+      ''
+    ) deployment.compatibility
   ) genericDeployments;
   genericCoverageCases = concatMapStringsSep "\n" (
     deployment:
@@ -503,6 +571,24 @@ let
           return "$authority_disagreement"
         fi
       '') objects;
+      exactObjectChecks = concatMapStringsSep "\n" (
+        object:
+        let
+          names = sort builtins.lessThan (
+            map (
+              function: "${function.symbol},${toString (if function.sympos == 0 then 1 else function.sympos)}"
+            ) (filter (function: function.object == object) batch.build.expected.functions)
+          );
+        in
+        ''
+          observed_functions=$(${pkgs.findutils}/bin/find "$patch_dir/${object}" -mindepth 1 -maxdepth 1 -type d -printf '%f\n') || return "$authority_collection_error"
+          observed_functions=$(printf '%s\n' "$observed_functions" | ${pkgs.coreutils}/bin/sort)
+          if [ "$observed_functions" != ${escapeShellArg (concatStringsSep "\n" names)} ]; then
+            echo "live-patches: exact function coverage differs for $module_name" >&2
+            return "$authority_disagreement"
+          fi
+        ''
+      ) objects;
       functionChecks = concatMapStringsSep "\n" (
         function:
         let
@@ -520,6 +606,15 @@ let
       ${toString batch.unameLevel.releaseOrdinal})
         ${objectChecks}
         ${functionChecks}
+        if [ "$runtime_variant" = accepted ]; then
+          observed_objects=$(${pkgs.findutils}/bin/find "$patch_dir" -mindepth 1 -maxdepth 1 -type d -printf '%f\n') || return "$authority_collection_error"
+          observed_objects=$(printf '%s\n' "$observed_objects" | ${pkgs.coreutils}/bin/sort)
+          if [ "$observed_objects" != ${escapeShellArg (concatStringsSep "\n" (sort builtins.lessThan objects))} ]; then
+            echo "live-patches: exact object coverage differs for $module_name" >&2
+            return "$authority_disagreement"
+          fi
+          ${exactObjectChecks}
+        fi
         ;;
     ''
   ) genericDeployments;
@@ -558,6 +653,35 @@ let
           return 1
           ;;
       esac
+      select_runtime_instance || return 1
+    }
+
+    select_runtime_instance() {
+      selected_name=
+      for candidate in $variant_names; do
+        if [ -e "${genericRuntime.livepatchRoot}/$candidate" ] || \
+           [ -L "${genericRuntime.livepatchRoot}/$candidate" ] || \
+           [ -e "${genericRuntime.sysModuleRoot}/$candidate" ] || \
+           [ -L "${genericRuntime.sysModuleRoot}/$candidate" ] || \
+           [ -e "${genericRuntime.appliedDir}/$candidate.applied-at" ] || \
+           [ -L "${genericRuntime.appliedDir}/$candidate.applied-at" ]; then
+          if [ -n "$selected_name" ]; then
+            echo "live-patches: ambiguous runtime variants for ordinal $batch_ordinal" >&2
+            return "$authority_disagreement"
+          fi
+          selected_name=$candidate
+        fi
+      done
+      # An ordinal-wide release link cannot select a runtime identity.
+      if [ -n "$selected_name" ] && [ "$selected_name" != "$canonical_module_name" ]; then
+        case "$batch_ordinal:$selected_name" in
+          ${genericVariantCases}
+          *) return "$authority_disagreement" ;;
+        esac
+      fi
+      patch_dir="${genericRuntime.livepatchRoot}/$module_name"
+      sys_module_dir="${genericRuntime.sysModuleRoot}/$module_name"
+      applied_marker="${genericRuntime.appliedDir}/$module_name.applied-at"
     }
 
     configured_name() {
@@ -675,6 +799,40 @@ let
         return "$authority_collection_error"
       }
       actual_sha="''${hash_line%% *}"
+      if [ -n "$required_module_sha" ] && [ "$actual_sha" != "$required_module_sha" ]; then
+        echo "live-patches: $module_name differs from the accepted artifact" >&2
+        return "$authority_disagreement"
+      fi
+      for evidence_kind in inspection closure; do
+        case "$evidence_kind" in
+          inspection) frozen_sha=$required_inspection_sha ;;
+          closure) frozen_sha=$required_closure_sha ;;
+        esac
+        [ -n "$frozen_sha" ] || continue
+        frozen_line=$(${pkgs.coreutils}/bin/sha256sum "$evidence_dir/$evidence_kind.json" 2>/dev/null) || return "$authority_collection_error"
+        if [ "''${frozen_line%% *}" != "$frozen_sha" ]; then
+          echo "live-patches: $module_name frozen $evidence_kind evidence differs" >&2
+          return "$authority_disagreement"
+        fi
+      done
+      if [ "$runtime_variant" = accepted ]; then
+        if [ ! -f "$applied_marker" ] || [ -L "$applied_marker" ]; then
+          echo "live-patches: $module_name has no regular owned applied marker" >&2
+          return "$authority_disagreement"
+        fi
+        marker_value=$(${pkgs.coreutils}/bin/cat "$applied_marker" 2>/dev/null) || return "$authority_collection_error"
+        if [ "''${#marker_value}" != 20 ] || ! printf '%s\n' "$marker_value" | ${pkgs.gnugrep}/bin/grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'; then
+          echo "live-patches: $module_name has an invalid applied marker" >&2
+          return "$authority_disagreement"
+        fi
+        if [ -d "$sys_module_dir" ]; then
+          if [ ! -f "$sys_module_dir/notes/.note.gnu.build-id" ] || \
+             ! ${pkgs.diffutils}/bin/cmp -s "$expected_build_id" "$sys_module_dir/notes/.note.gnu.build-id"; then
+            echo "live-patches: $module_name loaded build-ID note is missing or differs" >&2
+            return "$authority_disagreement"
+          fi
+        fi
+      fi
       if [ "$inspection_name" != "$module_name" ] || \
          [ "$actual_sha" != "$expected_sha" ]; then
         echo "live-patches: $module_name module identity mismatch" >&2
@@ -857,8 +1015,7 @@ let
           [ -e "$marker" ] || [ -L "$marker" ] || continue
           marker_file="''${marker##*/}"
           observed_name="''${marker_file%.applied-at}"
-          if [ -d "${genericRuntime.sysModuleRoot}/$observed_name" ] && \
-             ! configured_name "$observed_name"; then
+          if ! configured_name "$observed_name"; then
             echo "live-patches: manager-owned module $observed_name is not configured" >&2
             return 1
           fi
@@ -1111,15 +1268,15 @@ let
     }
 
     print_inventory_row() {
-      printf 'ordinal=%s release=%s module=%s configured=%s present=%s enabled=%s transition=%s replace=%s state=%s\n' \
-        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+      printf 'ordinal=%s release=%s module=%s configured=%s present=%s enabled=%s transition=%s replace=%s state=%s canonical-module=%s accepted-variant=%s\n' \
+        "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "''${10}" "''${11}"
     }
 
     append_inventory_row() {
       if [ -n "$inventory_rows" ]; then
         inventory_rows="$inventory_rows "
       fi
-      inventory_rows="$inventory_rows$1|$2|$3|$4|$5|$6|$7|$8|$9"
+      inventory_rows="$inventory_rows$1|$2|$3|$4|$5|$6|$7|$8|$9|''${10-unavailable}|''${11-unconfigured}"
     }
 
     print_inventory_rows() {
@@ -1143,7 +1300,7 @@ let
         fi
         print_inventory_row "$row_ordinal" "$row_release" "$row_module" \
           "$row_configured" "$row_present" "$row_enabled" "$row_transition" \
-          "$row_replace" "$row_state"
+          "$row_replace" "$row_state" "''${10}" "''${11}"
       done
     }
 
@@ -1200,7 +1357,15 @@ let
       inventory_snapshot_ambiguous=0
       inventory_global_disagreement=0
       for ordinal in $configured_ordinals; do
-        select_batch "$ordinal" || return 1
+        if ! select_batch "$ordinal"; then
+          inventory_error=1
+          inventory_snapshot_ambiguous=1
+          inventory_prefix_open=0
+          inventory_seen="$inventory_seen $variant_names"
+          append_inventory_row "$batch_ordinal" "$batch_release" unavailable yes yes \
+            unreadable unreadable unreadable partial/inconsistent "$canonical_module_name" ambiguous
+          continue
+        fi
         inventory_seen="$inventory_seen $module_name"
         present=no
         enabled=missing
@@ -1240,10 +1405,17 @@ let
           transition=0
           replace=0
           state=cleanup-pending
-        elif [ -d "$sys_module_dir" ] || [ -e "$applied_marker" ] || [ -L "$applied_marker" ] || \
-             [ -e "$release_link" ] || [ -L "$release_link" ]; then
+        elif [ -d "$sys_module_dir" ] || [ -e "$applied_marker" ] || [ -L "$applied_marker" ]; then
           present=yes
           state=partial/inconsistent
+        elif [ -e "$release_link" ] || [ -L "$release_link" ]; then
+          state=partial/inconsistent
+        fi
+        if [ "$runtime_variant" = accepted ] && \
+           { [ "$state" = disabled-present ] || [ "$state" = cleanup-pending ]; }; then
+          if ! inventory_authority check_module_identity || ! inventory_authority verify_release_link; then
+            state=partial/inconsistent
+          fi
         fi
 
         case "$state" in
@@ -1272,7 +1444,7 @@ let
         esac
 
         append_inventory_row "$batch_ordinal" "$batch_release" "$module_name" yes \
-          "$present" "$enabled" "$transition" "$replace" "$state"
+          "$present" "$enabled" "$transition" "$replace" "$state" "$canonical_module_name" "$runtime_variant"
       done
 
       if [ -d ${escapeShellArg genericRuntime.livepatchRoot} ]; then
@@ -1592,20 +1764,45 @@ in
           value = deployment.module;
         }) genericDeployments
       );
-      environment.etc."vpsadminos/livepatch-monitor.json".text = builtins.toJSON {
-        schemaVersion = 2;
-        kernelVersion = config.boot.kernelVersion;
-        modules = map (deployment: {
-          module = deployment.batch.moduleName;
-          patchVersion = deployment.batch.unameLevel.releaseOrdinal;
+      environment.etc."vpsadminos/livepatch-monitor.json".text = builtins.toJSON (
+        let
+          hasCompatibility = any (deployment: deployment.compatibility != [ ]) genericDeployments;
+        in
+        {
+          schemaVersion = if hasCompatibility then 3 else 2;
+          kernelVersion = config.boot.kernelVersion;
+          modules = map (
+            deployment:
+            {
+              module = deployment.batch.moduleName;
+              patchVersion = deployment.batch.unameLevel.releaseOrdinal;
+              kernelNotes = toString genericKernelNotes;
+              kernelImage = genericKernelImage;
+              patches = map (fix: {
+                name = fix.id;
+                version = deployment.batch.payloadRevision;
+              }) deployment.batch.fixes;
+            }
+            // optionalAttrs (deployment.compatibility != [ ]) {
+              acceptedVariants = [
+                {
+                  module = deployment.batch.moduleName;
+                  buildIdHex = (builtins.head deployment.compatibility).compatibility.canonical.buildIdHex;
+                }
+              ]
+              ++ map (variant: {
+                module = variant.compatibility.artifact.moduleName;
+                buildIdHex = variant.compatibility.artifact.buildIdHex;
+              }) deployment.compatibility;
+            }
+          ) genericDeployments;
+        }
+        // optionalAttrs hasCompatibility {
           kernelNotes = toString genericKernelNotes;
           kernelImage = genericKernelImage;
-          patches = map (fix: {
-            name = fix.id;
-            version = deployment.batch.payloadRevision;
-          }) deployment.batch.fixes;
-        }) genericDeployments;
-      };
+          appliedMarkerDirectory = genericRuntime.appliedDir;
+        }
+      );
     })
   ];
 }

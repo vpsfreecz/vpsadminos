@@ -8,6 +8,8 @@ import ../../make-test.nix (
     ];
 
     helpers = ''
+      require 'shellwords'
+
       def fetch_metrics(port)
         machine.succeeds("curl -sSf http://127.0.0.1:#{port}/metrics")[1]
       end
@@ -38,8 +40,25 @@ import ../../make-test.nix (
         config = JSON.parse(output)
         entries = config.key?('modules') ? config.fetch('modules') : [config]
         entries.map do |entry|
+          variants = entry.fetch('acceptedVariants', [{ 'module' => entry.fetch('module') }])
+          observed = variants.select do |variant|
+            mod = variant.fetch('module')
+            paths = ["/sys/kernel/livepatch/#{mod}", "/sys/module/#{mod}"]
+            if config['schemaVersion'] == 3
+              paths << File.join(config.fetch('appliedMarkerDirectory'), "#{mod}.applied-at")
+            end
+            command = paths.flat_map do |path|
+              escaped = Shellwords.escape(path)
+              ["test -e #{escaped}", "test -L #{escaped}"]
+            end.join(' || ')
+            observed_status, = machine.execute(command)
+            expect([0, 1]).to include(observed_status)
+            observed_status == 0
+          end
+          expect(observed.length).to be <= 1
+          selected = observed.empty? ? entry.fetch('module') : observed.first.fetch('module')
           {
-            module: entry.fetch('module'),
+            module: selected,
             patch_version: entry.fetch('patchVersion').to_s
           }
         end

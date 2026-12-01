@@ -25,6 +25,10 @@ MALFORMED_CLOSURE_MANAGER = Path(sys.argv[14])
 UNREADABLE_INSPECTION_MANAGER = Path(sys.argv[15])
 UNREADABLE_CLOSURE_MANAGER = Path(sys.argv[16])
 UNREADABLE_HASH_MANAGER = Path(sys.argv[17])
+COMPATIBILITY_MANAGER = Path(sys.argv[18])
+LEGACY_OWNER_MANAGER = Path(sys.argv[19])
+LEGACY_IDENTITY = json.loads(Path(sys.argv[20]).read_text(encoding="utf-8"))
+BROKEN_COMPATIBILITY_MANAGERS = [Path(arg) for arg in sys.argv[21:]]
 NATIVE_RELEASE = "6.12.113"
 
 
@@ -181,6 +185,161 @@ class StackManagerTest(unittest.TestCase):
         self.set_scenario("stable")
         self.run_manager("load")
         self.assert_prefix(3)
+
+    @property
+    def legacy_patch(self):
+        return TEST_ROOT / "sys/kernel/livepatch" / LEGACY_IDENTITY["module"]
+
+    @property
+    def legacy_module(self):
+        return TEST_ROOT / "sys/module" / LEGACY_IDENTITY["module"]
+
+    @property
+    def legacy_marker(self):
+        return TEST_ROOT / "run/vpsadminos/livepatches" / (LEGACY_IDENTITY["module"] + ".applied-at")
+
+    def load_legacy(self):
+        self.run_manager("load", "1", manager=LEGACY_OWNER_MANAGER)
+        self.assertTrue(self.legacy_patch.is_dir())
+        self.assertTrue(self.legacy_module.is_dir())
+        self.assertFalse(self.patch_dir(1).exists())
+        self.assertEqual(NATIVE_RELEASE + ".1", self.uname_release)
+        return self.legacy_marker.read_bytes(), self.legacy_marker.stat().st_mtime_ns
+
+    def assert_no_legacy_mutation(self, marker):
+        self.assertEqual(marker, (self.legacy_marker.read_bytes(), self.legacy_marker.stat().st_mtime_ns))
+        self.assertEqual("1", self.control_value("insmod-order"))
+        self.assertEqual("", self.control_value("disable-order"))
+        self.assertEqual("", self.control_value("rmmod-order"))
+        self.assertEqual("1", self.control_value("date-count"))
+        self.assertFalse(self.marker(1).exists())
+
+    def test_exact_legacy_adoption_is_read_only_and_inventory_uses_actual_name(self):
+        marker = self.load_legacy()
+        before = {path.relative_to(TEST_ROOT): path.read_bytes()
+                  for path in (TEST_ROOT / "sys").rglob("*") if path.is_file()}
+        self.run_manager("load", "1", manager=COMPATIBILITY_MANAGER)
+        self.run_manager("load", "1", manager=COMPATIBILITY_MANAGER)
+        self.assert_no_legacy_mutation(marker)
+        after = {path.relative_to(TEST_ROOT): path.read_bytes()
+                 for path in (TEST_ROOT / "sys").rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+        result = self.run_manager("status", manager=COMPATIBILITY_MANAGER)
+        root_rows = [line for line in result.stdout.splitlines() if line.startswith("ordinal=1 ")]
+        self.assertEqual(1, len(root_rows))
+        self.assertIn("module=" + LEGACY_IDENTITY["module"] + " ", root_rows[0])
+        self.assertIn("state=active", root_rows[0])
+        self.assertIn("canonical-module=" + LEGACY_IDENTITY["canonicalModule"], root_rows[0])
+        self.assertIn("accepted-variant=accepted", root_rows[0])
+        self.assertNotIn("module=" + self.module_name(1) + " configured=", result.stdout)
+
+    def test_legacy_prefix_continues_and_reverses_without_replacing_predecessor(self):
+        marker = self.load_legacy()
+        self.run_manager("load", manager=COMPATIBILITY_MANAGER)
+        self.assertEqual("123", self.control_value("insmod-order"))
+        self.assertEqual(marker, (self.legacy_marker.read_bytes(), self.legacy_marker.stat().st_mtime_ns))
+        self.run_manager("unload", "1", expected=1, manager=COMPATIBILITY_MANAGER)
+        self.assertEqual("", self.control_value("disable-order"))
+        self.set_scenario("reverse-stable")
+        self.run_manager("unload", "3", manager=COMPATIBILITY_MANAGER)
+        self.run_manager("unload", "2", manager=COMPATIBILITY_MANAGER)
+        self.assertEqual(marker, (self.legacy_marker.read_bytes(), self.legacy_marker.stat().st_mtime_ns))
+        self.assertTrue(self.legacy_patch.is_dir())
+        self.assertTrue(self.legacy_module.is_dir())
+        self.assertEqual(NATIVE_RELEASE + ".1", self.uname_release)
+        self.set_scenario("reverse-read-1")
+        self.run_manager("unload", "1", manager=COMPATIBILITY_MANAGER)
+        self.assertFalse(self.legacy_module.exists())
+        self.assertFalse(self.legacy_marker.exists())
+        self.assertFalse(self.release_link(1).exists())
+        self.assertEqual(LEGACY_IDENTITY["module"], self.control_value("rmmod-names").splitlines()[-1])
+        self.set_scenario("stable")
+        self.run_manager("load", "1", manager=COMPATIBILITY_MANAGER)
+        self.assertTrue(self.patch_dir(1).is_dir())
+        self.assertFalse(self.legacy_module.exists())
+        self.assertEqual(self.module_name(1), self.control_value("insmod-names").splitlines()[-1])
+
+    def test_legacy_disabled_present_and_cleanup_pending_use_actual_marker(self):
+        for phase in ("disabled-present", "cleanup-pending"):
+            with self.subTest(phase=phase):
+                self.setUp()
+                self.load_legacy()
+                shutil.rmtree(self.legacy_patch)
+                if phase == "cleanup-pending":
+                    shutil.rmtree(self.legacy_module)
+                self.write_uname(NATIVE_RELEASE)
+                self.run_manager("unload", "1", manager=COMPATIBILITY_MANAGER)
+                self.assertFalse(self.legacy_module.exists())
+                self.assertFalse(self.legacy_marker.exists())
+                self.assertFalse(self.marker(1).exists())
+                self.assertFalse(self.release_link(1).exists())
+                self.assertEqual("1" if phase == "disabled-present" else "", self.control_value("rmmod-order"))
+
+    def test_legacy_exact_evidence_refusals_precede_mutation(self):
+        for fault in ("missing-note", "wrong-note", "missing-marker", "symlink-marker", "bad-marker", "wrong-link", "missing-function", "extra-function", "extra-object", "wrong-object-state", "transition", "same-ordinal-fake", "two-variants"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                self.load_legacy()
+                note = self.legacy_module / "notes/.note.gnu.build-id"
+                if fault == "missing-note":
+                    note.unlink()
+                elif fault == "wrong-note":
+                    note.write_bytes(b"not the accepted build")
+                elif fault == "missing-marker":
+                    self.legacy_marker.unlink()
+                elif fault == "symlink-marker":
+                    self.legacy_marker.unlink()
+                    self.legacy_marker.symlink_to(TEST_ROOT / "control/uname")
+                elif fault == "bad-marker":
+                    self.legacy_marker.write_text("wrong timestamp")
+                elif fault == "wrong-link":
+                    self.release_link(1).unlink()
+                    self.release_link(1).symlink_to(self.current_store_tree)
+                elif fault == "missing-function":
+                    shutil.rmtree(self.legacy_patch / "vmlinux/synthetic_target,1")
+                elif fault == "extra-function":
+                    (self.legacy_patch / "vmlinux/unowned,1").mkdir()
+                elif fault == "extra-object":
+                    (self.legacy_patch / "unowned").mkdir()
+                elif fault == "wrong-object-state":
+                    (self.legacy_patch / "vmlinux/patched").write_text("0\n")
+                elif fault == "transition":
+                    (self.legacy_patch / "transition").write_text("1\n")
+                elif fault == "same-ordinal-fake":
+                    self.legacy_patch.rename(self.legacy_patch.with_name("lp_612113_1_same_ordinal_fake"))
+                elif fault == "two-variants":
+                    shutil.copytree(self.legacy_patch, self.patch_dir(1))
+                    shutil.copytree(self.legacy_module, self.sys_module(1))
+                    shutil.copyfile(self.legacy_marker, self.marker(1))
+                self.run_manager("load", "2", expected=1, manager=COMPATIBILITY_MANAGER)
+                self.assertEqual("1", self.control_value("insmod-order"))
+                self.assertEqual("", self.control_value("disable-order"))
+                self.assertEqual("", self.control_value("rmmod-order"))
+                self.assertFalse(self.patch_dir(2).exists())
+                if fault == "two-variants":
+                    result = self.run_manager("status", expected=1, manager=COMPATIBILITY_MANAGER)
+                    self.assertIn("accepted-variant=ambiguous", result.stdout)
+                    self.assertNotIn("state=active", result.stdout)
+
+    def test_frozen_legacy_bytes_manifest_inspection_and_closure_refuse(self):
+        self.assertEqual(4, len(BROKEN_COMPATIBILITY_MANAGERS))
+        for manager in BROKEN_COMPATIBILITY_MANAGERS:
+            with self.subTest(manager=manager):
+                self.setUp()
+                marker = self.load_legacy()
+                self.run_manager("load", "2", expected=1, manager=manager)
+                self.assert_no_legacy_mutation(marker)
+
+    def test_shared_release_link_never_selects_a_runtime_variant(self):
+        self.release_link(1).parent.mkdir(parents=True, exist_ok=True)
+        self.release_link(1).symlink_to(self.booted_store_tree)
+        result = self.run_manager("status", manager=COMPATIBILITY_MANAGER)
+        first = result.stdout.splitlines()[0]
+        self.assertIn("module=" + self.module_name(1), first)
+        self.assertIn("present=no", first)
+        self.assertNotIn("state=active", first)
+        self.run_manager("load", "1", expected=1, manager=COMPATIBILITY_MANAGER)
+        self.assertEqual("", self.control_value("insmod-order"))
 
     def test_exact_command_arity_and_canonical_ordinals(self):
         for arguments in (

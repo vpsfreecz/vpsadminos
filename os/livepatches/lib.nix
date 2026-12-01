@@ -600,7 +600,7 @@ let
     checked
       [
         (require context (builtins.isAttrs unit) "unit must be an attribute set")
-        (onlyAttrs context [ "batch" "documentation" "qualification" ] unit)
+        (onlyAttrs context [ "batch" "compatibility" "documentation" "qualification" ] unit)
         (require context (builtins.isAttrs batch) "batch must be an attribute set")
         (require context (release == directoryName) "directory name must equal batch release")
         (require context (
@@ -644,6 +644,11 @@ let
           patches = normalizedSeries;
         };
         inherit documentation;
+        compatibility =
+          unit.compatibility or {
+            schemaVersion = 1;
+            variants = [ ];
+          };
         qualification = qualification // {
           oracles = normalizedOracleManifests;
         };
@@ -1289,6 +1294,156 @@ let
         ) [ ] sortedDescriptors
       );
 
+  normalizeCompatibility =
+    { batch, declaration }:
+    let
+      context = "${batch.release} compatibility";
+      sha = value: builtins.isString value && builtins.match "[0-9a-f]{64}" value != null;
+      storePath =
+        value: builtins.isString value && builtins.match "/nix/store/[0-9a-z]{32}-[^/]+" value != null;
+      canonicalFields = [
+        "moduleName"
+        "inputDigest"
+        "targetId"
+        "manifestSha256"
+        "moduleSha256"
+        "buildIdHex"
+      ];
+      artifactFields = [
+        "producer"
+        "deriver"
+        "narUrl"
+        "narSha256"
+        "narSize"
+        "moduleName"
+        "installPath"
+        "inputDigest"
+        "producerDigest"
+        "kpatchBuild"
+        "moduleSha256"
+        "manifestSha256"
+        "inspectionSha256"
+        "closureSha256"
+        "buildIdHex"
+        "buildIdSha256"
+      ];
+      variants = declaration.variants or [ ];
+      normalized = map (
+        entry:
+        let
+          canonical = entry.canonical or { };
+          artifact = entry.artifact or { };
+          equivalence = entry.equivalence or { };
+          retainedManifest = batch.manifest // {
+            builder = batch.manifest.builder // {
+              kpatchBuild = artifact.kpatchBuild;
+            };
+            inherit (artifact)
+              inputDigest
+              producerDigest
+              moduleName
+              installPath
+              ;
+          };
+        in
+        checked [
+          (require context (builtins.isAttrs entry) "entry must be an attribute set")
+          (onlyAttrs context [ "canonical" "artifact" "equivalence" ] entry)
+          (require context (
+            builtins.isAttrs canonical && sortStrings (attrNames canonical) == sortStrings canonicalFields
+          ) "canonical identity fields are incomplete or unknown")
+          (require context (
+            builtins.isAttrs artifact && sortStrings (attrNames artifact) == sortStrings artifactFields
+          ) "artifact identity fields are incomplete or unknown")
+          (require context (all (name: sha canonical.${name}) [
+            "inputDigest"
+            "manifestSha256"
+            "moduleSha256"
+          ]) "invalid canonical digest")
+          (require context (all (name: sha artifact.${name}) [
+            "narSha256"
+            "inputDigest"
+            "producerDigest"
+            "moduleSha256"
+            "manifestSha256"
+            "inspectionSha256"
+            "closureSha256"
+            "buildIdSha256"
+          ]) "invalid artifact digest")
+          (require context (
+            canonical.moduleName == batch.moduleName
+            && canonical.inputDigest == batch.inputDigest
+            && canonical.targetId == batch.kernelTarget.id
+            && canonical.manifestSha256 == builtins.hashString "sha256" (builtins.toJSON batch.manifest)
+          ) "canonical identity does not match the exact configured batch")
+          (require context (
+            all storePath [
+              artifact.producer
+              artifact.deriver
+              artifact.kpatchBuild
+            ]
+            && hasSuffix ".drv" artifact.deriver
+          ) "artifact producer/deriver/builder must be immutable store paths")
+          (require context (
+            builtins.isInt artifact.narSize && artifact.narSize > 0
+          ) "invalid artifact NAR size")
+          (require context (
+            isNonEmptyString artifact.narUrl
+            && hasPrefix "https://cache.vpsadminos.org/nar/" artifact.narUrl
+            && hasSuffix ".nar" artifact.narUrl
+          ) "artifact must use the public immutable NAR")
+          (require context (
+            artifact.moduleName != canonical.moduleName
+            &&
+              artifact.moduleName == "lp_${
+                replaceStrings [ "." ] [ "" ] batch.kernelTarget.kernelVersion
+              }_${toString batch.releaseOrdinal}_${builtins.substring 0 12 artifact.inputDigest}"
+          ) "artifact module name does not bind its exact release and digest")
+          (require context (
+            artifact.installPath
+            == "lib/modules/${batch.kernelTarget.kernelVersion}/extra/${artifact.moduleName}.ko"
+          ) "invalid retained module path")
+          (require context (all
+            (value: builtins.isString value && builtins.match "([0-9a-f][0-9a-f])+" value != null)
+            [
+              canonical.buildIdHex
+              artifact.buildIdHex
+            ]
+          ) "invalid build-ID note")
+          (require context (
+            builtins.hashString "sha256" (builtins.toJSON retainedManifest) == artifact.manifestSha256
+          ) "retained manifest differs beyond the declared builder identity")
+          (require context (
+            builtins.isAttrs equivalence
+            &&
+              sortStrings (attrNames equivalence) == [
+                "elfSectionComparisonSha256"
+                "reference"
+                "scope"
+              ]
+          ) "invalid equivalence evidence fields")
+          (require context (
+            equivalence.scope == "exact-release-1-filter-object-builder-change"
+            && batch.releaseOrdinal == 1
+            && isNonEmptyString equivalence.reference
+            && sha equivalence.elfSectionComparisonSha256
+          ) "unsupported equivalence scope")
+        ] (entry // { manifest = retainedManifest; })
+      ) variants;
+    in
+    checked [
+      (require context (builtins.isAttrs declaration) "declaration must be an attribute set")
+      (onlyAttrs context [ "schemaVersion" "variants" ] declaration)
+      (require context ((declaration.schemaVersion or null) == 1) "unsupported compatibility schema")
+      (require context (builtins.isList variants) "variants must be a list")
+      (require context (uniqueList (
+        map (entry: entry.artifact.moduleName) normalized
+      )) "duplicate compatibility module")
+      (require context (uniqueList (
+        map (entry: entry.artifact.producer) normalized
+      )) "duplicate compatibility artifact")
+    ] normalized;
+
   normalizeCatalog =
     {
       builder,
@@ -1302,10 +1457,24 @@ let
         descriptors = map (unit: unit.batch) selectedUnits;
       };
     in
-    imap0 (index: unit: {
-      batch = builtins.elemAt normalized index;
-      inherit (unit) documentation qualification;
-    }) selectedUnits;
+    imap0 (
+      index: unit:
+      let
+        batch = builtins.elemAt normalized index;
+      in
+      {
+        inherit batch;
+        inherit (unit) documentation qualification;
+        compatibility = normalizeCompatibility {
+          inherit batch;
+          declaration =
+            unit.compatibility or {
+              schemaVersion = 1;
+              variants = [ ];
+            };
+        };
+      }
+    ) selectedUnits;
 
   livepatchLib = {
     inherit
@@ -1316,6 +1485,7 @@ let
       normalizeBatch
       normalizeBatches
       normalizeCatalog
+      normalizeCompatibility
       validateOracleClosure
       validateBatchUnit
       ;

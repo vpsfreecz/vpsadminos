@@ -10,6 +10,7 @@ module OsCtl::Exporter
     KERNEL_NOTES_PATH = '/sys/kernel/notes'.freeze
     BOOTED_KERNEL_IMAGE_PATH = '/run/booted-system/kernel'.freeze
     LIVEPATCH_SYSFS = '/sys/kernel/livepatch'.freeze
+    MODULE_SYSFS = '/sys/module'.freeze
 
     class ProbeError < StandardError; end
 
@@ -105,9 +106,17 @@ module OsCtl::Exporter
 
       metadata_success = true
       entries = []
+      states, sysfs_readable, sysfs_success = livepatch_states
+      variant_schema = cfg['schemaVersion'] == 3
 
       begin
-        unless livepatch_kernel_matches?(cfg)
+        if variant_schema
+          # Selected-stack requirements must never be replaced by an older
+          # booted generation that does not understand accepted variants.
+          entries = livepatch_entries(cfg)
+          raise ProbeError, 'Selected livepatch stack does not match the booted kernel' unless livepatch_kernel_matches?(cfg)
+        end
+        unless variant_schema || livepatch_kernel_matches?(cfg)
           # An OS switch does not replace the running kernel. The booted
           # generation retains its matching livepatch requirements and module.
           cfg = read_livepatch_config(BOOTED_LIVEPATCH_CONFIG_PATH)
@@ -116,7 +125,8 @@ module OsCtl::Exporter
           end
         end
 
-        entries = livepatch_entries(cfg)
+        entries = livepatch_entries(cfg) unless variant_schema
+        entries = select_livepatch_variants(entries, states, cfg.fetch('appliedMarkerDirectory')) if variant_schema
       rescue StandardError
         metadata_success = false
       end
@@ -128,7 +138,6 @@ module OsCtl::Exporter
       labels_by_module = entries.to_h do |entry|
         [entry.fetch('module'), livepatch_labels(entry)]
       end
-      states, sysfs_readable, sysfs_success = livepatch_states
 
       if sysfs_readable
         (labels_by_module.keys | states.keys).sort.each do |mod|
@@ -137,7 +146,8 @@ module OsCtl::Exporter
           next if states.has_key?(mod) && state.nil?
 
           state ||= { enabled: false, transition: false }
-          @livepatch_loaded.set(state[:enabled] && !state[:transition] ? 1 : 0, labels:)
+          loaded = state[:enabled] && !state[:transition] && (!variant_schema || metadata_success)
+          @livepatch_loaded.set(loaded ? 1 : 0, labels:)
           @livepatch_transition.set(state[:transition] ? 1 : 0, labels:)
         end
       end
@@ -181,7 +191,7 @@ module OsCtl::Exporter
     def livepatch_entries(cfg)
       entries =
         if cfg.has_key?('modules')
-          unless cfg['schemaVersion'].is_a?(Integer) && cfg['schemaVersion'] == 2
+          unless cfg['schemaVersion'].is_a?(Integer) && [2, 3].include?(cfg['schemaVersion'])
             raise ProbeError, 'Unsupported livepatch monitor schema'
           end
           unless cfg['modules'].is_a?(Array) && !cfg['modules'].empty?
@@ -196,6 +206,8 @@ module OsCtl::Exporter
         else
           [cfg]
         end
+
+      validate_variant_metadata(cfg, entries) if cfg['schemaVersion'] == 3
 
       modules = entries.map do |entry|
         raise ProbeError, 'Invalid livepatch module entry' unless entry.is_a?(Hash)
@@ -214,6 +226,111 @@ module OsCtl::Exporter
       entries
     rescue KeyError => e
       raise ProbeError, e.message
+    end
+
+    def validate_variant_metadata(cfg, entries)
+      unless cfg.keys.sort == %w[appliedMarkerDirectory kernelImage kernelNotes kernelVersion modules schemaVersion] &&
+             %w[kernelImage kernelNotes kernelVersion].all? { |key| cfg[key].is_a?(String) && !cfg[key].empty? } &&
+             cfg['appliedMarkerDirectory'].is_a?(String) && cfg['appliedMarkerDirectory'].start_with?('/') &&
+             cfg['appliedMarkerDirectory'] != '/' && !cfg['appliedMarkerDirectory'].include?("\0") &&
+             cfg['appliedMarkerDirectory'].split('/').drop(1).none? { |part| ['', '.', '..'].include?(part) } &&
+             !cfg['appliedMarkerDirectory'].end_with?('/')
+        raise ProbeError, 'Invalid selected-stack kernel authority'
+      end
+
+      names = []
+      entries.each_with_index do |entry, index|
+        keys = %w[kernelImage kernelNotes module patchVersion patches]
+        keys << 'acceptedVariants' if entry.has_key?('acceptedVariants')
+        unless entry.keys.sort == keys.sort && entry['patchVersion'] == index + 1 &&
+               entry['module'].is_a?(String) && entry['module'].match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+          raise ProbeError, 'Invalid selected-stack entry'
+        end
+
+        variants = entry['acceptedVariants']
+        if variants
+          unless variants.is_a?(Array) && variants.length >= 2 &&
+                 variants.first.is_a?(Hash) && variants.first['module'] == entry['module']
+            raise ProbeError, 'Invalid accepted variant list'
+          end
+
+          variants.each do |variant|
+            unless variant.is_a?(Hash) && variant.keys.sort == %w[buildIdHex module] &&
+                   variant['module'].is_a?(String) && variant['module'].match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) &&
+                   variant['buildIdHex'].is_a?(String) && variant['buildIdHex'].match?(/\A(?:[0-9a-f]{2})+\z/)
+              raise ProbeError, 'Invalid accepted variant identity'
+            end
+
+            names << variant['module']
+          end
+        else
+          names << entry['module']
+        end
+      end
+      raise ProbeError, 'Duplicate accepted variant identity' unless names.uniq.length == names.length
+    end
+
+    def select_livepatch_variants(entries, states, marker_directory)
+      allowed = entries.flat_map { |entry| entry.fetch('acceptedVariants', [{ 'module' => entry['module'] }]).map { |v| v.fetch('module') } }
+      raise ProbeError, 'Unknown livepatch runtime identity' unless (states.keys - allowed).empty?
+
+      if livepatch_entry_present?(marker_directory)
+        raise ProbeError, 'Invalid livepatch marker directory' unless File.lstat(marker_directory).directory?
+
+        Dir.children(marker_directory).grep(/\.applied-at\z/).each do |name|
+          mod = name.delete_suffix('.applied-at')
+          raise ProbeError, 'Invalid owned livepatch marker name' unless mod.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+          next if allowed.include?(mod)
+
+          raise ProbeError, 'Unknown owned livepatch module' if livepatch_entry_present?(File.join(MODULE_SYSFS, mod))
+        end
+      end
+
+      entries.map do |entry|
+        variants = entry.fetch('acceptedVariants', [{ 'module' => entry['module'] }])
+        observed = variants.select do |variant|
+          mod = variant.fetch('module')
+          livepatch_entry_present?(File.join(LIVEPATCH_SYSFS, mod)) ||
+            livepatch_entry_present?(File.join(MODULE_SYSFS, mod)) ||
+            livepatch_entry_present?(File.join(marker_directory, "#{mod}.applied-at"))
+        end
+        raise ProbeError, 'Ambiguous livepatch runtime variants' if observed.length > 1
+        next entry if observed.empty?
+
+        variant = observed.first
+        mod = variant.fetch('module')
+        raise ProbeError, 'Missing livepatch runtime state' if states[mod].nil?
+        raise ProbeError, 'Missing livepatch runtime module' unless File.directory?(File.join(MODULE_SYSFS, mod))
+        raise ProbeError, 'Non-additive livepatch runtime state' if read_boolean_sysfs(File.join(LIVEPATCH_SYSFS, mod, 'replace'))
+
+        marker = File.join(marker_directory, "#{mod}.applied-at")
+        marker_stat = File.lstat(marker)
+        raise ProbeError, 'Missing regular owned livepatch marker' unless marker_stat.file?
+
+        if mod != entry.fetch('module')
+          File.open(marker, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+            raise ProbeError, 'Invalid owned livepatch marker' unless file.stat.file?
+
+            timestamp = file.read(64).sub(/\n+\z/, '')
+            unless file.eof? && timestamp.match?(/\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\z/)
+              raise ProbeError, 'Invalid owned livepatch timestamp'
+            end
+          end
+        end
+
+        if variant.has_key?('buildIdHex')
+          note = File.binread(File.join(MODULE_SYSFS, mod, 'notes/.note.gnu.build-id'))
+          raise ProbeError, 'Livepatch runtime build-ID differs' unless note.unpack1('H*') == variant.fetch('buildIdHex')
+        end
+        entry.merge('module' => mod)
+      end
+    end
+
+    def livepatch_entry_present?(path)
+      File.lstat(path)
+      true
+    rescue Errno::ENOENT
+      false
     end
 
     def livepatch_labels(entry)

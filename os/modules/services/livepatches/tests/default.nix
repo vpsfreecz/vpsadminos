@@ -361,6 +361,119 @@ let
     }) batches
   );
   modulePackage = modulePackagesByRelease.${rootRelease};
+  legacyBuilder = builder // {
+    kpatchBuild = "/nix/store/cccccccccccccccccccccccccccccccc-previous-builder";
+  };
+  legacyBatch = livepatchLib.normalizeBatch {
+    builder = legacyBuilder;
+    inherit descriptor;
+    predecessors = [ ];
+    target = configuredTarget.kernelTarget;
+  };
+  legacyBytes = "synthetic livepatch module ${rootRelease} bytes\n";
+  legacyNote = "legacy note";
+  legacyInspection = {
+    buildInvocation = {
+      flags = [ "--non-replace" ];
+      nonReplaceRequested = true;
+    };
+    module = {
+      name = legacyBatch.moduleName;
+      sha256 = builtins.hashString "sha256" legacyBytes;
+    };
+  };
+  legacyClosure = {
+    schemaVersion = 1;
+    matches = true;
+    mismatches = { };
+  };
+  legacyPackage =
+    (pkgs.runCommand "${legacyBatch.moduleName}-retained-fixture" { } ''
+      module="$out/${legacyBatch.installPath}"
+      evidence="$out/share/vpsadminos-livepatch"
+      mkdir -p "$(dirname "$module")" "$evidence"
+      printf '%s' ${lib.escapeShellArg legacyBytes} > "$module"
+      printf '%s' ${lib.escapeShellArg (builtins.toJSON legacyBatch.manifest)} > "$evidence/manifest.json"
+      printf '%s' ${lib.escapeShellArg (builtins.toJSON legacyInspection)} > "$evidence/inspection.json"
+      printf '%s' ${lib.escapeShellArg (builtins.toJSON legacyClosure)} > "$evidence/closure.json"
+      printf '%s' ${lib.escapeShellArg legacyNote} > "$evidence/build-id.note"
+    '').overrideAttrs
+      {
+        passthru = {
+          batch = legacyBatch;
+          manifest = legacyBatch.manifest;
+          kernelTarget = legacyBatch.kernelTarget;
+          targetIdentity = configuredTarget.targetBuild.identity;
+        };
+      };
+  legacyCompatibility = {
+    canonical = {
+      inherit (batch) moduleName inputDigest;
+      targetId = batch.kernelTarget.id;
+      manifestSha256 = builtins.hashString "sha256" (builtins.toJSON batch.manifest);
+      moduleSha256 = builtins.hashString "sha256" legacyBytes;
+      buildIdHex = "63616e6f6e6963616c206e6f7465";
+    };
+    artifact = {
+      producer = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-${legacyBatch.moduleName}-1";
+      deriver = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-${legacyBatch.moduleName}-1.drv";
+      narUrl = "https://cache.vpsadminos.org/nar/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture.nar";
+      narSha256 = builtins.hashString "sha256" "synthetic NAR";
+      narSize = 1;
+      inherit (legacyBatch)
+        moduleName
+        installPath
+        inputDigest
+        producerDigest
+        ;
+      kpatchBuild = legacyBuilder.kpatchBuild;
+      moduleSha256 = builtins.hashString "sha256" legacyBytes;
+      manifestSha256 = builtins.hashString "sha256" (builtins.toJSON legacyBatch.manifest);
+      inspectionSha256 = builtins.hashString "sha256" (builtins.toJSON legacyInspection);
+      closureSha256 = builtins.hashString "sha256" (builtins.toJSON legacyClosure);
+      buildIdHex = "6c6567616379206e6f7465";
+      buildIdSha256 = builtins.hashString "sha256" legacyNote;
+    };
+    equivalence = {
+      scope = "exact-release-1-filter-object-builder-change";
+      reference = "fixture/explicit-published-predecessor";
+      elfSectionComparisonSha256 = builtins.hashString "sha256" "synthetic exact comparison";
+    };
+  };
+  compatibilityDeclaration = {
+    schemaVersion = 1;
+    variants = [ legacyCompatibility ];
+  };
+  compatibilityCatalogUnit = catalogUnit // {
+    compatibility = compatibilityDeclaration;
+  };
+  invalidCompatibility =
+    declaration:
+    !(builtins.tryEval (
+      builtins.deepSeq (livepatchLib.normalizeCompatibility { inherit batch declaration; }) true
+    )).success;
+  mutateLegacyPackage =
+    name: mutation:
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
+      cp -R ${legacyPackage}/. "$out"
+      chmod -R u+w "$out"
+      ${mutation}
+    '';
+  wrongLegacyBytes = mutateLegacyPackage "retained-fixture-wrong-bytes" ''
+    printf 'changed module' > "$out/${legacyBatch.installPath}"
+    sha=$(sha256sum "$out/${legacyBatch.installPath}" | cut -d' ' -f1)
+    jq --arg sha "$sha" '.module.sha256 = $sha' "$out/share/vpsadminos-livepatch/inspection.json" > "$out/changed-inspection"
+    mv "$out/changed-inspection" "$out/share/vpsadminos-livepatch/inspection.json"
+  '';
+  wrongLegacyManifest = mutateLegacyPackage "retained-fixture-wrong-manifest" ''
+    printf '{}' > "$out/share/vpsadminos-livepatch/manifest.json"
+  '';
+  wrongLegacyInspection = mutateLegacyPackage "retained-fixture-wrong-inspection" ''
+    printf '{}' > "$out/share/vpsadminos-livepatch/inspection.json"
+  '';
+  wrongLegacyClosure = mutateLegacyPackage "retained-fixture-wrong-closure" ''
+    printf '{}' > "$out/share/vpsadminos-livepatch/closure.json"
+  '';
   mutateModulePackage =
     name: mutation:
     (pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
@@ -427,7 +540,7 @@ let
       published_release=${lib.escapeShellArg selectedBatch.unameLevel.publishedRelease}
       rollback_release=${lib.escapeShellArg selectedBatch.unameLevel.rollbackRelease}
       ;;
-  '') batches;
+  '') (batches ++ [ legacyBatch ]);
   fakeInsmod = pkgs.writeShellScript "livepatch-synthetic-insmod" ''
     root=${lib.escapeShellArg testRoot}
     module_file="$1"
@@ -446,7 +559,13 @@ let
       order=$(cat "$control/insmod-order")
     fi
     printf '%s%s\n' "$order" "$ordinal" > "$control/insmod-order"
-    mkdir -p "$sys_module"
+    mkdir -p "$sys_module/notes"
+    if [ "$module_name" = ${lib.escapeShellArg legacyBatch.moduleName} ]; then
+      printf '%s' ${lib.escapeShellArg legacyNote} > "$sys_module/notes/.note.gnu.build-id"
+    else
+      printf 'canonical note' > "$sys_module/notes/.note.gnu.build-id"
+    fi
+    printf '%s\n' "$module_name" >> "$control/insmod-names"
 
     write_state() {
       mkdir -p "$patch/vmlinux/synthetic_target,1"
@@ -641,6 +760,7 @@ let
       order=$(cat "$control/rmmod-order")
     fi
     printf '%s%s\n' "$order" "$ordinal" > "$control/rmmod-order"
+    printf '%s\n' "$module_name" >> "$control/rmmod-names"
     scenario=$(cat "$control/scenario")
     if [ "$scenario" = "rmmod-failure-$ordinal" ]; then
       exit 1
@@ -728,6 +848,27 @@ let
       uname = fakeUname;
     };
   };
+  compatibilityTest = syntheticLivepatchTest // {
+    catalog = [
+      compatibilityCatalogUnit
+      successorCatalogUnit
+      thirdCatalogUnit
+    ];
+    retainedModule =
+      { artifact }:
+      assert artifact == legacyCompatibility.artifact;
+      legacyPackage;
+  };
+  legacyOwnerTest = syntheticLivepatchTest // {
+    catalog = [ catalogUnit ];
+    builder = legacyBuilder;
+    kpatchBuild = legacyBuilder.kpatchBuild;
+    livepatchModule =
+      { batch, ... }:
+      assert batch == legacyBatch;
+      legacyPackage;
+  };
+  compatibilityPackageTest = package: compatibilityTest // { retainedModule = _: package; };
   emptyCatalogTest = syntheticLivepatchTest // {
     catalog = [ ];
   };
@@ -864,6 +1005,45 @@ let
         }
       ];
     }).config;
+  compatibilityConfig = evalService {
+    kernelVersion = fixtureKernelVersion;
+    kernelPackage = configuredKernel;
+    livepatchTest = compatibilityTest;
+    loadOnBoot = false;
+    loadOnSwitch = false;
+  };
+  legacyOwnerConfig = evalService {
+    kernelVersion = fixtureKernelVersion;
+    kernelPackage = configuredKernel;
+    livepatchTest = legacyOwnerTest;
+  };
+  brokenCompatibilityManagers =
+    map
+      (
+        package:
+        (evalService {
+          kernelVersion = fixtureKernelVersion;
+          kernelPackage = configuredKernel;
+          livepatchTest = compatibilityPackageTest package;
+        }).system.build.livePatchManager
+      )
+      [
+        wrongLegacyBytes
+        wrongLegacyManifest
+        wrongLegacyInspection
+        wrongLegacyClosure
+      ];
+  compatibilityMetadata = builtins.fromJSON (
+    builtins.unsafeDiscardStringContext
+      compatibilityConfig.environment.etc."vpsadminos/livepatch-monitor.json".text
+  );
+  legacyNamesFile = pkgs.writeText "livepatch-compatibility-names.json" (
+    builtins.toJSON {
+      module = legacyBatch.moduleName;
+      canonicalModule = batch.moduleName;
+      note = legacyNote;
+    }
+  );
   emptyPrivateCatalogConfig = evalService {
     livepatchTest = emptyCatalogTest;
   };
@@ -1140,6 +1320,77 @@ assert
 assert
   stableProductionConfig.system.build.livePatchModules.${stableRelease}.targetIdentity
   == stableConfiguredTarget.targetBuild.identity;
+assert compatibilityConfig.boot.postBootCommands == "";
+assert !(compatibilityConfig.system.activationScripts ? livePatches);
+assert compatibilityMetadata.schemaVersion == 3;
+assert compatibilityMetadata.appliedMarkerDirectory == syntheticLivepatchTest.runtime.appliedDir;
+assert !(genericMonitor ? appliedMarkerDirectory);
+assert
+  (builtins.head compatibilityMetadata.modules).acceptedVariants == [
+    {
+      module = batch.moduleName;
+      buildIdHex = legacyCompatibility.canonical.buildIdHex;
+    }
+    {
+      module = legacyBatch.moduleName;
+      buildIdHex = legacyCompatibility.artifact.buildIdHex;
+    }
+  ];
+assert invalidCompatibility (compatibilityDeclaration // { schemaVersion = 2; });
+assert invalidCompatibility (
+  compatibilityDeclaration
+  // {
+    variants = [
+      legacyCompatibility
+      legacyCompatibility
+    ];
+  }
+);
+assert builtins.all
+  (
+    mutation:
+    invalidCompatibility {
+      schemaVersion = 1;
+      variants = [ (legacyCompatibility // mutation) ];
+    }
+  )
+  [
+    {
+      canonical = legacyCompatibility.canonical // {
+        targetId = "wrong-target";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        inputDigest = builtins.hashString "sha256" "wrong";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        manifestSha256 = builtins.hashString "sha256" "wrong-protocol-or-coverage";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        manifestSha256 = builtins.hashString "sha256" "wrong-manifest";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        installPath = "../wrong";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        moduleName = "same_ordinal_fake";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        narUrl = "https://untrusted.invalid/fixture.nar";
+      };
+    }
+  ];
 assert genericMonitor.schemaVersion == 2;
 assert genericMonitor.kernelVersion == fixtureKernelVersion;
 assert builtins.length genericMonitor.modules == 3;
@@ -1186,7 +1437,13 @@ pkgs.runCommand "livepatch-stack-manager-unit" { nativeBuildInputs = [ pkgs.pyth
     ${malformedClosureConfig.system.build.livePatchManager}/bin/live-patches \
     ${unreadableInspectionConfig.system.build.livePatchManager}/bin/live-patches \
     ${unreadableClosureConfig.system.build.livePatchManager}/bin/live-patches \
-    ${unreadableHashConfig.system.build.livePatchManager}/bin/live-patches
+    ${unreadableHashConfig.system.build.livePatchManager}/bin/live-patches \
+    ${compatibilityConfig.system.build.livePatchManager}/bin/live-patches \
+    ${legacyOwnerConfig.system.build.livePatchManager}/bin/live-patches \
+    ${legacyNamesFile} \
+    ${lib.concatMapStringsSep " " (
+      manager: "${manager}/bin/live-patches"
+    ) brokenCompatibilityManagers}
 
   activation_root="$TMPDIR/activation"
   export LIVEPATCH_ACTIVATION_TEST_ROOT="$activation_root"
