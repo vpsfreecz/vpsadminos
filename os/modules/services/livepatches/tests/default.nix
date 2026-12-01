@@ -131,16 +131,23 @@ let
       }
     ];
   };
-  customHostConfigStdenv = pkgs.stdenv // {
-    hostPlatform = pkgs.stdenv.hostPlatform // {
-      linux-kernel = pkgs.stdenv.hostPlatform.linux-kernel // {
-        extraConfig = "CONFIG_DEBUG_INFO y";
-      };
-    };
-  };
-  hostOverrideMetadataKernel = providerKernel {
-    stdenv = customHostConfigStdenv;
-  };
+  # Nixpkgs 26.11 moved platform-specific kernel configuration into the
+  # builder. Exercise the active interface, retaining the old path for callers
+  # that intentionally supply an older package set.
+  hostOverrideMetadataKernel = providerKernel (
+    if pkgs.stdenv.hostPlatform ? linux-kernel then
+      {
+        stdenv = pkgs.stdenv // {
+          hostPlatform = pkgs.stdenv.hostPlatform // {
+            linux-kernel = pkgs.stdenv.hostPlatform.linux-kernel // {
+              extraConfig = "CONFIG_DEBUG_INFO y";
+            };
+          };
+        };
+      }
+    else
+      { extraConfig = "CONFIG_DEBUG_INFO y"; }
+  );
   builder = {
     kpatchBuild = "/nix/store/synthetic-kpatch-build";
     kpatchRevision = "bea635fbbeb11c5f0f5c0d4ffce34c2e9d2e8a6a";

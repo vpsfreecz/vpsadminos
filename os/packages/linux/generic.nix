@@ -17,6 +17,16 @@
   # The kernel version.
   version,
 
+  # Nixpkgs 26.11 moved kernel image selection out of hostPlatform. Keep
+  # legacy platform overrides for externally supplied older package sets.
+  target ?
+    stdenv.hostPlatform.linux-kernel.target or (
+      if stdenv.hostPlatform.isx86 then
+        "bzImage"
+      else
+        throw "Set the kernel target explicitly on this platform"
+    ),
+
   # Allows overriding the default defconfig
   defconfig ? null,
 
@@ -51,15 +61,18 @@
   # C-only patches applied after the kernel configuration has been prepared.
   postConfigPatches ? [ ],
   ignoreConfigErrors ?
-    stdenv.hostPlatform.linux-kernel.name != "pc" || stdenv.hostPlatform != stdenv.buildPlatform,
+    (stdenv.hostPlatform.linux-kernel.name
+      or (if stdenv.hostPlatform.isx86 then "pc" else stdenv.hostPlatform.linuxArch)
+    ) != "pc"
+    || stdenv.hostPlatform != stdenv.buildPlatform,
   extraMeta ? { },
 
   isZen ? false,
   isLibre ? false,
   isHardened ? false,
 
-  # easy overrides to stdenv.hostPlatform.linux-kernel members
-  autoModules ? stdenv.hostPlatform.linux-kernel.autoModules,
+  # Preserve explicit kernel-builder settings and legacy platform overrides.
+  autoModules ? stdenv.hostPlatform.linux-kernel.autoModules or true,
   preferBuiltin ? stdenv.hostPlatform.linux-kernel.preferBuiltin or false,
   kernelArch ? stdenv.hostPlatform.linuxArch,
   kernelTests ? [ ],
@@ -151,12 +164,14 @@ let
       flex
     ];
 
-    platformName = stdenv.hostPlatform.linux-kernel.name;
+    platformName =
+      stdenv.hostPlatform.linux-kernel.name
+        or (if stdenv.hostPlatform.isx86 then "pc" else stdenv.hostPlatform.linuxArch);
     # e.g. "defconfig"
     kernelBaseConfig =
-      if defconfig != null then defconfig else stdenv.hostPlatform.linux-kernel.baseConfig;
+      if defconfig != null then defconfig else stdenv.hostPlatform.linux-kernel.baseConfig or "defconfig";
     # e.g. "bzImage"
-    kernelTarget = stdenv.hostPlatform.linux-kernel.target;
+    kernelTarget = target;
 
     prePatch = configuredKernel.prePatch + ''
       # Patch kconfig to print "###" after every question so that
@@ -258,6 +273,7 @@ let
       src
       kernelPatches
       randstructSeed
+      target
       lib
       stdenv
       extraMeta
@@ -284,6 +300,9 @@ let
       });
 
   passthru = {
+    # This package builds the kernel image and modules, not device trees.
+    buildDTBs = configuredKernel.buildDTBs;
+    inherit target;
     features = kernelFeatures;
     inherit
       commonStructuredConfig

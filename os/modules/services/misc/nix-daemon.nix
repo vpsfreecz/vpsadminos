@@ -3,6 +3,7 @@
   lib,
   pkgs,
   utils,
+  nixpkgsPath,
   ...
 }:
 with utils;
@@ -10,14 +11,16 @@ with lib;
 
 let
   cfg = config.nix.daemon;
+  upstreamOptions =
+    (import (nixpkgsPath + "/nixos/modules/services/system/nix-daemon.nix") {
+      inherit config lib pkgs;
+    }).options;
 in
 {
-  ###### interface
-
-  options = {
-    nix.daemon = {
-      enable = mkEnableOption "Enable nix daemon";
-    };
+  # Older externally supplied package sets still need our declaration.
+  # With 26.11, use the upstream option and retain our effective config default.
+  options = optionalAttrs (!(upstreamOptions ? nix.daemon.enable)) {
+    nix.daemon.enable = mkEnableOption "Enable nix daemon";
   };
 
   ###### implementation

@@ -1,10 +1,15 @@
 self: super: {
   lxc = super.lxc.override { systemd = null; };
-  gnupg = super.gnupg.override {
-    guiSupport = false;
-    pinentry = null;
-    openldap = null;
-  };
+  gnupg = super.gnupg.override (
+    args:
+    {
+      guiSupport = false;
+      openldap = null;
+    }
+    // super.lib.optionalAttrs (args ? pinentry) {
+      pinentry = null;
+    }
+  );
   util-linux = super.util-linux.override {
     systemdSupport = false;
   };

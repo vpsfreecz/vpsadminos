@@ -110,6 +110,11 @@ with lib;
     };
   };
   config = {
+    # These users/groups belong to the systemd initrd, which we never run.
+    # Upstream now validates them even with that initrd disabled; their
+    # defaults can refer to systemd-only host accounts that do not exist here.
+    boot.initrd.systemd.users = mkForce { };
+    boot.initrd.systemd.groups = mkForce { };
     services = {
       avahi = {
         enable = false;
@@ -121,6 +126,7 @@ with lib;
       sssd.enable = false;
       nscd.enable = false;
       fprintd.enable = false;
+      fprintd.enablePam = false;
       samba = {
         enable = false;
         syncPasswordsByPam = false;
