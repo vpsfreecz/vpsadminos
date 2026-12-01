@@ -318,6 +318,12 @@ let
           vermagic
           ;
       };
+      sourcePreparation = {
+        patches = kernel.patches or [ ];
+        prePatch = kernel.prePatch or "";
+        postPatch = kernel.postPatch or "";
+        patchFlags = kernel.patchFlags or [ "-p1" ];
+      };
       targetBuild = {
         modDirVersion = kernel.modDirVersion;
         source = kernel.src;
@@ -331,6 +337,7 @@ let
           toolchain
           vermagic
           zfsBuiltinPkg
+          sourcePreparation
           ;
       };
     in
@@ -348,6 +355,33 @@ let
         (require context (
           kernel ? src && kernel ? dev && kernel ? configfile
         ) "kernel package is missing source, dev or configfile inputs")
+        (require context (
+          !lib.isDerivation kernel || (kernel ? patches && kernel ? prePatch && kernel ? postPatch)
+        ) "kernel package is missing effective source preparation")
+        (require context (
+          lib.all (name: (kernel.${name} or "") == "") [
+            "unpackPhase"
+            "preUnpack"
+            "postUnpack"
+            "patchPhase"
+          ]
+          && (kernel.prePatchHooks or [ ]) == [ ]
+          && (kernel.postPatchHooks or [ ]) == [ ]
+          && !(kernel.dontUnpack or false)
+          && !(kernel.dontPatch or false)
+        ) "custom kernel unpack/patch phases or hook arrays are unsupported")
+        (require context (
+          builtins.isList sourcePreparation.patches
+          && builtins.isString sourcePreparation.prePatch
+          && builtins.isString sourcePreparation.postPatch
+          && (
+            builtins.isString sourcePreparation.patchFlags
+            || (
+              builtins.isList sourcePreparation.patchFlags
+              && lib.all builtins.isString sourcePreparation.patchFlags
+            )
+          )
+        ) "kernel source preparation has invalid patches, hooks or patchFlags")
         (require context (
           kernel ? stdenv && kernel.stdenv ? hostPlatform
         ) "kernel package is missing host platform metadata")

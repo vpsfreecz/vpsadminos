@@ -57,6 +57,24 @@ let
     toolchain = toolchainA;
     zfsBuiltinPkg = null;
   };
+  preparedKernel = mkKernel "prepared" // {
+    patches = [
+      ./fixtures/a.patch
+      ./fixtures/b.patch
+    ];
+    prePatch = "echo configured-pre-patch";
+    postPatch = "echo configured-post-patch";
+    patchFlags = [
+      "-p1"
+      "--fuzz=0"
+    ];
+  };
+  configuredPrepared = livepatchLib.mkConfiguredTarget {
+    kernel = preparedKernel;
+    kernelVersion = "6.12.113";
+    toolchain = toolchainA;
+    zfsBuiltinPkg = null;
+  };
   mkConfiguredForConfig =
     identity: values:
     livepatchLib.mkConfiguredTarget {
@@ -286,6 +304,11 @@ let
     zfsBuiltinPkg = null;
   };
   realConfigured = livepatchLib.mkConfiguredTarget realTargetArgs;
+  realPostConfigKernel =
+    if pkgs == null then null else realKernel.override { postConfigPatches = [ ./fixtures/a.patch ]; };
+  realPostConfigConfigured = livepatchLib.mkConfiguredTarget (
+    realTargetArgs // { kernel = realPostConfigKernel; }
+  );
   realConfigFacts =
     if pkgs == null then
       { }
@@ -642,10 +665,41 @@ let
         ''
           mkdir -p tree/kernel-source/include/linux tree/kernel-source/scripts
           touch tree/kernel-source/Makefile
+          printf 'raw\n' > tree/kernel-source/preparation.c
+          printf '#!/usr/bin/env python3\n' > tree/kernel-source/scripts/preparation.py
+          chmod +x tree/kernel-source/scripts/preparation.py
           touch tree/kernel-source/scripts/link-vmlinux.sh
           touch tree/kernel-source/scripts/Makefile.modfinal
           tar czf "$out" -C tree kernel-source
         '';
+  preparationZfs =
+    if pkgs == null then
+      null
+    else
+      pkgs.runCommand "synthetic-livepatch-zfs-builtin" { } ''
+        mkdir -p "$out"
+        cat > "$out/copy-builtin" <<'EOF'
+        #!/bin/sh
+        set -eu
+        test "$1" = ..
+        test ! -e ../builtin-order
+        printf 'before-patch\n' > ../builtin-order
+        EOF
+        chmod +x "$out/copy-builtin"
+        patchShebangs "$out/copy-builtin"
+      '';
+  preparationPatch = ./fixtures/preparation.patch;
+  preparationPostConfigPatch =
+    if pkgs == null then
+      null
+    else
+      pkgs.writeText "synthetic-livepatch-post-config.patch" ''
+        --- a/preparation.c
+        +++ b/preparation.c
+        @@ -1 +1 @@
+        -patched
+        +post-config
+      '';
   preparationConfig =
     if pkgs == null then
       null
@@ -722,6 +776,10 @@ let
         done
         test -n "$source_root"
         test -n "$module_name"
+        grep -Fx post-config "$source_root/preparation.c"
+        grep -Fx patched-builtin "$source_root/builtin-order"
+        test "$(cat "$source_root/phase-order")" = "pre post"
+        grep -Fx '#!${pkgs.python3}/bin/python3' "$source_root/scripts/preparation.py"
         cmp -s "$source_root/Module.symvers" "$(dirname "$0")/../expected-Module.symvers"
         mkdir -p "$TEMPDIR"
         printf '%s\n' kernel/bpf/core.o > "$TEMPDIR/changed_objs"
@@ -771,14 +829,36 @@ let
           nativeBuildInputs = [
             pkgs.gnutar
             pkgs.gzip
+            pkgs.python3
           ];
+          patches = [
+            preparationPatch
+            preparationPostConfigPatch
+          ];
+          patchFlags = [
+            "-p1"
+            "--fuzz=0"
+          ];
+          prePatch = ''
+            test "$PWD" = "$sourceRoot"
+            test ! -e .config
+            cp -r ${preparationZfs} zfsBuiltin
+            chmod -R u+w zfsBuiltin
+            ( cd zfsBuiltin && ./copy-builtin .. )
+            printf pre > phase-order
+          '';
+          postPatch = ''
+            test "$(cat preparation.c)" = post-config
+            printf ' post\n' >> phase-order
+            patchShebangs scripts
+          '';
           stdenv.hostPlatform.linuxArch = "x86_64";
         };
         configured = livepatchLib.mkConfiguredTarget {
           inherit kernel;
           kernelVersion = "6.12.113";
           toolchain = preparationToolchain;
-          zfsBuiltinPkg = null;
+          zfsBuiltinPkg = preparationZfs;
         };
         batch = builtins.head (
           livepatchLib.normalizeBatches {
@@ -846,6 +926,7 @@ let
     map (path: builtins.unsafeDiscardStringContext (toString path)) [
       preparationPayloadInput
       contextFrameworkInput
+      "${preparationPatch}"
     ]
   );
 
@@ -1222,6 +1303,9 @@ assert
   || lib.hasInfix "${builtins.unsafeDiscardStringContext (toString preparationGood.dev)}/lib/modules/6.12.113/build/scripts/module.lds" preparationGood.module.drvAttrs.buildPhase;
 assert pkgs == null || preparationBuildPathInputs == preparationExpectedBuildPathInputs;
 assert
+  pkgs == null
+  || builtins.hasAttr (builtins.unsafeDiscardStringContext preparationPostConfigPatch.drvPath) preparationBuildInputs;
+assert
   pkgs == null || preparationGood.batch.kernelTarget == preparationGood.configured.kernelTarget;
 assert normalizedRootOnly.unameLevel.releaseOrdinal == 1;
 assert normalizedRootOnly.unameLevel.protocol == "vpsadminos-additive-uname-v1";
@@ -1277,6 +1361,61 @@ assert
     "zfsBuiltin"
   ];
 assert configuredA.targetBuild.identity == target.identity;
+assert
+  configuredA.targetBuild.sourcePreparation == {
+    patches = [ ];
+    prePatch = "";
+    postPatch = "";
+    patchFlags = [ "-p1" ];
+  };
+assert
+  configuredPrepared.targetBuild.sourcePreparation == {
+    inherit (preparedKernel)
+      patches
+      prePatch
+      postPatch
+      patchFlags
+      ;
+  };
+assert configuredPrepared.targetBuild.identity.kernelSource == toString preparedKernel.src;
+assert configuredPrepared.targetBuild.sourcePreparation.patches == preparedKernel.patches;
+assert
+  pkgs == null
+  || !realHasLivepatchMetadata
+  ||
+    realPostConfigConfigured.targetBuild.sourcePreparation.patches
+    == realKernel.patches ++ [ ./fixtures/a.patch ];
+assert
+  pkgs == null
+  || !realHasLivepatchMetadata
+  ||
+    realConfigured.targetBuild.sourcePreparation == {
+      inherit (realKernel) patches prePatch postPatch;
+      patchFlags = realKernel.patchFlags or [ "-p1" ];
+    };
+assert configuredPrepared.targetBuild.identity.configFile == toString preparedKernel.configfile;
+assert configuredPrepared.targetBuild.nativeBuildInputs == preparedKernel.nativeBuildInputs;
+assert builtins.all
+  (
+    override:
+    configuredTargetFails {
+      kernel = preparedKernel // override;
+      kernelVersion = "6.12.113";
+      toolchain = toolchainA;
+      zfsBuiltinPkg = null;
+    }
+  )
+  [
+    { patchPhase = "customPatch"; }
+    { prePatchHooks = [ "customPrePatch" ]; }
+    { postPatchHooks = [ "customPostPatch" ]; }
+    { unpackPhase = "customUnpack"; }
+    { preUnpack = "customPreUnpack"; }
+    { postUnpack = "customPostUnpack"; }
+    { dontPatch = true; }
+    { dontUnpack = true; }
+    { patchFlags = [ 1 ]; }
+  ];
 assert configuredVersionOnly.targetBuild.vermagic == "6.12.113";
 assert configuredSmpOnly.targetBuild.vermagic == "6.12.113 SMP";
 assert configuredA.targetBuild.vermagic == "6.12.113 SMP preempt mod_unload modversions";
