@@ -94,6 +94,15 @@ let
     set:
     stableId set.id
     && nonempty set.kernelVersion
+    && isInt set.targetRequirements.kernelBuildRevision
+    && set.targetRequirements.kernelBuildRevision > 0
+    &&
+      set.targetRequirements == {
+        inherit (set) kernelVersion;
+        inherit (set.targetRequirements) kernelBuildRevision;
+        mode = "additive";
+        unameProtocol = "vpsadminos-additive-uname-v1";
+      }
     && isList set.members
     && length set.members > 0
     && set.id == set.tipRelease

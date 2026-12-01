@@ -500,6 +500,22 @@ exact path with `--evidence-dir` to both `verify.sh` and `run-profile.sh`.
 When relocating canonical evidence, move the capture file and evidence
 directory together under their canonical names or use the explicit option.
 
+Schema-1 qualification plans require a positive integer
+`targetRequirements.kernelBuildRevision` on every set. The schema version is
+unchanged, but older schema-1 plans can lack this required field. Preserve
+historical documents unchanged and read them with the tools from their producing
+immutable source revision. Do not insert a revision or rewrite a capture to make
+old evidence pass a newer consumer.
+
+For new qualification, use the same clean committed checkout and lock for
+discovery, capture and execution. The plan and capture source revisions must
+match that checkout. Before constructing a dedicated `kernel/livepatch-set` or
+`kernel/livepatch-fix` machine, the consumer checks the captured release order
+against the plan, selects its exact kernel build revision and requires the
+configured module membership to match. For every member, the configured target,
+producer, module store path and `moduleName` must equal the capture. A mismatch
+stops evaluation before a VM starts.
+
 Use `kernel/livepatch-batch@<row-id>`, `kernel/livepatch-set@<row-id>` and
 `kernel/livepatch-fix@<row-id>` as the generic test selectors. The versioned
 plan, capture and result contracts are public maintainer interfaces. Flake
@@ -667,14 +683,24 @@ receipts even when the module identity is unchanged.
 
 ### Verify an older boot with newer userspace
 
-Qualification must cover the upgrade path used by running nodes. Boot the
-older kernel build, then switch to the newer userspace and final configuration
-with `loadOnSwitch=false`. The new generation selects its own kernel package
+Qualification must cover the upgrade path used by running nodes. For a
+userspace port, construct the deployed `staging` userspace, kernel and public
+livepatch stack from their immutable inputs. Boot that system and load its
+existing contiguous stack; an earlier feature branch is not the deployed
+target. Then switch to the newer userspace and final configuration with
+`loadOnSwitch=false`. The new generation selects its own kernel package
 and the livepatch built from it. Verify that the switch leaves livepatch state
 unchanged and that release links still use the booted generation's module tree.
-Explicitly load the configured set, wait for convergence, run the applicable
-operation and health checks, then reverse the set and verify module removal and
-native state.
+Verify that the new manager recognizes the unchanged loaded stack. Explicitly
+load the next contiguous patch, wait for convergence, run the applicable
+operation and health checks, then reverse only the new patch and verify the
+healthy predecessor stack. Retain the old generation for recovery. A separate
+native-to-stack test may reverse the whole set to native state.
+
+Use the [manual commands](#manual-commands) for these transitions and follow
+[status and configuration rollback](#status-and-configuration-rollback) before
+changing generations. Pending operations also require the
+[blocker and recovery procedure](#persistent-blockers-consent-and-recovery).
 
 Retain refusal coverage for wrong native releases, invalid module artifacts,
 unknown modules left by another generation, and kernel loading failures.
@@ -794,6 +820,11 @@ batch ordinal such as `1`, `2` or `3`; do not pass a kernel version, full releas
 ID or module name. Leading zeroes and extra arguments are rejected. Inspect
 `status` before changing state and follow the target page's workload and
 recovery requirements.
+
+These commands use the configured module records. They do not consume or upgrade
+qualification plans. For captured qualification work, first verify the plan and
+capture with their matching checkout as described under
+[capture and qualification](#capture-and-qualification).
 
 | Command | Behavior |
 | --- | --- |
@@ -1103,6 +1134,14 @@ module remains present.
 Previously built scalar-manager generations retain their original behavior and
 cannot manage a plural stack. Remove newer batches with the plural manager
 before switching to such a generation, or reboot into an approved native state.
+
+Keep historical qualification plans, captures and their producing source and lock
+identities together during recovery. Use that immutable source's tools to read
+the evidence; a current schema-1 consumer requires the explicit kernel build
+revision and exact admission described under
+[capture and qualification](#capture-and-qualification). Historical evidence does
+not replace a same-source capture for the current checkout or establish that a
+different generation can manage the loaded stack.
 
 ### Automatic loading
 

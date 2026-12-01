@@ -363,21 +363,23 @@ env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_tra
   --registry "$target_compatibility_registry" \
   --output "$current_output"
 jq -e --slurpfile before "$compatibility_inventory" '
-  length == 319
+  length == 318
   and length == ($before[0] | length)
   and ([.[].path] == [$before[0][].path])
-  and ([.[] | select(.status == "eligible")] | length) == 290
+  and ([.[] | select(.status == "eligible")] | length) == 289
   and ([.[] | select(.status == "excluded")] | length) == 29
   and ([.[] | select(
     .path == "zfs/mmap-write-truncate"
     and .status == "excluded"
     and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper"
   )] | length) == 1
-  and ([.[] | select(
-    .path == "kernel/misc#misc-attrs"
-    or .path == "kernel/vpsadminos#misc-attrs"
-    or .path == "zfs/block-cloning-corruption"
-  )] | length) == 3
+  and ([.[] | select(.path == "kernel/vpsadminos#misc-attrs")] == [{
+    path: "kernel/vpsadminos#misc-attrs", status: "eligible", reason: "eligible"
+  }])
+  and ([.[] | select(.path == "zfs/block-cloning-corruption")] == [{
+    path: "zfs/block-cloning-corruption", status: "eligible", reason: "eligible"
+  }])
+  and ([.[] | select(.path == "kernel/misc#misc-attrs")] | length) == 0
   and (all(.[] | select(.path != "zfs/mmap-write-truncate");
     . as $row | [$before[0][] | select(.path == $row.path)] == [$row]))
 ' "$current_output" >/dev/null
@@ -516,6 +518,8 @@ jq -n '
       schemaVersion: 1, dormant: false, system: "x86_64-linux", sourceRevision: "synthetic",
       selectedSets: 1, releases: [{release: "test-set"}],
       sets: [{id: "test-set", tipRelease: "test-set", kernelVersion: "synthetic",
+        targetRequirements: {kernelVersion: "synthetic", kernelBuildRevision: 1,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
         members: [{release: "test-set", kernelVersion: "synthetic", producerAttr: "fixture"}],
         oracleIds: ($oracles | map(.id)), oracles: $oracles}],
       rows: ($generic + [$oracles[] | . as $oracle | $generic[0] + $oracle + {

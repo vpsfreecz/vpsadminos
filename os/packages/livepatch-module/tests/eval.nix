@@ -243,6 +243,7 @@ let
     inherit builder target;
     catalog = qualificationCatalog;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   qualificationGenericRows = builtins.filter (row: row.scope == "set") qualificationCoveragePlan.rows;
@@ -251,6 +252,7 @@ let
     inherit builder target;
     catalog = mixedQualificationCatalog;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   mixedQualificationOracleRows = builtins.filter (
@@ -260,6 +262,7 @@ let
     inherit builder target;
     catalog = qualificationCatalogReleaseSelected;
     plan = true;
+    kernelBuildRevision = 1;
     producerAttrs."6.12.113.1" = "synthetic-producer";
   };
   kernelCatalog = import ../../linux/available-kernels.nix { inherit lib; };
@@ -1064,6 +1067,25 @@ let
       };
 in
 
+assert builtins.all
+  (
+    expected:
+    evaluationFails (
+      livepatchLib.normalizeBatch {
+        inherit builder target;
+        descriptor = rootA // {
+          build = rootA.build // {
+            inherit expected;
+          };
+        };
+      }
+    )
+  )
+  [
+    1
+    (_: rootA.build.expected)
+    (rootA.build.expected // { unexpected = true; })
+  ];
 assert emptyCatalog == [ ];
 assert emptyQualificationPlan.selectedSets == 0;
 assert qualificationPlan.selectedSets == 1;

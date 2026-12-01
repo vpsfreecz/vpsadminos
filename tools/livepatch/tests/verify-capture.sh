@@ -174,6 +174,8 @@ make_fixture() {
       selectedSets: 1,
       releases: [{release: $release}],
       sets: [{id: $release, tipRelease: $release, kernelVersion: "6.12.113",
+        targetRequirements: {kernelVersion: "6.12.113", kernelBuildRevision: 1,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
         oracleIds: [], oracles: [],
         members: [{release: $release, kernelVersion: "6.12.113", producerAttr: "test-producer"}]}],
       rows: (["aged-transition", "busy-transition", "failure-recovery", "lifecycle"] | map({

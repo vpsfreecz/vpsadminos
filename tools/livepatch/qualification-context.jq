@@ -41,6 +41,12 @@ def validate_plan:
   | checked(all(.sets[];
       . as $set
       | (.id | stable_id) and (.kernelVersion | nonempty)
+      and (.targetRequirements.kernelBuildRevision | type == "number" and floor == . and . > 0)
+      and .targetRequirements == {
+        kernelVersion: .kernelVersion,
+        kernelBuildRevision: .targetRequirements.kernelBuildRevision,
+        mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"
+      }
       and .id == .tipRelease and .tipRelease == .members[-1].release
       and (.members | type == "array" and length > 0)
       and (.oracleIds | type == "array" and unique_values and all(.[]; stable_id))

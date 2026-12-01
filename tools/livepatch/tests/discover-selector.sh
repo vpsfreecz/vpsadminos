@@ -54,6 +54,8 @@ jq -n --argjson rowA "$row_a" --argjson rowB "$row_b" '
       {
         id: "6.12.113.2",
         kernelVersion: "6.12.113",
+        targetRequirements: {kernelVersion: "6.12.113", kernelBuildRevision: 1,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
         tipRelease: "6.12.113.2",
         oracleIds: ["oracle-a"],
         members: [
@@ -76,6 +78,8 @@ jq -n --argjson rowA "$row_a" --argjson rowB "$row_b" '
       {
         id: "6.12.114.1",
         kernelVersion: "6.12.114",
+        targetRequirements: {kernelVersion: "6.12.114", kernelBuildRevision: 1,
+          mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
         tipRelease: "6.12.114.1",
         oracleIds: ["oracle-b"],
         members: [{
@@ -137,6 +141,8 @@ jq -n --argjson rows "$generic_rows" '
     sets: [{
       id: "6.12.115.1",
       kernelVersion: "6.12.115",
+      targetRequirements: {kernelVersion: "6.12.115", kernelBuildRevision: 1,
+        mode: "additive", unameProtocol: "vpsadminos-additive-uname-v1"},
       tipRelease: "6.12.115.1",
       oracleIds: [],
       members: [{
@@ -172,6 +178,22 @@ run_discover() {
     --matrix "$work/$name-matrix.json" \
     "$@"
 }
+
+# Active sets must retain their exact producer kernel build selection.
+for mutation in \
+  'del(.sets[0].targetRequirements.kernelBuildRevision)' \
+  '.sets[0].targetRequirements.kernelBuildRevision = 0' \
+  '.sets[0].targetRequirements.kernelBuildRevision = -1' \
+  '.sets[0].targetRequirements.kernelBuildRevision = 1.5' \
+  '.sets[0].targetRequirements.kernelBuildRevision = "2"'; do
+  jq "$mutation" "$work/full.json" >"$work/invalid-revision.json"
+  if "$bash" "$discover" --input "$work/invalid-revision.json" \
+    --plan "$work/rejected-revision-plan.json" --matrix "$work/rejected-revision-matrix.json" \
+    >"$work/invalid-revision.out" 2>"$work/invalid-revision.err"; then
+    echo "selector accepted an invalid kernel build revision: $mutation" >&2
+    exit 1
+  fi
+done
 
 run_discover empty-manual
 cmp "$work/full.json" "$work/empty-manual-plan.json"

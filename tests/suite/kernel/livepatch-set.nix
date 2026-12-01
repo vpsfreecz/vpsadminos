@@ -58,6 +58,7 @@ else
                 { lib, ... }:
                 {
                   imports = [ ../../configs/vpsadminos/livepatch.nix ] ++ workload.modules;
+                  _module.args.livepatchQualificationExact = true;
                   boot.qemu = {
                     cpus = lib.mkOverride 0 8;
                     cpu = {

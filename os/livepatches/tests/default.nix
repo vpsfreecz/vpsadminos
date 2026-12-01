@@ -88,6 +88,7 @@ let
       inherit target system;
       normalizedReleases = entries;
       plan = true;
+      kernelBuildRevision = 1;
       producerAttrs = builtins.listToAttrs (
         map (entry: {
           name = entry.batch.release;
@@ -247,6 +248,8 @@ let
     }
   );
 in
+assert (builtins.head planOne.sets).targetRequirements.kernelBuildRevision == 1;
+assert (builtins.head planTwo.sets).targetRequirements.kernelBuildRevision == 1;
 assert planOne.counts.plannedMembers == 1;
 assert planOne.counts.matrixRows == 10;
 assert planOne.counts.coverageTuples == 2;

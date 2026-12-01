@@ -216,6 +216,27 @@ class CompareClosureTest(unittest.TestCase):
         self.assertFalse(result["matches"])
         self.assertIn("functions", result["mismatches"])
 
+    def test_exact_selected_functions_and_imports_are_required(self):
+        for field in ("functions", "imports"):
+            for change in ("missing", "extra", "wrong-position"):
+                with self.subTest(field=field, change=change):
+                    actual = self.actual()
+                    if change == "missing":
+                        actual[field].pop(0)
+                    elif change == "extra":
+                        actual[field].append(
+                            {"object": "vmlinux", "symbol": "extra", "sympos": 1}
+                            if field == "functions"
+                            else ".klp.sym.vmlinux.extra,1"
+                        )
+                    elif field == "functions":
+                        actual[field][0]["sympos"] += 1
+                    else:
+                        actual[field][0] = ".klp.sym.vmlinux.helper,1"
+                    result = INSPECT.compare_closure(self.expected(), actual)
+                    self.assertFalse(result["matches"])
+                    self.assertIn(field, result["mismatches"])
+
     def test_requested_mode_is_not_runtime_state(self):
         actual = self.actual()
         self.assertNotIn("replace", actual)

@@ -336,6 +336,7 @@ let
           catalog = planCatalog;
           inherit producerAttrs system;
           target = configured.kernelTarget;
+          kernelBuildRevision = kernelBuild.revision;
           plan = true;
           sourceRevision = if vpsadminosGithubRev == null then "unversioned" else vpsadminosGithubRev;
         };
