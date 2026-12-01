@@ -644,6 +644,15 @@ predecessor protection, restart behavior, idempotence and every declared
 targeted fix profile. Qualification of native to `.1` does not qualify `.2` or
 any deeper stack.
 
+Schema-3 compatibility metadata and its reader must be deployed together. The
+exporter keeps the current generation's complete stack and selects exact
+observed variants before checking boot evidence. A release-local accepted boot
+may authorize monitoring only when its resolved image path, image SHA-256,
+running kernel-notes SHA-256 and required healthy legacy module all match one
+record. It does not authorize loading or removal, and a matching kernel version
+alone is insufficient. See the target page's
+[exact release-1 compatibility condition](6.12.113.md#release-1-compatibility).
+
 ## Publish and operate
 
 The target page is the operator authority for eligibility, supported mixed

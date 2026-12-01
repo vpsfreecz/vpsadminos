@@ -1,4 +1,5 @@
 require 'json'
+require 'digest'
 require 'open3'
 require 'osctl/exporter/collectors/base'
 
@@ -114,7 +115,10 @@ module OsCtl::Exporter
           # Selected-stack requirements must never be replaced by an older
           # booted generation that does not understand accepted variants.
           entries = livepatch_entries(cfg)
-          raise ProbeError, 'Selected livepatch stack does not match the booted kernel' unless livepatch_kernel_matches?(cfg)
+          entries = select_livepatch_variants(entries, states, cfg.fetch('appliedMarkerDirectory'))
+          unless livepatch_kernel_matches?(cfg) || accepted_livepatch_boot?(cfg, entries, states)
+            raise ProbeError, 'Selected livepatch stack does not match the booted kernel'
+          end
         end
         unless variant_schema || livepatch_kernel_matches?(cfg)
           # An OS switch does not replace the running kernel. The booted
@@ -126,7 +130,6 @@ module OsCtl::Exporter
         end
 
         entries = livepatch_entries(cfg) unless variant_schema
-        entries = select_livepatch_variants(entries, states, cfg.fetch('appliedMarkerDirectory')) if variant_schema
       rescue StandardError
         metadata_success = false
       end
@@ -229,7 +232,9 @@ module OsCtl::Exporter
     end
 
     def validate_variant_metadata(cfg, entries)
-      unless cfg.keys.sort == %w[appliedMarkerDirectory kernelImage kernelNotes kernelVersion modules schemaVersion] &&
+      keys = %w[appliedMarkerDirectory kernelImage kernelNotes kernelVersion modules schemaVersion]
+      keys << 'acceptedBoots' if cfg.has_key?('acceptedBoots')
+      unless cfg.keys.sort == keys.sort &&
              %w[kernelImage kernelNotes kernelVersion].all? { |key| cfg[key].is_a?(String) && !cfg[key].empty? } &&
              cfg['appliedMarkerDirectory'].is_a?(String) && cfg['appliedMarkerDirectory'].start_with?('/') &&
              cfg['appliedMarkerDirectory'] != '/' && !cfg['appliedMarkerDirectory'].include?("\0") &&
@@ -268,6 +273,42 @@ module OsCtl::Exporter
         end
       end
       raise ProbeError, 'Duplicate accepted variant identity' unless names.uniq.length == names.length
+
+      validate_accepted_boots(cfg, entries)
+    end
+
+    def validate_accepted_boots(cfg, entries)
+      boots = cfg.fetch('acceptedBoots', [])
+      raise ProbeError, 'Invalid accepted boot list' unless boots.is_a?(Array)
+
+      root = entries.first
+      variants = root.fetch('acceptedVariants', []).map { |variant| variant.fetch('module') } - [root.fetch('module')]
+      images = boots.map do |boot|
+        unless boot.is_a?(Hash) && boot.keys.sort == %w[kernelImage kernelImageSha256 kernelNotesSha256 requiredModule] &&
+               boot['kernelImage'].is_a?(String) && boot['kernelImage'].match?(%r{\A/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-linux-#{Regexp.escape(cfg.fetch('kernelVersion'))}/bzImage\z}) &&
+               %w[kernelImageSha256 kernelNotesSha256].all? { |key| boot[key].is_a?(String) && boot[key].match?(/\A[0-9a-f]{64}\z/) } &&
+               variants.include?(boot['requiredModule'])
+          raise ProbeError, 'Invalid accepted boot identity'
+        end
+
+        boot.fetch('kernelImage')
+      end
+      raise ProbeError, 'Duplicate accepted boot image' unless images.uniq.length == images.length
+    end
+
+    def accepted_livepatch_boot?(cfg, entries, states)
+      image = File.realpath(BOOTED_KERNEL_IMAGE_PATH)
+      boots = cfg.fetch('acceptedBoots', []).select { |boot| boot.fetch('kernelImage') == image }
+      return false unless boots.length == 1
+
+      boot = boots.first
+      mod = boot.fetch('requiredModule')
+      state = states[mod]
+      return false unless entries.first.fetch('module') == mod && state && state[:enabled] && !state[:transition]
+      return false unless Digest::SHA256.file(image).hexdigest == boot.fetch('kernelImageSha256')
+
+      notes = File.binread(KERNEL_NOTES_PATH)
+      !notes.empty? && Digest::SHA256.hexdigest(notes) == boot.fetch('kernelNotesSha256')
     end
 
     def select_livepatch_variants(entries, states, marker_directory)

@@ -34,6 +34,15 @@
         reference = "os/livepatches/6.12.113#release-1-compatibility";
         elfSectionComparisonSha256 = "7a4ac53fec54a97bdaa21bd4a704faf427347f530f6c92aaa00e1042266ee2f7";
       };
+      acceptedBoots = [
+        {
+          kernelImage = "/nix/store/4k5kg0x1msvl4kffpr2g7cidpnwbnkhk-linux-6.12.113/bzImage";
+          kernelImageSha256 = "3a7b31f30056af78a4a567d380f36e9d674fc3a48097db6a21e01bc6e39689ba";
+          kernelNotesSha256 = "9eaee5ea5e5544e6132fa275cdb07ebdb072cbef6755b11ec50c8ed71b0800ba";
+          sourceRevision = "252b80dfdb4bced0713e8423ef7ba3d5600d05dd";
+          nixpkgsRevision = "8c259fc0dd1f3ccc1aaf4f9156ab16b7328b5a4f";
+        }
+      ];
     }
   ];
 }

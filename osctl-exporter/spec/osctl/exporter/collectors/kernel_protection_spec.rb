@@ -203,6 +203,182 @@ RSpec.describe OsCtl::Exporter::Collectors::KernelProtection do
     File.write(File.join(marker_directory, "#{mod}.applied-at"), "2026-12-01T00:00:00Z\n")
   end
 
+  def with_accepted_boot
+    with_livepatch_kernel_configs do |booted, running, _expected, sysfs|
+      cfg = variant_config
+      image = cfg.fetch('kernelImage')
+      accepted_image = '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-linux-6.12.113/bzImage'
+      File.binwrite(running, "older-kernel\x00notes")
+      cfg['acceptedBoots'] = [{
+        'kernelImage' => accepted_image,
+        'kernelImageSha256' => Digest::SHA256.file(image).hexdigest,
+        'kernelNotesSha256' => Digest::SHA256.file(running).hexdigest,
+        'requiredModule' => 'lp_published_root'
+      }]
+      (2..5).each do |ordinal|
+        cfg['modules'] << cfg.fetch('modules').first.except('acceptedVariants').merge(
+          'module' => "lp_descendant_#{ordinal}", 'patchVersion' => ordinal
+        )
+      end
+      write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg)
+      FileUtils.rm_rf(File.join(sysfs, 'livepatch_6_nfs_cancel'))
+      write_livepatch_state(sysfs, 'lp_published_root')
+      write_module_note('lp_published_root', 'published')
+      # Alias the immutable store image to disposable bytes without writing to
+      # the store. The collector must hash the resolved host boot image only.
+      allow(File).to receive(:realpath).and_call_original
+      allow(File).to receive(:realpath).with(described_class::BOOTED_KERNEL_IMAGE_PATH).and_return(accepted_image)
+      allow(Digest::SHA256).to receive(:file).and_wrap_original do |original, path|
+        original.call(path == accepted_image ? image : path)
+      end
+      allow(File).to receive(:read).and_wrap_original do |original, path, *args|
+        raise 'booted requirement fallback is forbidden' if path == booted
+
+        original.call(path, *args)
+      end
+      yield cfg, sysfs, running, image
+    end
+  end
+
+  def expect_boot_refusal
+    collect
+    expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+      { { component: 'livepatch' } => 0.0 }
+    )
+    expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to all(eq(0.0))
+  end
+
+  it 'accepts the exact older boot with healthy published root and retains all current descendants' do
+    with_accepted_boot do |cfg, sysfs|
+      collect
+      required = metric_values(registry.get(:kernel_livepatch_required))
+      expect(required.length).to eq(5)
+      expect(required.keys.map { |labels| labels.fetch(:module) }).to eq(
+        ['lp_published_root', *Array(2..5).map { |i| "lp_descendant_#{i}" }]
+      )
+      expect(metric_values(registry.get(:kernel_livepatch_loaded))).to eq(
+        required.transform_values.with_index { |_value, i| i == 0 ? 1.0 : 0.0 }
+      )
+      expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+        { { component: 'livepatch' } => 1.0 }
+      )
+      expect(Digest::SHA256).to have_received(:file).with(cfg.fetch('acceptedBoots').first.fetch('kernelImage'))
+      write_livepatch_state(sysfs, 'lp_descendant_2')
+      write_module_note('lp_descendant_2', 'descendant')
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_required))).to eq(required)
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values.count(1.0)).to eq(2)
+      FileUtils.rm_rf(File.join(sysfs, 'lp_descendant_2'))
+      FileUtils.rm_rf(File.join(described_class::MODULE_SYSFS, 'lp_descendant_2'))
+      File.unlink(File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_descendant_2.applied-at'))
+      collect
+      expect(metric_values(registry.get(:kernel_livepatch_required))).to eq(required)
+      expect(metric_values(registry.get(:kernel_livepatch_loaded)).values.count(1.0)).to eq(1)
+    end
+  end
+
+  it 'clears older-boot protection on changed path, image or kernel notes without a fallback' do
+    %w[path image notes empty-notes missing-notes unreadable-notes unreadable-image].each do |fault|
+      with_accepted_boot do |_cfg, _sysfs, running, image|
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        case fault
+        when 'path'
+          allow(File).to receive(:realpath).with(described_class::BOOTED_KERNEL_IMAGE_PATH).and_return(
+            '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-linux-6.12.113/bzImage'
+          )
+        when 'image' then File.write(image, 'changed image')
+        when 'notes' then File.write(running, 'changed notes')
+        when 'empty-notes' then File.write(running, '')
+        when 'missing-notes' then File.unlink(running)
+        when 'unreadable-notes'
+          allow(File).to receive(:binread).and_call_original
+          allow(File).to receive(:binread).with(running).and_raise(Errno::EACCES)
+        when 'unreadable-image'
+          allow(Digest::SHA256).to receive(:file).and_raise(Errno::EACCES)
+        end
+        expect_boot_refusal
+        expect(metric_values(registry.get(:kernel_livepatch_required)).length).to eq(5)
+      end
+    end
+  end
+
+  it 'requires an observed healthy exact legacy root before granting older-boot authority' do
+    %w[canonical absent disabled transition replace note timestamp module-residue marker-residue probe].each do |fault|
+      with_accepted_boot do |cfg, sysfs|
+        collect
+        expect(metric_values(registry.get(:kernel_livepatch_loaded)).values).to include(1.0)
+        case fault
+        when 'canonical', 'absent'
+          FileUtils.rm_rf(File.join(sysfs, 'lp_published_root'))
+          FileUtils.rm_rf(File.join(described_class::MODULE_SYSFS, 'lp_published_root'))
+          File.unlink(File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_published_root.applied-at'))
+          if fault == 'canonical'
+            write_livepatch_state(sysfs, 'livepatch_6_nfs_cancel')
+            write_module_note('livepatch_6_nfs_cancel', 'canonical')
+          end
+        when 'disabled' then write_livepatch_state(sysfs, 'lp_published_root', enabled: 0)
+        when 'transition' then write_livepatch_state(sysfs, 'lp_published_root', transition: 1)
+        when 'replace' then write_livepatch_state(sysfs, 'lp_published_root', replace: 1)
+        when 'note'
+          File.unlink(File.join(described_class::MODULE_SYSFS, 'lp_published_root/notes/.note.gnu.build-id'))
+        when 'timestamp'
+          File.write(File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_published_root.applied-at'), 'invalid timestamp')
+        when 'module-residue'
+          File.symlink('/absent-module', File.join(described_class::MODULE_SYSFS, 'livepatch_6_nfs_cancel'))
+        when 'marker-residue'
+          File.symlink('/absent-marker', File.join(cfg.fetch('appliedMarkerDirectory'), 'livepatch_6_nfs_cancel.applied-at'))
+        when 'probe'
+          allow(File).to receive(:read).with(File.join(sysfs, 'lp_published_root/enabled')).and_raise(Errno::EACCES)
+        end
+        expect_boot_refusal
+      end
+    end
+  end
+
+  it 'rejects malformed, duplicate or unbound older-boot metadata' do
+    with_accepted_boot do |cfg|
+      boot = cfg.fetch('acceptedBoots').first
+      invalid = [nil, {}, [nil], [{}], [boot, boot], [boot, boot.merge('kernelNotesSha256' => '0' * 64)]]
+      invalid.concat([
+        { 'kernelImage' => '/tmp/kernel/bzImage' },
+        { 'kernelImage' => boot.fetch('kernelImage').sub('6.12.113', '6.12.114') },
+        { 'kernelImage' => boot.fetch('kernelImage').sub('/bzImage', '/../bzImage') },
+        { 'kernelImage' => nil }, { 'kernelImageSha256' => 'BAD' }, { 'kernelNotesSha256' => 1 },
+        { 'requiredModule' => 'livepatch_6_nfs_cancel' }, { 'requiredModule' => 'unknown' },
+        { 'requiredModule' => 'lp_descendant_2' }, { 'sourceRevision' => 'a' * 40 }
+      ].map { |mutation| [boot.merge(mutation)] })
+      invalid.each do |boots|
+        write_json(described_class::LIVEPATCH_CONFIG_PATH, cfg.merge('acceptedBoots' => boots))
+        expect_boot_refusal
+      end
+    end
+  end
+
+  it 'preserves canonical schema3 boot behavior with optional older-boot declarations' do
+    %w[canonical published native].each do |state|
+      with_accepted_boot do |cfg, sysfs|
+        allow(File).to receive(:realpath).with(described_class::BOOTED_KERNEL_IMAGE_PATH).and_return(cfg.fetch('kernelImage'))
+        FileUtils.cp(cfg.fetch('kernelNotes'), described_class::KERNEL_NOTES_PATH)
+        if state != 'published'
+          FileUtils.rm_rf(File.join(sysfs, 'lp_published_root'))
+          FileUtils.rm_rf(File.join(described_class::MODULE_SYSFS, 'lp_published_root'))
+          File.unlink(File.join(cfg.fetch('appliedMarkerDirectory'), 'lp_published_root.applied-at'))
+          if state == 'canonical'
+            write_livepatch_state(sysfs, 'livepatch_6_nfs_cancel')
+            write_module_note('livepatch_6_nfs_cancel', 'canonical')
+          end
+        end
+        collect
+        expect(metric_values(registry.get(:kernel_protection_monitoring_success))).to eq(
+          { { component: 'livepatch' } => 1.0 }
+        )
+        expect(metric_values(registry.get(:kernel_livepatch_required)).length).to eq(5)
+        expect(Digest::SHA256).not_to have_received(:file).with(cfg.fetch('acceptedBoots').first.fetch('kernelImage'))
+      end
+    end
+  end
+
   it 'reports the one exact observed published variant without a phantom canonical requirement' do
     with_livepatch_kernel_configs do |_booted, _running, _expected, sysfs|
       cfg = variant_config

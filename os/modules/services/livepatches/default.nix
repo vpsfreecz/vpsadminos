@@ -1767,7 +1767,28 @@ in
       environment.etc."vpsadminos/livepatch-monitor.json".text = builtins.toJSON (
         let
           hasCompatibility = any (deployment: deployment.compatibility != [ ]) genericDeployments;
+          acceptedBoots = lib.unique (
+            lib.concatMap (
+              deployment:
+              lib.concatMap (
+                variant:
+                map (boot: {
+                  inherit (boot) kernelImage kernelImageSha256 kernelNotesSha256;
+                  requiredModule = variant.compatibility.artifact.moduleName;
+                }) variant.compatibility.acceptedBoots
+              ) deployment.compatibility
+            ) genericDeployments
+          );
+          root = builtins.head genericDeployments;
+          rootVariants = map (variant: variant.compatibility.artifact.moduleName) root.compatibility;
         in
+        assert lib.assertMsg (builtins.all (
+          boot: boot.requiredModule != root.batch.moduleName && builtins.elem boot.requiredModule rootVariants
+        ) acceptedBoots) "livepatch monitor accepted boot requires an exact noncanonical root variant";
+        assert lib.assertMsg (
+          builtins.length (lib.unique (map (boot: boot.kernelImage) acceptedBoots))
+          == builtins.length acceptedBoots
+        ) "livepatch monitor has conflicting accepted boot authority";
         {
           schemaVersion = if hasCompatibility then 3 else 2;
           kernelVersion = config.boot.kernelVersion;
@@ -1802,6 +1823,7 @@ in
           kernelImage = genericKernelImage;
           appliedMarkerDirectory = genericRuntime.appliedDir;
         }
+        // optionalAttrs (acceptedBoots != [ ]) { inherit acceptedBoots; }
       );
     })
   ];

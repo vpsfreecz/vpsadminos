@@ -407,6 +407,15 @@ let
         };
       };
   legacyCompatibility = {
+    acceptedBoots = [
+      {
+        kernelImage = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-linux-${fixtureKernelVersion}/bzImage";
+        kernelImageSha256 = builtins.hashString "sha256" "fixture older kernel image";
+        kernelNotesSha256 = builtins.hashString "sha256" "fixture older kernel notes";
+        sourceRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        nixpkgsRevision = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      }
+    ];
     canonical = {
       inherit (batch) moduleName inputDigest;
       targetId = batch.kernelTarget.id;
@@ -1324,6 +1333,52 @@ assert compatibilityConfig.boot.postBootCommands == "";
 assert !(compatibilityConfig.system.activationScripts ? livePatches);
 assert compatibilityMetadata.schemaVersion == 3;
 assert compatibilityMetadata.appliedMarkerDirectory == syntheticLivepatchTest.runtime.appliedDir;
+assert
+  compatibilityMetadata.acceptedBoots == map (boot: {
+    inherit (boot) kernelImage kernelImageSha256 kernelNotesSha256;
+    requiredModule = legacyBatch.moduleName;
+  }) legacyCompatibility.acceptedBoots;
+assert !(genericMonitor ? acceptedBoots);
+assert
+  (builtins.head (
+    livepatchLib.normalizeCompatibility {
+      inherit batch;
+      declaration = compatibilityDeclaration // {
+        variants = [ (builtins.removeAttrs legacyCompatibility [ "acceptedBoots" ]) ];
+      };
+    }
+  )).acceptedBoots == [ ];
+assert builtins.all
+  (
+    acceptedBoots:
+    invalidCompatibility {
+      schemaVersion = 1;
+      variants = [ (legacyCompatibility // { inherit acceptedBoots; }) ];
+    }
+  )
+  (
+    [
+      null
+      { }
+      [ null ]
+      [ { } ]
+      (legacyCompatibility.acceptedBoots ++ legacyCompatibility.acceptedBoots)
+      [ (builtins.removeAttrs (builtins.head legacyCompatibility.acceptedBoots) [ "kernelNotesSha256" ]) ]
+    ]
+    ++ map (mutation: [ ((builtins.head legacyCompatibility.acceptedBoots) // mutation) ]) [
+      {
+        kernelImage = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-linux-${fixtureKernelVersion}/../bzImage";
+      }
+      { kernelImage = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-linux-0.0/bzImage"; }
+      { kernelImage = "/tmp/kernel/bzImage"; }
+      { kernelImage = null; }
+      { kernelImageSha256 = "BAD"; }
+      { kernelNotesSha256 = 1; }
+      { sourceRevision = "short"; }
+      { nixpkgsRevision = null; }
+      { requiredModule = legacyBatch.moduleName; }
+    ]
+  );
 assert !(genericMonitor ? appliedMarkerDirectory);
 assert
   (builtins.head compatibilityMetadata.modules).acceptedVariants == [
@@ -1355,6 +1410,11 @@ assert builtins.all
     }
   )
   [
+    {
+      equivalence = legacyCompatibility.equivalence // {
+        scope = "same-version";
+      };
+    }
     {
       canonical = legacyCompatibility.canonical // {
         targetId = "wrong-target";

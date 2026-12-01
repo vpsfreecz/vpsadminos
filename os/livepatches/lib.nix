@@ -1334,6 +1334,38 @@ let
           canonical = entry.canonical or { };
           artifact = entry.artifact or { };
           equivalence = entry.equivalence or { };
+          acceptedBoots = entry.acceptedBoots or [ ];
+          normalizedBoots = map (
+            boot:
+            checked [
+              (require context (builtins.isAttrs boot) "accepted boot must be an attribute set")
+              (require context (
+                sortStrings (attrNames boot) == [
+                  "kernelImage"
+                  "kernelImageSha256"
+                  "kernelNotesSha256"
+                  "nixpkgsRevision"
+                  "sourceRevision"
+                ]
+              ) "accepted boot fields are incomplete or unknown")
+              (require context (
+                builtins.isString boot.kernelImage
+                &&
+                  builtins.match "/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-linux-${lib.escapeRegex batch.kernelTarget.kernelVersion}/bzImage" boot.kernelImage
+                  != null
+              ) "accepted boot image must name the exact native kernel store image")
+              (require context (
+                sha boot.kernelImageSha256 && sha boot.kernelNotesSha256
+              ) "invalid accepted boot digest")
+              (require context (all
+                (value: builtins.isString value && builtins.match "[0-9a-f]{40}" value != null)
+                [
+                  boot.sourceRevision
+                  boot.nixpkgsRevision
+                ]
+              ) "invalid accepted boot source revision")
+            ] boot
+          ) acceptedBoots;
           retainedManifest = batch.manifest // {
             builder = batch.manifest.builder // {
               kpatchBuild = artifact.kpatchBuild;
@@ -1345,10 +1377,18 @@ let
               installPath
               ;
           };
+          normalizedEntry = entry // {
+            manifest = retainedManifest;
+            acceptedBoots = normalizedBoots;
+          };
         in
         checked [
           (require context (builtins.isAttrs entry) "entry must be an attribute set")
-          (onlyAttrs context [ "canonical" "artifact" "equivalence" ] entry)
+          (onlyAttrs context [ "canonical" "artifact" "equivalence" "acceptedBoots" ] entry)
+          (require context (builtins.isList acceptedBoots) "acceptedBoots must be a list")
+          (require context (uniqueList (
+            map (boot: boot.kernelImage) normalizedBoots
+          )) "duplicate or conflicting accepted boot image")
           (require context (
             builtins.isAttrs canonical && sortStrings (attrNames canonical) == sortStrings canonicalFields
           ) "canonical identity fields are incomplete or unknown")
@@ -1428,7 +1468,7 @@ let
             && isNonEmptyString equivalence.reference
             && sha equivalence.elfSectionComparisonSha256
           ) "unsupported equivalence scope")
-        ] (entry // { manifest = retainedManifest; })
+        ] normalizedEntry
       ) variants;
     in
     checked [
