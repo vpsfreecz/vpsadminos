@@ -31,6 +31,40 @@ RSpec.describe OsCtl::ExportFS::Operations::Server::Spawn do
     allow(OsCtl::Lib::Sys).to receive(:new).and_return(sys)
   end
 
+  it 'refuses a missing fork capability before cgroup or namespace setup' do
+    allow(sys).to receive(:fork_pid_namespace_supported?).and_return(false)
+    op = described_class.new('srv')
+
+    expect { op.execute }.to raise_error(RuntimeError, /requires PID namespace fork support/)
+    expect(cgroup).not_to have_received(:enter_manager)
+    expect(cgroup).not_to have_received(:enter_payload)
+    expect(sys).not_to have_received(:unshare_ns)
+  end
+
+  it 'leaves NEWPID to the compound second fork and publishes its host PID' do
+    allow(Process).to receive(:fork).and_yield.and_return(123)
+    allow(Process).to receive(:setpgrp)
+    allow(Process).to receive(:wait2).with(123).and_return([123, build_wait_status(0)])
+    allow(Process).to receive(:wait2).with(456).and_return([456, build_wait_status(0)])
+    allow(sys).to receive(:fork_pid_namespace).and_return(456)
+    allow(Signal).to receive(:trap)
+    allow(File).to receive(:unlink)
+    allow(File).to receive(:write)
+    allow(FileUtils).to receive(:rm_f)
+    op = described_class.new('srv')
+    allow(op).to receive(:syscmd)
+    allow(op).to receive(:log)
+
+    op.execute
+
+    flags = OsCtl::Lib::Sys::CLONE_NEWNS | OsCtl::Lib::Sys::CLONE_NEWUTS | OsCtl::Lib::Sys::CLONE_NEWIPC
+    expect(sys).to have_received(:unshare_ns).with(flags).ordered
+    expect(sys).to have_received(:fork_pid_namespace).ordered
+    expect(File).to have_received(:write).with(server.pid_file, '456')
+    expect(Process).to have_received(:wait2).with(456)
+    expect(cgroup).to have_received(:clear_payload)
+  end
+
   it 'keeps whitelisted mounts and unmounts the rest in reverse order' do
     with_tmpdir do |tmpdir|
       prepare_exportfs_runstate(tmpdir)
@@ -42,7 +76,9 @@ RSpec.describe OsCtl::ExportFS::Operations::Server::Spawn do
         tmpfs #{OsCtl::ExportFS::RunState::ROOTFS} tmpfs rw 0 0
         bind #{OsCtl::ExportFS::RunState::SERVERS}/srv/shared none rw 0 0
       MOUNTS
-      allow(File).to receive(:open).with('/proc/mounts').and_return(StringIO.new(mounts))
+      allow(File).to receive(:foreach).with('/proc/mounts') do |&block|
+        StringIO.new(mounts).each_line(&block)
+      end
 
       op = described_class.new('srv')
       op.send(:clear_mounts)

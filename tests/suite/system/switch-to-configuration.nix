@@ -13,6 +13,7 @@ import ../../make-test.nix (
         run = ''
           ${pkgs.coreutils}/bin/mkdir -p /run/restart-trigger-test
           echo started > /run/restart-trigger-test/state
+          echo $$ > /run/restart-trigger-test/pid
           exec ${pkgs.coreutils}/bin/sleep 3600
         '';
         restartTriggers = [ trigger ];
@@ -41,6 +42,26 @@ import ../../make-test.nix (
         keptModule
         failedModule
       ];
+    };
+
+    blockedSystem = switchedSystem {
+      system.preSwitchChecks.block = ''
+        printf '%s\n' "$1" "$2" > /run/pre-switch-check-arguments
+        false
+      '';
+    };
+
+    nftablesSystem = switchedSystem {
+      # This candidate has no containers; lxcbr installs iptables-only NAT.
+      networking.lxcbr.enable = false;
+      networking.firewall.backend = "nftables";
+      networking.nftables = {
+        enable = true;
+        tables.compatibility = {
+          family = "inet";
+          content = "chain fixture { }";
+        };
+      };
     };
 
     unloadSystem = switchedSystem {
@@ -105,12 +126,35 @@ import ../../make-test.nix (
           keptModule
           failedModule
         ];
+        # Exercise the restored scripted recovery service during real boot.
+        boot.initrd.network = {
+          enable = true;
+          useDHCP = false;
+          setClock = false;
+          ssh = {
+            enable = true;
+            port = 2222;
+            authorizedKeys = [
+              (builtins.readFile (pkgs.path + "/nixos/tests/initrd-network-ssh/id_ed25519.pub"))
+            ];
+            hostKeys = [ (pkgs.path + "/nixos/tests/initrd-network-ssh/ssh_host_ed25519_key") ];
+            extraConfig = "PidFile /run/initrd-ssh-test.pid";
+          };
+        };
+        boot.initrd.postMountCommands = pkgs.lib.mkBefore ''
+          if ! test -s /run/initrd-ssh-test.pid || ! kill -0 "$(cat /run/initrd-ssh-test.pid)"; then
+            echo 'scripted initrd SSH did not start' >&2
+            exit 1
+          fi
+        '';
         system.extraDependencies = [
           nextSystem
           unloadSystem
           loadDisabledSystem
           moduleAndFirewallSystem
           nextFirewallSystem
+          blockedSystem
+          nftablesSystem
         ];
       };
     };
@@ -184,6 +228,29 @@ import ../../make-test.nix (
           machine.wait_for_service('rsyslog')
           machine.wait_for_service('restart-trigger-test')
           machine.wait_for_service('kernel-modules')
+        end
+
+        it 'starts initrd SSH before post-mount and stops it before stage 2' do
+          # Reaching stage 2 also proves the initrd's process assertion passed.
+          machine.succeeds(<<~CMD)
+            set -e
+            ss -H -ltn 'sport = :2222' > /tmp/initrd-ssh-sockets
+            test ! -s /tmp/initrd-ssh-sockets
+          CMD
+        end
+
+        it 'refuses a failed pre-switch check before activation or service changes' do
+          _, previous_system = machine.succeeds('readlink -f /run/current-system')
+          _, previous_pid = machine.succeeds('cat /run/restart-trigger-test/pid')
+          _, output = machine.fails('${blockedSystem}/bin/switch-to-configuration switch')
+
+          expect(output).to include('pre-switch checks failed')
+          _, arguments = machine.succeeds('cat /run/pre-switch-check-arguments')
+          expect(arguments.lines.map(&:strip)).to eq(['${blockedSystem}', 'switch'])
+          _, current_system = machine.succeeds('readlink -f /run/current-system')
+          _, current_pid = machine.succeeds('cat /run/restart-trigger-test/pid')
+          expect(current_system).to eq(previous_system)
+          expect(current_pid).to eq(previous_pid)
         end
 
         it 'restarts a service when only restartTriggers change' do
@@ -305,6 +372,23 @@ import ../../make-test.nix (
             '${keptModule}' => 'loaded',
             '${failedModule}' => 'absent',
           )
+        end
+
+        it 'preserves nftables runtime state through reload and stop/start' do
+          machine.succeeds('${nftablesSystem}/bin/switch-to-configuration test')
+          machine.wait_for_service('nftables')
+          machine.succeeds('nft list table inet compatibility')
+          machine.succeeds('test -s /run/nftables/deletions.nft')
+          machine.succeeds('test "$(stat -c %a /run/nftables)" = 755')
+          machine.succeeds('sv 1 nftables')
+          machine.succeeds('nft list table inet compatibility')
+          machine.succeeds('sv stop nftables')
+          machine.succeeds('test -d /run/nftables')
+          machine.fails('nft list table inet compatibility')
+          machine.succeeds('sv start nftables')
+          machine.wait_for_service('nftables')
+          machine.succeeds('nft list table inet compatibility')
+          machine.succeeds('test -s /run/nftables/deletions.nft')
         end
       end
     '';

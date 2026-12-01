@@ -18,7 +18,9 @@ let
       ''
         mkdir -p etc/udev/hwdb.d
         for i in ${pkgs.eudev}/var/lib/udev/hwdb.d/*; do
-          ln -s $i etc/udev/hwdb.d/$(basename $i)
+          # eudev resolves links below --root; an absolute store symlink would
+          # point outside this alternate root and its input would be skipped.
+          cp -L "$i" "etc/udev/hwdb.d/$(basename "$i")"
         done
 
         echo "Generating hwdb database..."
@@ -26,6 +28,7 @@ let
         res="$(${pkgs.eudev}/bin/udevadm hwdb --update --root=$(pwd) 2>&1)"
         echo $res
         [ -z "$(echo "$res" | egrep '^Error')" ]
+        test -s etc/udev/hwdb.bin
         mv etc/udev/hwdb.bin $out
       '';
 

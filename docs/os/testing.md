@@ -220,6 +220,7 @@ import ../make-test.nix ({ pkgs }: {
 ```
 
 ## Running tests
+
 To run the entire test suite, use:
 
 ```
@@ -270,6 +271,32 @@ While developing a test, it is possible to start it with an interactive Ruby REP
 The REPL can be used to issue the same commands as in the test script. The test
 script itself can be run by calling method `test_script`. You can call method
 `breakpoint` from inside the test to open the REPL from any point of execution.
+
+### Host module compatibility
+
+The focused host checks evaluate actual modules and generated scripts without
+booting a VM:
+
+```sh
+env -u VPSADMINOS_CONFIG nix eval --impure --json --expr \
+  'import ./tests/host-nixpkgs-2611-eval.nix {}'
+env -u VPSADMINOS_CONFIG nix build --impure --no-link --expr \
+  '(import ./tests/host-nixpkgs-2611-eval.nix {includeSmoke=true;}).smoke'
+```
+
+The smoke check builds the initrd tools and hwdb database and checks the
+generated SSH/console fragments and upstream pre-switch scripts. It does not
+build a kernel or boot image.
+
+The existing `system/switch-to-configuration` VM case covers a rejected
+pre-switch check, scripted initrd SSH startup/cleanup, and nftables
+reload/stop/start. Run it through the ordinary runner when runtime validation
+is needed:
+
+```sh
+env -u VPSADMINOS_CONFIG ./test-runner.sh test --fresh --prebuild --jobs 1 \
+  system/switch-to-configuration
+```
 
 ### Explicit ZFS full suite
 

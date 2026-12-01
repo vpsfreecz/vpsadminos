@@ -10,6 +10,24 @@
 RUBY_EXTERN void rb_thread_stop_timer_thread(void);
 RUBY_EXTERN void rb_thread_start_timer_thread(void);
 
+#ifdef HAVE_RB_FORK_PID_NAMESPACE
+RUBY_EXTERN VALUE rb_fork_pid_namespace(void);
+
+/* Ruby owns the complete fork interval, including both pre-fork joins,
+ * namespace restoration, child hooks and block completion. */
+static VALUE osctl_lib_native_fork_pid_namespace(VALUE _self) {
+  return rb_fork_pid_namespace();
+}
+#endif
+
+#ifdef HAVE_RB_FORK_IN_PID_NAMESPACE
+RUBY_EXTERN VALUE rb_fork_in_pid_namespace(int fd);
+
+static VALUE osctl_lib_native_fork_in_pid_namespace(VALUE _self, VALUE vFd) {
+  return rb_fork_in_pid_namespace(NUM2INT(vFd));
+}
+#endif
+
 /**
  * @overload setns(fd, nstype)
  *   setns() system call
@@ -99,4 +117,10 @@ void Init_native() {
 
   rb_define_singleton_method(OsCtlLibNative, "setns", osctl_lib_native_setns, 2);
   rb_define_singleton_method(OsCtlLibNative, "unshare", osctl_lib_native_unshare, 1);
+#ifdef HAVE_RB_FORK_PID_NAMESPACE
+  rb_define_singleton_method(OsCtlLibNative, "fork_pid_namespace", osctl_lib_native_fork_pid_namespace, 0);
+#endif
+#ifdef HAVE_RB_FORK_IN_PID_NAMESPACE
+  rb_define_singleton_method(OsCtlLibNative, "fork_in_pid_namespace", osctl_lib_native_fork_in_pid_namespace, 1);
+#endif
 }

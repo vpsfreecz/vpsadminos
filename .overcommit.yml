@@ -13,6 +13,8 @@ PreCommit:
         xargs -0 -r nixfmt --check --
   RuboCop:
     enabled: true
+    required_executable: bundle
+    command: ['bundle', 'exec', 'rubocop']
   KernelEntryCorrectness:
     enabled: true
     required: true

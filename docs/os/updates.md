@@ -23,6 +23,23 @@ You can also build the tool from a checkout:
 make vpsadminos-rebuild
 ```
 
+## Checks before activation
+
+Before a `boot`, `test` or `switch` action, `switch-to-configuration` runs
+`system.preSwitchChecks` once. Each shell fragment receives the candidate
+system path and the action as its first two arguments. A failed check stops
+the action before bootloader installation, pool operations, service changes
+or activation.
+The disabled-channel check only prints advice and does not prevent a switch.
+
+`dry-activate` keeps its service and pool diagnostics but skips these checks,
+because operator-provided shell fragments can have side effects.
+
+The scripted initrd continues to support `boot.initrd.network.ssh` and early
+console setup with nixpkgs 26.11. Its authorization checks, configured host keys
+and post-mount SSH cleanup remain in effect. Updating the OS flake's primary
+input does not change a deployment configuration's channel.
+
 ## Running impermanent containers
 
 Older osctld versions can save the base dataset and a disabled temporary-dataset

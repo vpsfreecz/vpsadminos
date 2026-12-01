@@ -1,9 +1,11 @@
 self: super:
 let
   ruby_vpsadminos = super.ruby_3_4.overrideAttrs (oldAttrs: rec {
-    patches = oldAttrs.patches ++ [
-      ../packages/ruby/export-timer-functions.patch
-    ];
+    # Keep libosctl's timer controls for restricted namespace operations.
+    # Create and enter PID namespaces inside Ruby's fork lifecycle.
+    # Restore the parent before restarting threads or releasing the child.
+    # See ../packages/ruby/README.md.
+    patches = oldAttrs.patches ++ [ ../packages/ruby/namespace-support.patch ];
 
     # Workaround for these warning messages:
     #

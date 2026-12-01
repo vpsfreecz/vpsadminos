@@ -6,6 +6,86 @@ require 'libosctl/sys'
 RSpec.describe OsCtl::Lib::Sys do
   subject(:sys) { described_class.new }
 
+  describe '#fork_in_pid_namespace' do
+    it 'refuses a create-only Ruby without touching the caller IO' do
+      native = Module.new do
+        def self.fork_pid_namespace; end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File)
+      allow(io).to receive(:fileno).and_return(42)
+
+      expect(sys.fork_pid_namespace_supported?).to be(true)
+      expect(sys.fork_in_pid_namespace_supported?).to be(false)
+      expect { sys.fork_in_pid_namespace(io) }.to raise_error(NotImplementedError, /PID namespace entry/)
+      expect(io).not_to have_received(:fileno)
+    end
+
+    it 'passes the pinned FD and block without closing caller IO' do
+      native = Module.new do
+        def self.fork_in_pid_namespace(fd)
+          raise 'wrong fd' unless fd == 42
+
+          block_given? ? yield : 123
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File, fileno: 42)
+      allow(io).to receive(:close)
+
+      expect(sys.fork_in_pid_namespace_supported?).to be(true)
+      expect(sys.fork_pid_namespace_supported?).to be(false)
+      expect(sys.fork_in_pid_namespace(io)).to eq(123)
+      expect(sys.fork_in_pid_namespace(io) { :block_result }).to eq(:block_result)
+      expect(io).not_to have_received(:close)
+    end
+
+    it 'preserves native errors and caller descriptor ownership' do
+      native = Module.new do
+        def self.fork_in_pid_namespace(_fd)
+          raise Errno::EBADF
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File, fileno: 42)
+      allow(io).to receive(:close)
+      expect { sys.fork_in_pid_namespace(io) }.to raise_error(Errno::EBADF)
+      expect(io).not_to have_received(:close)
+    end
+  end
+
+  describe '#fork_pid_namespace' do
+    it 'keeps the operation unavailable without a matching Ruby entry' do
+      native = Module.new do
+        def self.unshare(_flags); end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+
+      expect(sys.fork_pid_namespace_supported?).to be(false)
+      expect { sys.fork_pid_namespace }.to raise_error(NotImplementedError, /PID namespace fork/)
+      expect(sys.unshare_ns(0)).to be_nil
+    end
+
+    it 'forwards the block and the parent or child result to the native operation' do
+      native = Module.new do
+        def self.fork_pid_namespace
+          block_given? ? yield : 123
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      block_calls = 0
+
+      expect(sys.fork_pid_namespace_supported?).to be(true)
+      expect(sys.fork_pid_namespace).to eq(123)
+      result = sys.fork_pid_namespace do
+        block_calls += 1
+        nil
+      end
+      expect(result).to be_nil
+      expect(block_calls).to eq(1)
+    end
+  end
+
   def invoke(method_name, positional_args, keyword_args)
     if keyword_args.empty?
       sys.public_send(method_name, *positional_args)
@@ -227,26 +307,44 @@ RSpec.describe OsCtl::Lib::Sys do
                   ['/newroot']
 
   it 'sets a namespace from a path and closes the file descriptor on success' do
-    io = instance_double(File, fileno: 5, close: nil)
+    original_open = File.method(:open)
+    io = nil
+    fd = nil
 
-    allow(File).to receive(:open).with('/proc/123/ns/mnt').and_return(io)
-    allow(OsCtl::Lib::Native).to receive(:setns).with(5, described_class::CLONE_NEWNS)
+    allow(File).to receive(:open).with('/proc/123/ns/mnt') do |&block|
+      original_open.call(File::NULL) do |file|
+        io = file
+        fd = file.fileno
+        block.call(file)
+      end
+    end
+    allow(OsCtl::Lib::Native).to receive(:setns)
 
     expect(sys.setns_path('/proc/123/ns/mnt', described_class::CLONE_NEWNS)).to be_nil
-    expect(io).to have_received(:close)
+    expect(OsCtl::Lib::Native).to have_received(:setns).with(fd, described_class::CLONE_NEWNS)
+    expect(io).to be_closed
   end
 
   it 'closes the namespace file descriptor even when setns fails' do
-    io = instance_double(File, fileno: 5, close: nil)
+    original_open = File.method(:open)
+    io = nil
+    fd = nil
 
-    allow(File).to receive(:open).with('/proc/123/ns/mnt').and_return(io)
-    allow(OsCtl::Lib::Native).to receive(:setns).with(5, 0).and_raise(Errno::EINVAL)
+    allow(File).to receive(:open).with('/proc/123/ns/mnt') do |&block|
+      original_open.call(File::NULL) do |file|
+        io = file
+        fd = file.fileno
+        block.call(file)
+      end
+    end
+    allow(OsCtl::Lib::Native).to receive(:setns).and_raise(Errno::EINVAL)
 
     expect do
       sys.setns_path('/proc/123/ns/mnt', 0)
     end.to raise_error(Errno::EINVAL)
 
-    expect(io).to have_received(:close)
+    expect(OsCtl::Lib::Native).to have_received(:setns).with(fd, 0)
+    expect(io).to be_closed
   end
 
   it 'delegates setns_io to Native.setns' do

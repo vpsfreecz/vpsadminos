@@ -40,6 +40,7 @@ module OsCtl::Lib
 
     module Int
       extend Fiddle::Importer
+
       dlload Fiddle.dlopen(nil)
 
       MNT_DETACH = 2
@@ -245,12 +246,8 @@ module OsCtl::Lib
     end
 
     def setns_path(path, nstype)
-      f = File.open(path)
-      Native.setns(f.fileno, nstype)
-
+      File.open(path) { |f| Native.setns(f.fileno, nstype) }
       nil
-    ensure
-      f.close if f
     end
 
     def setns_io(io, nstype)
@@ -261,6 +258,33 @@ module OsCtl::Lib
     def unshare_ns(type)
       Native.unshare(type)
       nil
+    end
+
+    def fork_pid_namespace_supported?
+      Native.respond_to?(:fork_pid_namespace)
+    end
+
+    # Like Process.fork, with the child entering a new PID namespace. Requires
+    # the matching vpsAdminOS Ruby; never emulate this with unshare then fork.
+    def fork_pid_namespace(&)
+      unless fork_pid_namespace_supported?
+        raise NotImplementedError, 'PID namespace fork requires the vpsAdminOS Ruby fork entry'
+      end
+
+      Native.fork_pid_namespace(&)
+    end
+
+    def fork_in_pid_namespace_supported?
+      Native.respond_to?(:fork_in_pid_namespace)
+    end
+
+    # The native entry duplicates io; the caller retains ownership of its IO.
+    def fork_in_pid_namespace(io, &)
+      unless fork_in_pid_namespace_supported?
+        raise NotImplementedError, 'PID namespace entry requires the vpsAdminOS Ruby fork entry'
+      end
+
+      Native.fork_in_pid_namespace(io.fileno, &)
     end
 
     def chroot(path)

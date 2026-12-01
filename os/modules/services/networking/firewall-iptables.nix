@@ -471,64 +471,72 @@ in
     };
   };
 
-  config = mkIf (cfg.enable && cfg.backend == "iptables") {
-    assertions = [
-      {
-        assertion = cfg.checkReversePath == false || kernelHasRPFilter;
-        message = "This kernel does not support rpfilter";
-      }
-    ]
-    ++ (map (rule: {
-      assertion = rule.ports != [ ] || rule.portRanges != [ ];
-      message = "networking.firewall.protectedRules entries must set ports or portRanges";
-    }) cfg.protectedRules);
+  config = mkMerge [
+    {
+      # Retain strict filtering from before nixpkgs 26.11, with the existing
+      # fallback for iptables kernels that do not provide the rpfilter match.
+      networking.firewall.checkReversePath = mkDefault (
+        if cfg.backend == "iptables" && !kernelHasRPFilter then false else "strict"
+      );
+    }
+    (mkIf (cfg.enable && cfg.backend == "iptables") {
+      assertions = [
+        {
+          assertion = cfg.checkReversePath == false || kernelHasRPFilter;
+          message = "This kernel does not support rpfilter";
+        }
+      ]
+      ++ (map (rule: {
+        assertion = rule.ports != [ ] || rule.portRanges != [ ];
+        message = "networking.firewall.protectedRules entries must set ports or portRanges";
+      }) cfg.protectedRules);
 
-    warnings = optional (!cfg.conntrack.enable && hasLegacyAllowedPorts) ''
-      networking.firewall.allowedTCPPorts/allowedUDPPorts are ignored when
-      networking.firewall.conntrack.enable is false; use
-      networking.firewall.protectedRules for source-restricted services.
-    '';
-
-    networking.firewall.checkReversePath = mkIf (!kernelHasRPFilter) (mkDefault false);
-    networking.firewall.logRefusedConnections = mkDefault false;
-
-    environment.systemPackages = [ pkgs.nixos-firewall-tool ];
-
-    boot.kernelModules = firewallKernelModules;
-
-    runit.services.firewall = {
-      path = [ cfg.package ] ++ cfg.extraPackages;
-
-      check = ''
-        set -e
-        iptables -w -C INPUT -j nixos-fw
-        ! iptables -w -C INPUT -j nixos-drop 2>/dev/null
-        ${optionalString config.networking.enableIPv6 ''
-          ip6tables -w -C INPUT -j nixos-fw
-          ! ip6tables -w -C INPUT -j nixos-drop 2>/dev/null
-        ''}
+      warnings = optional (!cfg.conntrack.enable && hasLegacyAllowedPorts) ''
+        networking.firewall.allowedTCPPorts/allowedUDPPorts are ignored when
+        networking.firewall.conntrack.enable is false; use
+        networking.firewall.protectedRules for source-restricted services.
       '';
 
-      run = ''
-        ensureServiceStarted eudev-trigger
-        waitForService kernel-modules 60 || exit 1
-        ${startScript} || exit 1
-        exec sleep inf
-      '';
+      networking.firewall.logRefusedConnections = mkDefault false;
 
-      control.usr1 = ''
-        source ./helpers
-        waitForService kernel-modules 60 || exit 1
-        exec ${reloadScript}
-      '';
+      environment.systemPackages = [ pkgs.nixos-firewall-tool ];
 
-      control.down = ''
-        ${stopScript}
-        exit 1 # always fail so that runsv kills the infinite sleep run above
-      '';
+      boot.kernelModules = firewallKernelModules;
 
-      onChange = "reload";
-      reloadMethod = "1";
-    };
-  };
+      runit.services.firewall = {
+        path = [ cfg.package ] ++ cfg.extraPackages;
+
+        check = ''
+          set -e
+          iptables -w -C INPUT -j nixos-fw
+          ! iptables -w -C INPUT -j nixos-drop 2>/dev/null
+          ${optionalString config.networking.enableIPv6 ''
+            ip6tables -w -C INPUT -j nixos-fw
+            ! ip6tables -w -C INPUT -j nixos-drop 2>/dev/null
+          ''}
+        '';
+
+        run = ''
+          ensureServiceStarted eudev-trigger
+          waitForService kernel-modules 60 || exit 1
+          ${startScript} || exit 1
+          exec sleep inf
+        '';
+
+        control.usr1 = ''
+          source ./helpers
+          waitForService kernel-modules 60 || exit 1
+          exec ${reloadScript}
+        '';
+
+        control.down = ''
+          ${stopScript}
+          exit 1 # always fail so that runsv kills the infinite sleep run above
+        '';
+
+        onChange = "reload";
+        reloadMethod = "1";
+      };
+    })
+  ];
 }

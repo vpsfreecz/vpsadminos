@@ -9,6 +9,7 @@
   (nixpkgsPath + "/nixos/modules/system/etc/etc.nix")
   (nixpkgsPath + "/nixos/modules/system/etc/etc-activation.nix")
   (nixpkgsPath + "/nixos/modules/system/activation/activation-script.nix")
+  (nixpkgsPath + "/nixos/modules/system/activation/pre-switch-check.nix")
   (nixpkgsPath + "/nixos/modules/system/boot/modprobe.nix")
   (nixpkgsPath + "/nixos/modules/system/boot/loader/efi.nix")
   (nixpkgsPath + "/nixos/modules/system/boot/loader/generations-dir/generations-dir.nix")
@@ -46,7 +47,7 @@
   (nixpkgsPath + "/nixos/modules/services/networking/nftables.nix")
   (nixpkgsPath + "/nixos/modules/services/networking/ssh/sshd.nix")
   (nixpkgsPath + "/nixos/modules/services/system/nix-daemon.nix")
-  (nixpkgsPath + "/nixos/modules/system/boot/kernel.nix")
+  ./system/boot/kernel.nix
   (nixpkgsPath + "/nixos/modules/misc/assertions.nix")
   (nixpkgsPath + "/nixos/modules/misc/lib.nix")
   (nixpkgsPath + "/nixos/modules/config/nix.nix")
