@@ -50,6 +50,28 @@ let
   nixpkgsRevision = if nixpkgs ? rev then nixpkgs.rev else null;
   nixpkgsRevisionFor =
     pkgs: if toString pkgs.path == toString nixpkgs.outPath then nixpkgsRevision else null;
+  livepatchPackageSourceFor =
+    effectivePkgs:
+    let
+      system = effectivePkgs.stdenv.hostPlatform.system or null;
+      normalCompiler =
+        if system == null then null else nixpkgs.legacyPackages.${system}.stdenv.cc or null;
+    in
+    if
+      !(effectivePkgs ? path)
+      || toString effectivePkgs.path != toString nixpkgs.outPath
+      || !(nixpkgs ? rev && nixpkgs ? narHash)
+      || normalCompiler == null
+    then
+      null
+    else
+      {
+        revision = nixpkgs.rev;
+        narHash = nixpkgs.narHash;
+        sourcePath = nixpkgs.outPath;
+        actualPath = effectivePkgs.path;
+        inherit normalCompiler;
+      };
   sourceVersionModule = import (root + "/os/lib/source-version.nix") { source = self; };
   containerOutputs = import (root + "/nix/flake/containers.nix") {
     inherit
@@ -190,7 +212,10 @@ let
           flakeVersionInfoModule
           sourceVersionModule
         ];
-        extraArgs = specialArgs;
+        extraArgs = {
+          inherit livepatchPackageSourceFor;
+        }
+        // specialArgs;
         inherit (inputs) netlinkrb ruby-lxc;
       }
       // nixpkgs.lib.optionalAttrs (configuration != null) { inherit configuration; }
@@ -235,6 +260,7 @@ let
             inherit kernel zfsBuiltinPkg;
             inherit kernelVersion;
             toolchain = kernel.stdenv.cc;
+            packageSource = livepatchPackageSourceFor pkgs;
           };
           selected = builtins.filter (unit: unit.batch.kernelVersion == kernelVersion) planCatalog;
           producerAttrs = builtins.listToAttrs (
@@ -252,6 +278,7 @@ let
           catalog = planCatalog;
           inherit producerAttrs system;
           target = configured.kernelTarget;
+          inherit (configured) expectationContext;
           plan = true;
           sourceRevision = if vpsadminosGithubRev == null then "unversioned" else vpsadminosGithubRev;
         };

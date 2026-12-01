@@ -1,5 +1,63 @@
 { batchLib }:
 
+let
+  selectExpected =
+    originalExpected: args:
+    if (import ../../../6.12.113-current-target.nix) args then
+      originalExpected
+      // {
+        functions = originalExpected.functions ++ [
+          {
+            object = "vmlinux";
+            symbol = "tca_action_gd";
+            sympos = 1;
+          }
+          {
+            object = "vmlinux";
+            symbol = "tcf_action_add";
+            sympos = 1;
+          }
+        ];
+        imports =
+          builtins.filter (
+            name:
+            !(builtins.elem name [
+              ".klp.sym.libceph.ceph_monc_blocklist_add,0"
+              ".klp.sym.libceph.mon_dispatch.cold,1"
+              ".klp.sym.vmlinux.init_reg_state,1"
+              ".klp.sym.vmlinux.is_path_reachable,0"
+              ".klp.sym.vmlinux.mark_reg_not_init,1"
+              ".klp.sym.vmlinux.pop_stack,1"
+              ".klp.sym.vmlinux.states_equal,1"
+            ])
+          ) originalExpected.imports
+          ++ [
+            ".klp.sym.ceph.ceph_update_snap_trace.cold,1"
+            ".klp.sym.libceph.ceph_msg_dump,0"
+            ".klp.sym.vmlinux.__msg.0,13"
+            ".klp.sym.vmlinux.__msg.1,14"
+            ".klp.sym.vmlinux.__msg.10,10"
+            ".klp.sym.vmlinux.__msg.11,10"
+            ".klp.sym.vmlinux.__msg.2,11"
+            ".klp.sym.vmlinux.__msg.3,13"
+            ".klp.sym.vmlinux.__msg.4,11"
+            ".klp.sym.vmlinux.__msg.5,11"
+            ".klp.sym.vmlinux.__skb_pull.part.0,13"
+            ".klp.sym.vmlinux.init_reg_state.constprop.0,1"
+            ".klp.sym.vmlinux.reset_idmap_scratch,1"
+            ".klp.sym.vmlinux.rtnetlink_send,0"
+            ".klp.sym.vmlinux.states_equal.part.0,1"
+            ".klp.sym.vmlinux.tc_lookup_action,1"
+            ".klp.sym.vmlinux.tca_action_flush,1"
+            ".klp.sym.vmlinux.tca_get_fill.constprop.0,1"
+            ".klp.sym.vmlinux.tcf_action_fill_size,1"
+            ".klp.sym.vmlinux.tcf_action_init,0"
+            ".klp.sym.vmlinux.tcf_action_policy,1"
+          ];
+      }
+    else
+      originalExpected;
+in
 {
   batch = {
     release = "6.12.113.2";
@@ -26,7 +84,7 @@
         "net/sctp/sctp.ko"
         "net/sunrpc/auth_gss/auth_rpcgss.ko"
       ];
-      expected = {
+      expected = selectExpected {
         callbacks = [ ];
         functions = [
           {

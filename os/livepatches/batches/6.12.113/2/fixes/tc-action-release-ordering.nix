@@ -12,17 +12,36 @@
   };
   cves = [ "CVE-2026-99167" ];
   prerequisites = [ ];
-  functions = [
-    {
-      object = "vmlinux";
-      symbol = "__tcf_action_put";
-      sympos = 1;
-    }
-    {
-      object = "vmlinux";
-      symbol = "tcf_idrinfo_destroy";
-      sympos = 0;
-    }
-  ];
+  functions =
+    args:
+    [
+      {
+        object = "vmlinux";
+        symbol = "__tcf_action_put";
+        sympos = 1;
+      }
+      {
+        object = "vmlinux";
+        symbol = "tcf_idrinfo_destroy";
+        sympos = 0;
+      }
+    ]
+    ++ (
+      if (import ../../../../6.12.113-current-target.nix) args then
+        [
+          {
+            object = "vmlinux";
+            symbol = "tca_action_gd";
+            sympos = 1;
+          }
+          {
+            object = "vmlinux";
+            symbol = "tcf_action_add";
+            sympos = 1;
+          }
+        ]
+      else
+        [ ]
+    );
   oracleIds = [ "tc-action-lifecycle-operation-safety" ];
 }

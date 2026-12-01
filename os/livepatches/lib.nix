@@ -236,6 +236,7 @@ let
       kernelVersion,
       toolchain,
       zfsBuiltinPkg,
+      packageSource ? null,
     }:
     let
       context = "configured kernel target";
@@ -318,6 +319,40 @@ let
           vermagic
           ;
       };
+      sourcePreparation = {
+        patches = kernel.patches or [ ];
+        prePatch = kernel.prePatch or "";
+        postPatch = kernel.postPatch or "";
+        patchFlags = kernel.patchFlags or [ "-p1" ];
+      };
+      validatedPackageSource =
+        if
+          builtins.isAttrs packageSource
+          && all (name: builtins.hasAttr name packageSource) [
+            "revision"
+            "narHash"
+            "sourcePath"
+            "actualPath"
+            "normalCompiler"
+          ]
+          && isNonEmptyString packageSource.revision
+          && isNonEmptyString packageSource.narHash
+          && packageSource.sourcePath != null
+          && packageSource.actualPath != null
+          && packageSource.normalCompiler != null
+          && (builtins.isString packageSource.sourcePath || builtins.isPath packageSource.sourcePath)
+          && (builtins.isString packageSource.actualPath || builtins.isPath packageSource.actualPath)
+          && toString packageSource.sourcePath != ""
+          && toString packageSource.actualPath != ""
+          && toString packageSource.actualPath == toString packageSource.sourcePath
+        then
+          packageSource
+        else
+          null;
+      expectationContext = {
+        packageSource = validatedPackageSource;
+        inherit kernel toolchain zfsBuiltinPkg;
+      };
       targetBuild = {
         modDirVersion = kernel.modDirVersion;
         source = kernel.src;
@@ -331,6 +366,7 @@ let
           toolchain
           vermagic
           zfsBuiltinPkg
+          sourcePreparation
           ;
       };
     in
@@ -348,6 +384,33 @@ let
         (require context (
           kernel ? src && kernel ? dev && kernel ? configfile
         ) "kernel package is missing source, dev or configfile inputs")
+        (require context (
+          !lib.isDerivation kernel || (kernel ? patches && kernel ? prePatch && kernel ? postPatch)
+        ) "kernel package is missing effective source preparation")
+        (require context (
+          lib.all (name: (kernel.${name} or "") == "") [
+            "unpackPhase"
+            "preUnpack"
+            "postUnpack"
+            "patchPhase"
+          ]
+          && (kernel.prePatchHooks or [ ]) == [ ]
+          && (kernel.postPatchHooks or [ ]) == [ ]
+          && !(kernel.dontUnpack or false)
+          && !(kernel.dontPatch or false)
+        ) "custom kernel unpack/patch phases or hook arrays are unsupported")
+        (require context (
+          builtins.isList sourcePreparation.patches
+          && builtins.isString sourcePreparation.prePatch
+          && builtins.isString sourcePreparation.postPatch
+          && (
+            builtins.isString sourcePreparation.patchFlags
+            || (
+              builtins.isList sourcePreparation.patchFlags
+              && lib.all builtins.isString sourcePreparation.patchFlags
+            )
+          )
+        ) "kernel source preparation has invalid patches, hooks or patchFlags")
         (require context (
           kernel ? stdenv && kernel.stdenv ? hostPlatform
         ) "kernel package is missing host platform metadata")
@@ -370,7 +433,7 @@ let
         ) "forced module signatures are unsupported without an exact signing contract")
       ]
       {
-        inherit kernelTarget targetBuild;
+        inherit kernelTarget targetBuild expectationContext;
       };
 
   normalizeBuilder =
@@ -740,6 +803,7 @@ let
       descriptor,
       predecessors ? [ ],
       target,
+      expectationContext ? null,
     }:
     let
       context = "release ${descriptor.release or "<unknown>"}";
@@ -823,7 +887,23 @@ let
         sha256 = unameFrameworkSha256;
       };
 
-      expected = descriptor.build.expected;
+      expected =
+        let
+          authored = descriptor.build.expected;
+          resolved =
+            if builtins.isFunction authored then
+              authored {
+                target = normalizedTarget;
+                context = expectationContext;
+              }
+            else
+              authored;
+        in
+        checked [
+          (require "${context}.build.expected" (builtins.isAttrs resolved)
+            "value must resolve to an attribute set"
+          )
+        ] resolved;
       expectedFunctions = normalizeFunctionList "${context}.build.expected.functions" expected.functions;
       expectedFunctionKeys = map functionKey expectedFunctions;
       expectedImports = normalizeStringList "${context}.build.expected.imports" expected.imports;
@@ -858,7 +938,16 @@ let
         index: fix:
         let
           fixContext = "${context}.fixes[${toString index}]";
-          functions = normalizeFunctionList "${fixContext}.functions" fix.functions;
+          authoredFunctions = fix.functions;
+          selectedFunctions =
+            if builtins.isFunction authoredFunctions then
+              authoredFunctions {
+                target = normalizedTarget;
+                context = expectationContext;
+              }
+            else
+              authoredFunctions;
+          functions = normalizeFunctionList "${fixContext}.functions" selectedFunctions;
           provenance = fix.provenance;
         in
         checked
@@ -1272,6 +1361,7 @@ let
       builder,
       descriptors,
       target,
+      expectationContext ? null,
     }:
     let
       sortedDescriptors = sort (left: right: releaseLessThan left.release right.release) descriptors;
@@ -1287,7 +1377,12 @@ let
           normalized
           ++ [
             (normalizeBatch {
-              inherit builder descriptor target;
+              inherit
+                builder
+                descriptor
+                target
+                expectationContext
+                ;
               predecessors = normalized;
             })
           ]
@@ -1489,11 +1584,12 @@ let
       builder,
       catalog,
       target,
+      expectationContext ? null,
     }:
     let
       selectedUnits = filter (unit: unit.batch.kernelVersion == target.kernelVersion) catalog;
       normalized = normalizeBatches {
-        inherit builder target;
+        inherit builder target expectationContext;
         descriptors = map (unit: unit.batch) selectedUnits;
       };
     in
@@ -1501,6 +1597,11 @@ let
       index: unit:
       let
         batch = builtins.elemAt normalized index;
+        declaration =
+          unit.compatibility or {
+            schemaVersion = 1;
+            variants = [ ];
+          };
       in
       {
         inherit batch;
@@ -1508,10 +1609,7 @@ let
         compatibility = normalizeCompatibility {
           inherit batch;
           declaration =
-            unit.compatibility or {
-              schemaVersion = 1;
-              variants = [ ];
-            };
+            if builtins.isFunction declaration then declaration { inherit batch; } else declaration;
         };
       }
     ) selectedUnits;

@@ -226,6 +226,7 @@ in
   builder,
   catalog ? import ./batches/default.nix { inherit lib; },
   target,
+  expectationContext ? null,
   normalizedReleases ? null,
   plan ? false,
   producerAttrs ? { },
@@ -236,7 +237,12 @@ let
   releases =
     if normalizedReleases == null then
       livepatchLib.normalizeCatalog {
-        inherit builder catalog target;
+        inherit
+          builder
+          catalog
+          target
+          expectationContext
+          ;
       }
     else
       normalizedReleases;

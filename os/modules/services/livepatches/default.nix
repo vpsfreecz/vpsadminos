@@ -57,6 +57,7 @@ let
         inherit kernel zfsBuiltinPkg;
         kernelVersion = config.boot.kernelVersion;
         toolchain = kernel.stdenv.cc;
+        packageSource = (specialArgs.livepatchPackageSourceFor or (_: null)) pkgs;
       };
   normalizedGenericCatalog =
     if configuredTarget == null then
@@ -66,6 +67,7 @@ let
         builder = genericBuilder;
         catalog = selectedCatalog;
         target = configuredTarget.kernelTarget;
+        inherit (configuredTarget) expectationContext;
       };
   livepatchModule =
     if livepatchTest == null then

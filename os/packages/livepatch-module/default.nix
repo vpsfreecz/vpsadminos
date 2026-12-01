@@ -96,6 +96,57 @@ let
   toolchainPrefix = optionalString (
     (targetBuild.toolchain or null) != null
   ) "PATH=\"${targetBuild.toolchain}/bin:$PATH\" ";
+  preparation = targetBuild.sourcePreparation;
+  preparationFlags =
+    if builtins.isList preparation.patchFlags then
+      "patchFlags=( ${concatStringsSep " " (map escapeShellArg preparation.patchFlags)} )"
+    else
+      "patchFlags=${escapeShellArg preparation.patchFlags}";
+  # Shared with the focused source-only check; this stops before dev overlays.
+  prepareKernelSource = ''
+    dirs_before=""
+    for entry in *; do
+      if [ -d "$entry" ]; then
+        dirs_before="$dirs_before $entry "
+      fi
+    done
+
+    tar xf ${targetBuild.source}
+    source_root=""
+    for entry in *; do
+      if [ -d "$entry" ]; then
+        case "$dirs_before" in
+          *\ "$entry"\ *) ;;
+          *)
+            if [ -n "$source_root" ]; then
+              echo "kernel source archive produced multiple directories" >&2
+              exit 1
+            fi
+            source_root="$entry"
+            ;;
+        esac
+      fi
+    done
+    if [ -z "$source_root" ]; then
+      echo "kernel source archive produced no directory" >&2
+      exit 1
+    fi
+
+    mv "$source_root" src
+    export KERNEL_SRCDIR="$PWD/src"
+    chmod -R u+w src
+    # Reproduce the configured kernel's complete source patch phase. Its dev
+    # output contains only a pruned tree, not the full prepared source.
+    (
+      cd "$KERNEL_SRCDIR"
+      sourceRoot="$PWD"
+      patches=( ${concatStringsSep " " (map escapeShellArg preparation.patches)} )
+      ${preparationFlags}
+      prePatch=${escapeShellArg preparation.prePatch}
+      postPatch=${escapeShellArg preparation.postPatch}
+      patchPhase
+    )
+  '';
 in
 
 assert batch.mode == "additive";
@@ -175,50 +226,13 @@ stdenv.mkDerivation {
     chmod -R u+w kpatch-build
     kpb="$PWD/kpatch-build"
 
-    dirs_before=""
-    for entry in *; do
-      if [ -d "$entry" ]; then
-        dirs_before="$dirs_before $entry "
-      fi
-    done
-
-    tar xf ${targetBuild.source}
-    source_root=""
-    for entry in *; do
-      if [ -d "$entry" ]; then
-        case "$dirs_before" in
-          *\ "$entry"\ *) ;;
-          *)
-            if [ -n "$source_root" ]; then
-              echo "kernel source archive produced multiple directories" >&2
-              exit 1
-            fi
-            source_root="$entry"
-            ;;
-        esac
-      fi
-    done
-    if [ -z "$source_root" ]; then
-      echo "kernel source archive produced no directory" >&2
-      exit 1
-    fi
-
-    mv "$source_root" src
-    export KERNEL_SRCDIR="$PWD/src"
-    chmod -R u+w src
+    ${prepareKernelSource}
     cp -r ${targetBuild.dev}/. src/
     cp ${escapeShellArg moduleSymversInput} src/Module.symvers
     cp ${escapeShellArg moduleLdsInput} src/scripts/module.lds
     chmod -R u+w src
     ln -snf ${targetBuild.configFile} src/.config
     patchShebangs src/scripts > /dev/null
-  ''
-  + optionalString ((targetBuild.zfsBuiltinPkg or null) != null) ''
-    cp -r ${targetBuild.zfsBuiltinPkg} zfsBuiltin
-    chmod -R u+w zfsBuiltin
-    ( cd zfsBuiltin && ./copy-builtin ../src )
-  ''
-  + ''
     cp ${generatedHeaderFile} src/include/linux/vpsadminos-livepatch-build.h
 
     chmod -R u+w .
@@ -330,7 +344,7 @@ stdenv.mkDerivation {
   '';
 
   passthru = {
-    inherit batch;
+    inherit batch prepareKernelSource;
     kernelTarget = batch.kernelTarget;
     manifest = batch.manifest;
     targetIdentity = targetBuild.identity;
