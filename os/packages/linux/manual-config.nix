@@ -42,6 +42,13 @@ in
   lib,
   # Allow overriding stdenv on each buildLinux call
   stdenv,
+  target ?
+    stdenv.hostPlatform.linux-kernel.target or (
+      if stdenv.hostPlatform.isx86 then
+        "bzImage"
+      else
+        throw "Set the kernel target explicitly on this platform"
+    ),
   # The kernel version
   version,
   # The version of the kernel module directory
@@ -103,9 +110,7 @@ let
   commonMakeFlags = [
     "O=$(buildRoot)"
   ]
-  ++ lib.optionals (
-    stdenv.hostPlatform.linux-kernel ? makeFlags
-  ) stdenv.hostPlatform.linux-kernel.makeFlags;
+  ++ (stdenv.hostPlatform.linux-kernel.makeFlags or [ ]);
 
   drvAttrs =
     config_: kernelConf: kernelPatches: configfile:
@@ -146,6 +151,8 @@ let
     })
     // {
       passthru = {
+        buildDTBs = kernelConf.DTB or false;
+        inherit target;
         inherit
           version
           modDirVersion
@@ -419,7 +426,9 @@ assert (lib.versionAtLeast version "4.14" && lib.versionOlder version "5.8") -> 
 assert lib.versionAtLeast version "5.8" -> elfutils != null;
 
 stdenv.mkDerivation (
-  (drvAttrs config stdenv.hostPlatform.linux-kernel kernelPatches configfile)
+  (drvAttrs config (
+    (stdenv.hostPlatform.linux-kernel or { }) // { inherit target; }
+  ) kernelPatches configfile)
   // {
     pname = "linux";
     inherit version;
@@ -442,7 +451,7 @@ stdenv.mkDerivation (
       zlib
       pahole
     ]
-    ++ optional (stdenv.hostPlatform.linux-kernel.target == "uImage") buildPackages.ubootTools
+    ++ optional (target == "uImage") buildPackages.ubootTools
     ++ optional (lib.versionAtLeast version "4.14" && lib.versionOlder version "5.8") libelf
     # Removed util-linuxMinimal since it should not be a dependency.
     ++ optionals (lib.versionAtLeast version "4.16") [

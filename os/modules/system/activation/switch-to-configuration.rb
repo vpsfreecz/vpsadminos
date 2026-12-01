@@ -26,6 +26,8 @@ class Configuration
   end
 
   def dry_run
+    # Arbitrary operator checks may mutate state; do not execute them in dry mode.
+    puts 'pre-switch checks are skipped during dry activation'
     puts 'probing runit services...'
     services = Services.new(**opts)
 
@@ -64,6 +66,40 @@ class Configuration
   end
 
   def boot
+    pre_switch_checks('boot')
+    install_bootloader
+  end
+
+  def switch
+    pre_switch_checks('switch')
+    install_bootloader
+    activate_configuration
+  end
+
+  def test
+    pre_switch_checks('test')
+    activate_configuration
+  end
+
+  def activate
+    return if opts[:dry_run]
+
+    system(File.join(OUT, 'activate'))
+  end
+
+  protected
+
+  attr_reader :opts
+
+  def pre_switch_checks(action)
+    script = File.join(OUT, 'pre-switch-checks')
+    return unless File.exist?(script) || File.symlink?(script)
+
+    puts 'running pre-switch checks...'
+    system(script, OUT, action) || (raise 'pre-switch checks failed, cannot proceed')
+  end
+
+  def install_bootloader
     if INSTALL_BOOTLOADER == 'none'
       puts 'no bootloader active'
       return
@@ -72,12 +108,7 @@ class Configuration
     system(INSTALL_BOOTLOADER, OUT) || (raise 'unable to install boot loader')
   end
 
-  def switch
-    boot
-    test
-  end
-
-  def test
+  def activate_configuration
     puts 'probing runit services...'
     services = Services.new(**opts)
 
@@ -113,16 +144,6 @@ class Configuration
 
     activate_osctl(services)
   end
-
-  def activate
-    return if opts[:dry_run]
-
-    system(File.join(OUT, 'activate'))
-  end
-
-  protected
-
-  attr_reader :opts
 
   def osctld_start_config(services)
     return unless services.restart.detect { |s| s.name == 'osctld' && !s.skip? }

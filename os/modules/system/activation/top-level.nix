@@ -37,6 +37,10 @@ let
       chmod u+x $out/activate $out/dry-activate
       unset activationScript dryActivationScript
 
+      ${optionalString (config.system.preSwitchChecks != { }) ''
+        ln -s ${config.system.preSwitchChecksScript} $out/pre-switch-checks
+      ''}
+
       mkdir $out/bin
       substituteAll ${./switch-to-configuration.rb} $out/bin/switch-to-configuration
       chmod +x $out/bin/switch-to-configuration
@@ -122,8 +126,8 @@ in
 
     system.boot.loader.kernelFile = mkOption {
       internal = true;
-      default = pkgs.stdenv.hostPlatform.linux-kernel.target;
-      defaultText = literalExpression "pkgs.stdenv.hostPlatform.linux-kernel.target";
+      default = config.boot.kernelPackage.target;
+      defaultText = literalExpression "config.boot.kernelPackage.target";
       type = types.str;
       description = lib.mdDoc ''
         Name of the kernel file to be passed to the bootloader.
