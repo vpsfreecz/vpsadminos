@@ -202,6 +202,19 @@ build evidence. Treat `livepatch-evidence/build.log` as a per-realization audit
 record. Its raw bytes are not cross-run identity and must not be compared with
 an earlier tracked hash.
 
+`build.expected` accepts an attribute set or a pure function of
+`{ target, context }`. The normalizer calls the function once, validates the
+selected closure and includes it in producer identity before deriving lineage
+and module names. Production and qualification planning use the same configured
+target context. Package-source provenance must match the final package set.
+Callers without that binding retain the batch's original expectation.
+
+Each target-dependent expectation selects one exact closure. The inspector
+compares the full closure exactly, including its import set. Changing an
+expectation creates a new realization of the authored release, which requires
+fresh artifact inspection and qualification. Earlier qualification applies only
+to its captured realization.
+
 ## Backport selection and livepatch safety
 
 When the task is to discover and select security fixes from a stable release

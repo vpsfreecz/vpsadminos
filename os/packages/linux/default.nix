@@ -3,6 +3,7 @@
   lib,
   callPackage,
   buildPackages,
+  stdenv,
   fetchurl,
   perl,
   buildLinux,
@@ -53,7 +54,21 @@ callPackage ./generic.nix (rec {
   kernelPatches = [
     pkgs.kernelPatches.bridge_stp_helper
   ]
-  ++ ((import ./kernel-specific.nix { inherit lib; }).${kernelVersion}.kernelPatches or [ ]);
+  ++ ((import ./kernel-specific.nix { inherit lib; }).${kernelVersion}.kernelPatches or [ ])
+  # GCC 16 removed the cast helpers used by these inspected 6.12 sources.
+  # Recheck the upstream header before extending this bound for a new import.
+  ++
+    optional
+      (
+        versions.majorMinor kernelVersion == "6.12"
+        && versionAtLeast "6.12.120" kernelVersion
+        && stdenv.cc.isGNU
+        && versionAtLeast stdenv.cc.version "16"
+      )
+      {
+        name = "gcc-16-plugin-const-casts";
+        patch = ./gcc-16-plugin-const-casts.patch;
+      };
 
   inherit structuredExtraConfig postConfigPatches;
 

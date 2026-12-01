@@ -1,0 +1,10 @@
+--- a/preparation.c
++++ b/preparation.c
+@@ -1 +1 @@
+-raw
++patched
+--- a/builtin-order
++++ b/builtin-order
+@@ -1 +1 @@
+-before-patch
++patched-builtin
