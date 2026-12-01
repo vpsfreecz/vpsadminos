@@ -27,6 +27,7 @@ in
     rev = "b6018f87da91d19d0ab4cf979885689b469cdd41";
     narHash = "sha256-twXPFqFsrrY5r28Zh7Homgcp2gUMBgQ6WDS98Q/3xFI=";
   };
-  "26.05" = vpsadminos.inputs.nixpkgs;
+  "26.05" = (import ../../os/lib/nixos-container/stable/historical-nixpkgs.nix)."26.05".input;
+  "26.11" = vpsadminos.inputs.nixpkgs;
   unstable = vpsadminos.inputs.nixpkgsUnstable;
 }

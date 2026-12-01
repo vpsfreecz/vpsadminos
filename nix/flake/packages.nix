@@ -1,9 +1,8 @@
 {
   ciKernelOutputName,
   forAllSystems,
-  homeManagerNode,
+  flakeLock,
   impermanence,
-  impermanenceNixpkgsNode,
   impermanenceNode,
   kernelCacheToplevelModule,
   kernelVersions,
@@ -84,12 +83,9 @@
           specialArgs = {
             inherit
               impermanenceNode
-              impermanenceNixpkgsNode
-              homeManagerNode
+              flakeLock
               impermanence
               nixpkgsNode
-              stableNixpkgsNode
-              unstableNixpkgsNode
               vpsadminosGithubRev
               ;
           };
@@ -105,6 +101,37 @@
         nixpkgsInput = nixpkgs;
         nixpkgsNode = stableNixpkgsNode;
       };
+      numberedTemplates =
+        nixpkgs.lib.concatMapAttrs
+          (
+            release:
+            { input, node }:
+            let
+              make =
+                module:
+                mkNixosTemplate {
+                  inherit module;
+                  nixpkgsInput = input;
+                  nixpkgsNode = node;
+                };
+              plain = make (root + "/os/lib/nixos-container/stable/minimal.nix");
+              impermanent = make (root + "/os/lib/nixos-container/stable/impermanence.nix");
+              suffix = nixpkgs.lib.replaceStrings [ "." ] [ "_" ] release;
+            in
+            {
+              "template-${suffix}" = plain.config.system.build.tarball;
+              "template-impermanence-${suffix}" = impermanent.config.system.build.impermanenceTarball;
+            }
+          )
+          (
+            (import (root + "/os/lib/nixos-container/stable/historical-nixpkgs.nix"))
+            // {
+              "26.11" = {
+                input = nixpkgs;
+                node = stableNixpkgsNode;
+              };
+            }
+          );
       templateUnstableSystem = mkNixosTemplate {
         module = (root + "/os/lib/nixos-container/unstable/minimal.nix");
         nixpkgsInput = nixpkgsUnstable;
@@ -141,6 +168,7 @@
           pkgs = pkgsWithOverlays;
         };
       }
+      // numberedTemplates
       // ciKernelToplevelPackages
       // (mkLivepatchContext system).packages
     )

@@ -36,7 +36,7 @@ does not require changing stateVersion. The vpsAdminOS flake's own nixpkgs input
 also does not determine which guest module is selected.
 
 The release map contains `22.11`, `23.05`, `23.11`, `24.05`,
-`24.11`, `25.05`, `25.11` and `26.05`. These modules remain available for
+`24.11`, `25.05`, `25.11`, `26.05` and `26.11`. These modules remain available for
 compatibility; their availability does not imply upstream security support.
 You can select a release explicitly with a literal key:
 
@@ -82,6 +82,23 @@ impermanence variants use the same choice. First boot copies configuration files
 only when they are absent, so an image update does not rewrite an existing
 guest configuration.
 
+The primary nixpkgs input follows `release-26.11`. The `template` and
+`template-stable` build outputs use this input, as do `template-impermanence`
+and `template-impermanence-stable`. Numbered outputs keep each guest release
+separate: `template-25_11`, `template-26_05` and `template-26_11`, with matching
+`template-impermanence-<release>` outputs. Each numbered image script builds
+its matching output. Unstable templates use their independently locked input.
+
+The generated lock records the selected guest nixpkgs separately from the
+vpsAdminOS source input graph. Retained 25.11 and 26.05 guests keep their own
+pins when the host input advances. The embedded vpsAdminOS graph includes all
+source dependencies, including nonflake inputs and transitive follows paths.
+Keep the generated lockfile to reproduce that combination.
+
+The image repository's `latest` and `stable` tags remain on 26.05 for both
+variants. Adding 26.11 build outputs does not promote those tags. Promotion
+requires the official release and successful builds of both templates.
+
 The grouped exports and release-aware selectors require a vpsAdminOS revision
 that provides this interface. Earlier revisions accept `containerStable` but
 use their latest-stable module. Keep the generated lockfile, or lock an
@@ -120,7 +137,7 @@ NixOS release upgrade retains that release's normal rollback constraints.
 
 ## Persistent allocation state
 
-The 25.11, 26.05, latest stable and unstable compatibility modules establish
+The 25.11, 26.05, 26.11, latest stable and unstable compatibility modules establish
 early mounts covering `/var/lib/nixos` or `/var/log` before legacy user
 allocation. This includes persistence of `/var` or `/var/lib` and mounts
 declared through `fileSystems`, as well as impermanence directory binds. The

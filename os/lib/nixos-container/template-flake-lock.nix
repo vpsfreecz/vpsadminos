@@ -2,80 +2,44 @@
   lib,
   pkgs,
   nixpkgsNode,
-  stableNixpkgsNode,
-  unstableNixpkgsNode,
+  flakeLock,
   vpsadminosGithubRev ? null,
   includeImpermanence ? false,
-  impermanenceNode,
-  impermanenceNixpkgsNode,
-  homeManagerNode,
 }:
 if vpsadminosGithubRev == null then
   null
 else
   let
-    homeManagerInputs =
-      if includeImpermanence then
-        homeManagerNode.inputs
-      else
-        homeManagerNode.inputs
-        // {
-          # Non-impermanence templates do not expose impermanence as a root input,
-          # so this follow path has to go through the vpsadminos input graph.
-          nixpkgs = [
-            "vpsadminos"
-            "impermanence"
-            "nixpkgs"
-          ];
+    sourceRoot = flakeLock.nodes.${flakeLock.root};
+    nodeName = name: if name == flakeLock.root then "vpsadminos" else "vpsadminos-${name}";
+    # Follows paths are relative to the source root, now embedded as vpsadminos.
+    inputEdge = input: if builtins.isList input then [ "vpsadminos" ] ++ input else nodeName input;
+    sourceNodes = lib.mapAttrs' (name: node: {
+      name = nodeName name;
+      value =
+        node
+        // lib.optionalAttrs (node ? inputs) {
+          inputs = lib.mapAttrs (_: inputEdge) node.inputs;
         };
-
-    rootInputs =
-      lib.optionalAttrs includeImpermanence {
-        impermanence = "impermanence";
-      }
-      // {
-        nixpkgs = "nixpkgs";
-        vpsadminos = "vpsadminos";
-      };
+    }) (builtins.removeAttrs flakeLock.nodes [ flakeLock.root ]);
   in
   pkgs.writeText "flake.lock" (
     builtins.toJSON {
-      version = 7;
+      version = flakeLock.version;
       root = "root";
-      nodes = {
-        root = {
-          inputs = rootInputs;
+      nodes = sourceNodes // {
+        root.inputs = {
+          nixpkgs = "nixpkgs";
+          vpsadminos = "vpsadminos";
+        }
+        // lib.optionalAttrs includeImpermanence {
+          impermanence = inputEdge sourceRoot.inputs.impermanence;
         };
         nixpkgs = {
           inherit (nixpkgsNode) locked original;
         };
-        vpsadminos-nixpkgs = {
-          inherit (stableNixpkgsNode) locked original;
-        };
-        vpsadminos-nixpkgs-unstable = {
-          inherit (unstableNixpkgsNode) locked original;
-        };
-        impermanence-nixpkgs = {
-          inherit (impermanenceNixpkgsNode) locked original;
-        };
-        impermanence = {
-          locked = impermanenceNode.locked;
-          original = impermanenceNode.original;
-          inputs = {
-            home-manager = "home-manager";
-            nixpkgs = "impermanence-nixpkgs";
-          };
-        };
-        home-manager = {
-          inherit (homeManagerNode) locked original;
-          inputs = homeManagerInputs;
-        };
         vpsadminos = {
-          inputs = {
-            impermanence = "impermanence";
-            nixpkgs = "vpsadminos-nixpkgs";
-            nixpkgsUnstable = "vpsadminos-nixpkgs-unstable";
-          };
+          inputs = lib.mapAttrs (_: inputEdge) sourceRoot.inputs;
           locked = {
             owner = "vpsfreecz";
             repo = "vpsadminos";
