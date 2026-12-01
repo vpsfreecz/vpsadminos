@@ -21,6 +21,10 @@ module OsCtl::ExportFS
         raise 'the server is not running'
       end
 
+      unless sys.fork_in_pid_namespace_supported?
+        raise 'server exec requires Ruby PID namespace entry support'
+      end
+
       pid = server.read_pid
       namespaces = {
         'mnt' => OsCtl::Lib::Sys::CLONE_NEWNS,
@@ -34,16 +38,26 @@ module OsCtl::ExportFS
       main = Process.fork do
         cgroup.enter_payload
 
-        namespaces.each_key do |ns|
-          ios[ns] = File.open(File.join('/proc', pid.to_s, 'ns', ns), 'r')
-        end
+        begin
+          namespaces.each_key do |ns|
+            ios[ns] = File.open(File.join('/proc', pid.to_s, 'ns', ns), 'r')
+          end
 
-        namespaces.each do |ns, type|
-          sys.setns_io(ios[ns], type)
-          ios[ns].close
-        end
+          pid = sys.fork_in_pid_namespace(ios.fetch('pid')) do
+            ios.fetch('pid').close
+            namespaces.each do |ns, type|
+              next if ns == 'pid'
 
-        pid = Process.fork { block.call }
+              sys.setns_io(ios.fetch(ns), type)
+              ios.fetch(ns).close
+            end
+            block.call
+          ensure
+            ios.each_value { |io| io.close unless io.closed? }
+          end
+        ensure
+          ios.each_value { |io| io.close unless io.closed? }
+        end
         _waited, status = Process.wait2(pid)
         exit!(status.exitstatus || 1) unless status.success?
       end

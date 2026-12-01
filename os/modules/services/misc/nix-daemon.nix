@@ -12,14 +12,6 @@ let
   cfg = config.nix.daemon;
 in
 {
-  ###### interface
-
-  options = {
-    nix.daemon = {
-      enable = mkEnableOption "Enable nix daemon";
-    };
-  };
-
   ###### implementation
 
   config = mkMerge [

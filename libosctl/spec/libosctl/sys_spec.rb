@@ -6,6 +6,86 @@ require 'libosctl/sys'
 RSpec.describe OsCtl::Lib::Sys do
   subject(:sys) { described_class.new }
 
+  describe '#fork_in_pid_namespace' do
+    it 'refuses a create-only Ruby without touching the caller IO' do
+      native = Module.new do
+        def self.fork_pid_namespace; end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File)
+      allow(io).to receive(:fileno).and_return(42)
+
+      expect(sys.fork_pid_namespace_supported?).to be(true)
+      expect(sys.fork_in_pid_namespace_supported?).to be(false)
+      expect { sys.fork_in_pid_namespace(io) }.to raise_error(NotImplementedError, /PID namespace entry/)
+      expect(io).not_to have_received(:fileno)
+    end
+
+    it 'passes the pinned FD and block without closing caller IO' do
+      native = Module.new do
+        def self.fork_in_pid_namespace(fd)
+          raise 'wrong fd' unless fd == 42
+
+          block_given? ? yield : 123
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File, fileno: 42)
+      allow(io).to receive(:close)
+
+      expect(sys.fork_in_pid_namespace_supported?).to be(true)
+      expect(sys.fork_pid_namespace_supported?).to be(false)
+      expect(sys.fork_in_pid_namespace(io)).to eq(123)
+      expect(sys.fork_in_pid_namespace(io) { :block_result }).to eq(:block_result)
+      expect(io).not_to have_received(:close)
+    end
+
+    it 'preserves native errors and caller descriptor ownership' do
+      native = Module.new do
+        def self.fork_in_pid_namespace(_fd)
+          raise Errno::EBADF
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      io = instance_double(File, fileno: 42)
+      allow(io).to receive(:close)
+      expect { sys.fork_in_pid_namespace(io) }.to raise_error(Errno::EBADF)
+      expect(io).not_to have_received(:close)
+    end
+  end
+
+  describe '#fork_pid_namespace' do
+    it 'keeps the operation unavailable without a matching Ruby entry' do
+      native = Module.new do
+        def self.unshare(_flags); end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+
+      expect(sys.fork_pid_namespace_supported?).to be(false)
+      expect { sys.fork_pid_namespace }.to raise_error(NotImplementedError, /PID namespace fork/)
+      expect(sys.unshare_ns(0)).to be_nil
+    end
+
+    it 'forwards the block and the parent or child result to the native operation' do
+      native = Module.new do
+        def self.fork_pid_namespace
+          block_given? ? yield : 123
+        end
+      end
+      stub_const('OsCtl::Lib::Native', native)
+      block_calls = 0
+
+      expect(sys.fork_pid_namespace_supported?).to be(true)
+      expect(sys.fork_pid_namespace).to eq(123)
+      result = sys.fork_pid_namespace do
+        block_calls += 1
+        nil
+      end
+      expect(result).to be_nil
+      expect(block_calls).to eq(1)
+    end
+  end
+
   def invoke(method_name, positional_args, keyword_args)
     if keyword_args.empty?
       sys.public_send(method_name, *positional_args)

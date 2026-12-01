@@ -24,6 +24,8 @@
         {
           name,
           packages,
+          ruby ? pkgs.ruby,
+          gemHome ? "/tmp/dev-ruby-gems",
           pathExtra ? "",
           extraHook ? "",
         }:
@@ -31,21 +33,21 @@
           inherit name;
           packages = packages;
           shellHook = ''
-            mkdir -p /tmp/dev-ruby-gems
-            export GEM_HOME="/tmp/dev-ruby-gems"
+            export GEM_HOME=${lib.escapeShellArg gemHome}
+            mkdir -p "$GEM_HOME"
             export GEM_PATH="$GEM_HOME:$PWD/lib"
             export PATH="$GEM_HOME/bin:$PATH${lib.optionalString (pathExtra != "") ":${pathExtra}"}"
 
             BUNDLE="$GEM_HOME/bin/bundle"
 
-            [ ! -x "$BUNDLE" ] && ${pkgs.ruby}/bin/gem install bundler
+            [ ! -x "$BUNDLE" ] && ${ruby}/bin/gem install bundler
 
             export BUNDLE_PATH="$GEM_HOME"
             export BUNDLE_GEMFILE="$PWD/Gemfile"
             export NETLINKRB_PATH="''${NETLINKRB_PATH:-${inputs.netlinkrb}}"
             export RUBY_LXC_PATH="''${RUBY_LXC_PATH:-${inputs.ruby-lxc}}"
 
-            $BUNDLE install
+            ${ruby}/bin/ruby "$BUNDLE" install
 
             export RUBYOPT=-rbundler/setup
           ''
@@ -202,10 +204,12 @@
 
       osctl-exportfs = mkRubyBundlerShell {
         name = "osctl-exportfs";
+        ruby = pkgs.ruby_vpsadminos;
+        gemHome = "/tmp/dev-ruby-gems-exportfs-${builtins.baseNameOf (toString pkgs.ruby_vpsadminos)}";
         packages = with pkgs; [
           git
           openssl
-          ruby
+          ruby_vpsadminos
           zlib
         ];
       };

@@ -1,7 +1,7 @@
 {
   description = "vpsAdminOS flake";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/release-26.11";
   inputs.nixpkgsContainerStable.url = "github:NixOS/nixpkgs/nixos-26.11";
   inputs.nixpkgsUnstable.url = "github:NixOS/nixpkgs/nixos-unstable";
   inputs.impermanence.url = "github:nix-community/impermanence";

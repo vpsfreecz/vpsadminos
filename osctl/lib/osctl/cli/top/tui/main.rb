@@ -993,26 +993,37 @@ module OsCtl::Cli::Top
     end
 
     def open_container_program(ct)
-      File.open("/proc/#{ct[:init_pid]}/ns/pid", 'r') do |ns|
-        # Pin the namespace before rechecking the process identity, rather
-        # than verifying a PID and resolving it a second time in the child.
-        next unless model_thread.current_run?(ct, pid_namespace: ns)
+      sys = OsCtl::Lib::Sys.new
+      unless sys.fork_in_pid_namespace_supported?
+        raise 'container top requires Ruby PID namespace entry support'
+      end
 
-        Process.fork do
-          sys = OsCtl::Lib::Sys.new
-          sys.setns_io(ns, OsCtl::Lib::Sys::CLONE_NEWPID)
-          sys.unshare_ns(OsCtl::Lib::Sys::CLONE_NEWNS)
-          child = Process.fork do
+      begin
+        ns = File.open("/proc/#{ct[:init_pid]}/ns/pid", 'r')
+      rescue Errno::ENOENT, Errno::EACCES, Errno::ESRCH
+        return nil
+      end
+      # Pin the namespace before rechecking the process identity, rather
+      # than verifying a PID and resolving it a second time in the child.
+      return unless model_thread.current_run?(ct, pid_namespace: ns)
+
+      Process.fork do
+        begin
+          child = sys.fork_in_pid_namespace(ns) do
+            ns.close
+            sys.unshare_ns(OsCtl::Lib::Sys::CLONE_NEWNS)
             sys.mount_proc('/proc')
             Curses.close_screen
             Process.exec(*yield)
           end
-          Process.wait(child)
-          exit($?.exitstatus)
+        ensure
+          ns.close unless ns.closed?
         end
+        _waited, status = Process.wait2(child)
+        exit(status.exitstatus || 1)
       end
-    rescue Errno::ENOENT, Errno::EACCES, Errno::ESRCH
-      nil
+    ensure
+      ns.close if ns && !ns.closed?
     end
 
     def view_page_down

@@ -131,15 +131,9 @@ let
       }
     ];
   };
-  customHostConfigStdenv = pkgs.stdenv // {
-    hostPlatform = pkgs.stdenv.hostPlatform // {
-      linux-kernel = pkgs.stdenv.hostPlatform.linux-kernel // {
-        extraConfig = "CONFIG_DEBUG_INFO y";
-      };
-    };
-  };
+  # Platform-specific configuration uses the kernel builder's interface.
   hostOverrideMetadataKernel = providerKernel {
-    stdenv = customHostConfigStdenv;
+    extraConfig = "CONFIG_DEBUG_INFO y";
   };
   builder = {
     kpatchBuild = "/nix/store/synthetic-kpatch-build";

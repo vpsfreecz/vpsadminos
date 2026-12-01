@@ -1,0 +1,314 @@
+Keep namespace transitions compatible with Ruby's fork lifecycle.
+
+Retain the four timer exports used by libosctl. The named Linux entries create
+or enter a PID namespace inside Ruby's fork transaction. Restore the parent
+before restarting threads or releasing the child through its private channel.
+Ordinary fork hooks, errno, retries and block completion remain shared.
+
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -1868,10 +1868,12 @@
+ void rb_vm_pop_frame_no_int(rb_execution_context_t *ec);
+ void rb_vm_pop_frame(rb_execution_context_t *ec);
+ 
++RUBY_SYMBOL_EXPORT_BEGIN
+ void rb_thread_start_timer_thread(void);
+ void rb_thread_stop_timer_thread(void);
+ void rb_thread_reset_timer_thread(void);
+ void rb_thread_wakeup_timer_thread(int);
++RUBY_SYMBOL_EXPORT_END
+ 
+ static inline void
+ rb_vm_living_threads_init(rb_vm_t *vm)
+--- a/process.c
++++ b/process.c
+@@ -30,6 +30,11 @@
+ # include <unistd.h>
+ #endif
+ 
++#ifdef __linux__
++# include <sched.h>
++# include <sys/socket.h>
++#endif
++
+ #ifdef HAVE_FCNTL_H
+ # include <fcntl.h>
+ #endif
+@@ -4238,8 +4243,85 @@
+     return result;
+ }
+ 
+-rb_pid_t
+-rb_fork_ruby(int *status)
++struct pid_namespace_fork;
++
++#ifdef __linux__
++struct pid_namespace_fork {
++    int source_fd;
++    int enter;
++    int target_fd;
++    int saved_fd;
++    int channel[2];
++};
++
++static void
++close_namespace_fd(int *fd)
++{
++    if (*fd >= 0) {
++        int owned = *fd;
++        *fd = -1;
++        close(owned);
++    }
++}
++
++static void
++close_namespace_channel(struct pid_namespace_fork *state)
++{
++    close_namespace_fd(&state->channel[0]);
++    close_namespace_fd(&state->channel[1]);
++}
++
++static void
++namespace_fork_diagnostic(const char *operation, int error)
++{
++    char message[160];
++    int length = snprintf(message, sizeof(message),
++        "Ruby PID namespace fork: %s failed (errno=%d)\n", operation, error);
++    if (length > 0 && (size_t)length < sizeof(message)) {
++        (void)!write(STDERR_FILENO, message, (size_t)length);
++    }
++}
++
++static void
++pid_namespace_restore_failed(int error)
++{
++    namespace_fork_diagnostic("setns(pid_for_children)", error);
++    /* Exit closes the parent's socket. The unreleased child receives EOF and
++     * exits before Ruby child hooks or the caller's payload can run. */
++    _exit(EXIT_FAILURE);
++}
++
++static void
++namespace_fork_child_wait(struct pid_namespace_fork *state)
++{
++    char ready;
++    ssize_t received;
++    close_namespace_fd(&state->channel[1]);
++    close_namespace_fd(&state->target_fd);
++    close_namespace_fd(&state->saved_fd);
++    do {
++        received = read(state->channel[0], &ready, 1);
++    } while (received < 0 && errno == EINTR);
++    close_namespace_fd(&state->channel[0]);
++    if (received != 1 || ready != 'G') _exit(EXIT_FAILURE);
++}
++
++static void
++namespace_fork_parent_release(struct pid_namespace_fork *state)
++{
++    const char ready = 'G';
++    ssize_t sent;
++    do {
++        sent = send(state->channel[1], &ready, 1, MSG_NOSIGNAL);
++    } while (sent < 0 && errno == EINTR);
++    int error = sent < 0 ? errno : EIO;
++    close_namespace_fd(&state->channel[1]);
++    if (sent != 1) namespace_fork_diagnostic("child release", error);
++}
++#endif
++
++static rb_pid_t
++fork_ruby(int *status, struct pid_namespace_fork *namespace)
+ {
+     struct rb_process_status child = {.status = 0};
+     rb_pid_t pid;
+@@ -4247,27 +4329,86 @@
+     struct child_handler_disabler_state old;
+ 
+     do {
++#ifdef __linux__
++        /* One channel for this attempt, before Ruby suspends its threads.
++         * Ordinary forks never allocate a channel or touch namespaces. */
++        if (namespace && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0,
++                                    namespace->channel) < 0) {
++            rb_sys_fail("socketpair(PID namespace fork)");
++        }
++#endif
+         prefork();
+ 
+         before_fork_ruby();
+         rb_thread_acquire_fork_lock();
+         disable_child_handler_before_fork(&old);
+ 
+-        child.pid = pid = rb_fork();
+-        child.error = err = errno;
++#ifdef __linux__
++        int selection_error = 0;
++        if (namespace && (namespace->enter ?
++                         setns(namespace->target_fd, CLONE_NEWPID) :
++                         unshare(CLONE_NEWPID)) < 0) {
++            selection_error = errno;
++            pid = -1;
++            err = selection_error;
++        }
++        else
++#endif
++        {
++            pid = rb_fork();
++            err = errno;
++#ifdef __linux__
++            if (namespace) {
++                if (pid == 0) {
++                    /* Only syscalls until the restoring parent releases us. */
++                    namespace_fork_child_wait(namespace);
++                }
++                else {
++                    close_namespace_fd(&namespace->channel[0]);
++                    if (setns(namespace->saved_fd, CLONE_NEWPID) < 0) {
++                        pid_namespace_restore_failed(errno);
++                    }
++                    if (pid > 0) namespace_fork_parent_release(namespace);
++                }
++            }
++#endif
++        }
++        child.pid = pid;
++        child.error = err;
++#ifdef __linux__
++        if (namespace) close_namespace_channel(namespace);
++#endif
+ 
+         disable_child_handler_fork_parent(&old); /* yes, bad name */
+         release_fork_lock_after_fork(pid);
+         after_fork_ruby(pid);
+ 
++#ifdef __linux__
++        /* A refused selection is not a fork retry. Restore Ruby first. */
++        if (selection_error) {
++            rb_syserr_fail(selection_error, namespace->enter ?
++                          "setns(CLONE_NEWPID)" : "unshare(CLONE_NEWPID)");
++        }
++#endif
++
+         /* repeat while fork failed but retryable */
+     } while (pid < 0 && handle_fork_error(err, &child, NULL, &try_gc) == 0);
+ 
+     if (status) *status = child.status;
+ 
++#ifdef __linux__
++    /* Restoration and Ruby's error handling may have changed errno. */
++    if (namespace && pid < 0) errno = child.error;
++#endif
+     return pid;
+ }
+ 
++rb_pid_t
++rb_fork_ruby(int *status)
++{
++    return fork_ruby(status, NULL);
++}
++
+ static rb_pid_t
+ proc_fork_pid(void)
+ {
+@@ -4322,6 +4463,78 @@
+     return PIDT2NUM(pid);
+ }
+ 
++static VALUE
++fork_result(rb_pid_t pid)
++{
++    if (pid == 0) {
++        if (rb_block_given_p()) {
++            int status;
++            rb_protect(rb_yield, Qundef, &status);
++            ruby_stop(status);
++        }
++        return Qnil;
++    }
++
++    return PIDT2NUM(pid);
++}
++
++#ifdef __linux__
++static VALUE
++close_pid_namespace(VALUE argument)
++{
++    struct pid_namespace_fork *state = (struct pid_namespace_fork *)argument;
++    close_namespace_channel(state);
++    close_namespace_fd(&state->target_fd);
++    close_namespace_fd(&state->saved_fd);
++    return Qnil;
++}
++
++static VALUE
++fork_pid_namespace(VALUE argument)
++{
++    struct pid_namespace_fork *state = (struct pid_namespace_fork *)argument;
++    if (state->enter) {
++        state->target_fd = fcntl(state->source_fd, F_DUPFD_CLOEXEC, 0);
++        if (state->target_fd < 0) rb_sys_fail("fcntl(PID namespace fd)");
++    }
++    state->saved_fd = open("/proc/thread-self/ns/pid_for_children", O_RDONLY | O_CLOEXEC);
++    if (state->saved_fd < 0) rb_sys_fail("open(pid_for_children)");
++
++    rb_pid_t pid = fork_ruby(NULL, state);
++    int error = errno;
++    close_pid_namespace(argument);
++    if (pid < 0) rb_syserr_fail(error, "fork(2)");
++    return fork_result(pid);
++}
++
++static VALUE
++pid_namespace_fork(int fd, int enter)
++{
++    struct pid_namespace_fork state = {
++        .source_fd = fd, .enter = enter, .target_fd = -1,
++        .saved_fd = -1, .channel = {-1, -1}
++    };
++    return rb_ensure(fork_pid_namespace, (VALUE)&state,
++                     close_pid_namespace, (VALUE)&state);
++}
++
++/* Linux-only named entries for the vpsAdminOS native extension. They bypass
++ * Process._fork overrides, sharing core hooks and block/exception completion. */
++RUBY_FUNC_EXPORTED VALUE rb_fork_pid_namespace(void);
++VALUE
++rb_fork_pid_namespace(void)
++{
++    return pid_namespace_fork(-1, 0);
++}
++
++RUBY_FUNC_EXPORTED VALUE rb_fork_in_pid_namespace(int fd);
++VALUE
++rb_fork_in_pid_namespace(int fd)
++{
++    return pid_namespace_fork(fd, 1);
++}
++#endif
++
+ /*
+  *  call-seq:
+  *    Process.fork { ... } -> integer or nil
+@@ -4385,20 +4598,7 @@
+ static VALUE
+ rb_f_fork(VALUE obj)
+ {
+-    rb_pid_t pid;
+-
+-    pid = rb_call_proc__fork();
+-
+-    if (pid == 0) {
+-        if (rb_block_given_p()) {
+-            int status;
+-            rb_protect(rb_yield, Qundef, &status);
+-            ruby_stop(status);
+-        }
+-        return Qnil;
+-    }
+-
+-    return PIDT2NUM(pid);
++    return fork_result(rb_call_proc__fork());
+ }
+ #else
+ #define rb_proc__fork rb_f_notimplement
