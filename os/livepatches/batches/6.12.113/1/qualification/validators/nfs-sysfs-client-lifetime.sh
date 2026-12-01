@@ -98,33 +98,43 @@ row=$(jq -cer --arg rowId "$row_id" '
   [.rows[] | select(.rowId == $rowId)]
   | if length == 1 then .[0] else error("row selection is not unique") end
 ' "$plan")
+set_id=$(jq -er '.setId' <<<"$row")
 
-jq -e --arg rowId "$row_id" '
+jq -e --arg rowId "$row_id" --arg setId "$set_id" '
   . as $plan
-  | .sets[0] as $set
+  | ([.sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("set selection is not unique") end) as $set
+  | [.rows[] | select(.scope == "set" and .setId == $setId)] as $setRows
   | [.rows[] | select(
       .scope == "fix"
+      and .setId == $setId
       and .oracleIds == ["nfs-client-operation-safety"]
     )] as $nfsRows
   | .schemaVersion == 1
   and .dormant == false
-  and .selectedSets == 1
-  and (.sets | length) == 1
+  and .selectedSets == (.sets | length)
+  and (.sets | length) > 0
+  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
   and ($plan.releases | length) > 0
   and ($set.members | length) > 0
   and .counts.catalogReleases == ($plan.releases | length)
   and .counts.normalizedReleases == ($plan.releases | length)
-  and .counts.plannedMembers == ($set.members | length)
+  and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
   and .counts.requiredProfilePlatformTuples
     == ([$plan.rows[] | select(.scope == "set")] | length)
-  and .counts.activeOracles == ($set.oracleIds | length)
-  and .counts.activeOracles == ($set.oracles | length)
+  and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
+  and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
   and .counts.coverageTuples == ($plan.coverage | length)
   and .counts.plannedRows == ($plan.rows | length)
   and .counts.matrixRows == ($plan.matrix.include | length)
   and .counts.plannedRows == .counts.matrixRows
-  and ([$plan.rows[].rowId] | sort) == ([$plan.matrix.include[].rowId] | sort)
-  and ([$plan.releases[].release]) == ([$set.members[].release])
+  and ([$plan.rows[].rowId] | length) == ([$plan.rows[].rowId] | unique | length)
+  and ([$plan.matrix.include[].rowId] | length)
+    == ([$plan.matrix.include[].rowId] | unique | length)
+  and $plan.matrix.include == ($plan.rows | map({
+    expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
+  }))
+  and ([$plan.releases[].release]) == ([$plan.sets[].members[].release])
   and $set.id == $set.tipRelease
   and $set.kernelVersion == "6.12.113"
   and $set.members[0].release == "6.12.113.1"
@@ -143,11 +153,11 @@ jq -e --arg rowId "$row_id" '
     and .id == "nfs-client-operation-safety"
     and .role == "operation-safety"
   )] | length) == 1
-  and ([.rows[] | select(.scope == "set") | .role] | unique | sort)
+  and ([$setRows[].role] | unique | sort)
     == ["aged-transition", "busy-transition", "failure-recovery", "lifecycle"]
-  and ([.rows[] | select(.scope == "set") | .oracleIds] | all(. == []))
-  and ([.rows[] | select(.scope == "set") | .oracleShard] | all(. == "none"))
-  and ([.rows[] | select(.scope == "set") | .validator]
+  and ([$setRows[].oracleIds] | all(. == []))
+  and ([$setRows[].oracleShard] | all(. == "none"))
+  and ([$setRows[].validator]
     | all(. == "builtin/generic-livepatch-safety-v1"))
   and ($nfsRows | length) == 1
   and ([$nfsRows[].platformId] | sort) == ["amd"]
@@ -159,7 +169,6 @@ jq -e --arg rowId "$row_id" '
     and .validator
       == "os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh"
   ))
-  and ($plan.rows | all(.setId == $set.id))
   and ([.rows[] | select(.rowId == $rowId)] | length) == 1
 ' "$plan" >/dev/null
 
@@ -180,25 +189,35 @@ jq -e '
   and .validator == "os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh"
 ' <<<"$row" >/dev/null
 
-jq -e --arg setId "$(jq -er '.setId' <<<"$row")" --slurpfile plan "$plan" '
+jq -e --arg setId "$set_id" --slurpfile plan "$plan" '
   def sha: type == "string" and test("^[0-9a-f]{64}$");
   def nonempty: type == "string" and length > 0;
   . as $capture
-  | $plan[0].sets[0] as $set
+  | ([$plan[0].sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("plan set selection is not unique") end) as $set
+  | ([.sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("capture set selection is not unique") end) as $capturedSet
   | .schemaVersion == 1
   and .rawBuildLogIdentity == "per-realization-only"
   and (.sourceRevision | nonempty)
   and .sourceRevision == $plan[0].sourceRevision
   and (.flakeLockSha256 | sha)
-  and .selectedSets == 1
-  and .counts.plannedMembers == ($set.members | length)
-  and .counts.capturedMembers == ($capture.sets[0].members | length)
-  and (.sets | length) == 1
-  and .sets[0].id == $setId
-  and .sets[0].id == $set.id
-  and (.sets[0].members | length) == ($set.members | length)
-  and ([.sets[0].members[].release]) == ([$set.members[].release])
-  and (.sets[0].members | all(
+  and .selectedSets == $plan[0].selectedSets
+  and .selectedSets == (.sets | length)
+  and ([.sets[].id]) == ([$plan[0].sets[].id])
+  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
+  and .counts.plannedMembers == $plan[0].counts.plannedMembers
+  and .counts.plannedMembers == ([$plan[0].sets[].members[]] | length)
+  and .counts.capturedMembers == ([$capture.sets[].members[]] | length)
+  and .counts.capturedMembers == .counts.plannedMembers
+  and ([range(0; (.sets | length)) as $index
+    | .sets[$index].id == $plan[0].sets[$index].id
+      and ([.sets[$index].members[].release])
+        == ([$plan[0].sets[$index].members[].release])
+  ] | all)
+  and ($capturedSet.members | length) == ($set.members | length)
+  and ([$capturedSet.members[].release]) == ([$set.members[].release])
+  and ([.sets[].members[]] | all(
     (keys | sort) == ["audit", "identity", "release"]
     and .identity.sourceRevision == $capture.sourceRevision
     and .identity.flakeLockSha256 == $capture.flakeLockSha256
@@ -236,14 +255,18 @@ trap cleanup EXIT HUP INT TERM
 chmod 0600 "$marker_tmp" "$result_tmp"
 printf '%s\n' "$marker_json" > "$marker_tmp"
 
-jq -e --argjson row "$row" --slurpfile plan "$plan" --slurpfile capture "$capture" '
-  ($plan[0].sets[0].members | map(.release)) as $releases
-  | ($capture[0].sets[0].members | map({release, identity})) as $members
+jq -e --argjson row "$row" --arg setId "$set_id" --slurpfile plan "$plan" --slurpfile capture "$capture" '
+  ([$plan[0].sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("plan set selection is not unique") end) as $set
+  | ([$capture[0].sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("capture set selection is not unique") end) as $capturedSet
+  | ($set.members | map(.release)) as $releases
+  | ($capturedSet.members | map({release, identity})) as $members
   | [range(($releases | length) - 1; -1; -1) as $index
       | {
           removedRelease: $releases[$index],
           release: (
-            if $index == 0 then $plan[0].sets[0].kernelVersion
+            if $index == 0 then $set.kernelVersion
             else $releases[$index - 1]
             end
           ),
@@ -262,7 +285,7 @@ jq -e --argjson row "$row" --slurpfile plan "$plan" --slurpfile capture "$captur
   and .platformId == $row.platformId
   and .runnerClass == $row.runnerClass
   and .nativeRelease == "6.12.113"
-  and .tipRelease == $plan[0].sets[0].tipRelease
+  and .tipRelease == $set.tipRelease
   and .members == $members
   and .workload.mounts == 2
   and .workload.freshMounts == 2

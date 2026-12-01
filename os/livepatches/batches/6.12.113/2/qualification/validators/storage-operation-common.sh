@@ -112,11 +112,17 @@ EOF
     . as $plan
     | ([.sets[] | select(.id == $setId)]
       | if length == 1 then .[0] else error("set selection is not unique") end) as $set
-    | [.rows[] | select(.scope == "fix" and .oracleIds == [$oracleId])] as $targetRows
+    | [.rows[] | select(
+        .scope == "fix" and .setId == $setId and .oracleIds == [$oracleId]
+      )] as $targetRows
+    | [.rows[] | select(.scope == "set" and .setId == $setId)] as $setRows
     | .schemaVersion == 1
     and .dormant == false
-    and .selectedSets == 1
-    and (.sets | length) == 1
+    and .selectedSets == (.sets | length)
+    and (.sets | length) > 0
+    and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
+    and .counts.catalogReleases == ($plan.releases | length)
+    and .counts.normalizedReleases == ($plan.releases | length)
     and $set.kernelVersion == "6.12.113"
     and ($set.members | length) >= 2
     and $set.members[0].release == "6.12.113.1"
@@ -131,19 +137,30 @@ EOF
         and $set.members[$index].predecessorRelease
           == (if $index == 0 then null else $set.members[$index - 1].release end)
     ] | all)
-    and .counts.plannedMembers == ($set.members | length)
+    and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
+    and .counts.requiredProfilePlatformTuples
+      == ([$plan.rows[] | select(.scope == "set")] | length)
+    and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
+    and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
+    and .counts.coverageTuples == ($plan.coverage | length)
     and .counts.plannedRows == ($plan.rows | length)
     and .counts.matrixRows == ($plan.matrix.include | length)
+    and .counts.plannedRows == .counts.matrixRows
+    and ([$plan.rows[].rowId] | length) == ([$plan.rows[].rowId] | unique | length)
+    and ([$plan.matrix.include[].rowId] | length)
+      == ([$plan.matrix.include[].rowId] | unique | length)
+    and $plan.matrix.include == ($plan.rows | map({
+      expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
+    }))
     and ([$set.oracles[] | select(.fixId == $fixId and .id == $oracleId)] | length) == 1
     and ([.rows[] | select(.rowId == $rowId)] | length) == 1
-    and ([.rows[] | select(.scope == "set") | .oracleIds] | all(. == []))
+    and ([$setRows[].oracleIds] | all(. == []))
     and ($targetRows | length) == 1
     and $targetRows[0].rowId == $rowId
     and $targetRows[0].platformId == "amd"
     and $targetRows[0].runnerClass == "amd-livepatch"
     and ($targetRows | all(.testAdapter == $adapter))
     and ($targetRows | all(.validator == $validator))
-    and ($plan.rows | all(.setId == $set.id))
   ' "$plan" >/dev/null
 
   jq -e \
@@ -179,19 +196,29 @@ EOF
     and .rawBuildLogIdentity == "per-realization-only"
     and (.sourceRevision | nonempty)
     and (.flakeLockSha256 | sha)
-    and .selectedSets == 1
-    and (.sets | length) == 1
-    and .counts.plannedMembers == ($planSet.members | length)
-    and .counts.capturedMembers == ($set.members | length)
+    and .sourceRevision == $plan[0].sourceRevision
+    and .selectedSets == $plan[0].selectedSets
+    and .selectedSets == (.sets | length)
+    and ([.sets[].id]) == ([$plan[0].sets[].id])
+    and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
+    and .counts.plannedMembers == $plan[0].counts.plannedMembers
+    and .counts.plannedMembers == ([$plan[0].sets[].members[]] | length)
+    and .counts.capturedMembers == ([$root.sets[].members[]] | length)
+    and .counts.capturedMembers == .counts.plannedMembers
+    and ([range(0; (.sets | length)) as $index
+      | .sets[$index].id == $plan[0].sets[$index].id
+        and ([.sets[$index].members[].release])
+          == ([$plan[0].sets[$index].members[].release])
+    ] | all)
     and ($set.members | length) == ($planSet.members | length)
     and ($set.members | map(.release)) == ($planSet.members | map(.release))
-    and ([$set.members[] | keys | sort] | all(. == ["audit", "identity", "release"]))
-    and ([$set.members[].identity | keys | sort] | all(. == [
+    and ([.sets[].members[] | keys | sort] | all(. == ["audit", "identity", "release"]))
+    and ([.sets[].members[].identity | keys | sort] | all(. == [
       "closureSha256", "flakeLockSha256", "inputDigest", "inspectionSha256",
       "manifestSha256", "module", "moduleName", "moduleSha256", "producer",
       "sourceRevision", "targetId", "vermagic"
     ]))
-    and ($set.members | all(
+    and ([.sets[].members[]] | all(
       (.identity.moduleSha256 | sha)
       and (.identity.manifestSha256 | sha)
       and (.identity.inspectionSha256 | sha)
@@ -233,8 +260,10 @@ EOF
     --arg setId "$set_id" \
     --slurpfile capture "$capture" \
     --slurpfile plan "$plan" '
-    ([$plan[0].sets[] | select(.id == $setId)][0]) as $set
-    | ([$capture[0].sets[] | select(.id == $setId)][0]) as $capturedSet
+    ([$plan[0].sets[] | select(.id == $setId)]
+      | if length == 1 then .[0] else error("plan set selection is not unique") end) as $set
+    | ([$capture[0].sets[] | select(.id == $setId)]
+      | if length == 1 then .[0] else error("capture set selection is not unique") end) as $capturedSet
     | ($set.members | map(.release)) as $releases
     | [range(($releases | length) - 1; -1; -1) as $index
         | {
@@ -272,7 +301,9 @@ EOF
   if [[ ${REQUIRE_NFSD_SEQUENCE:-false} == true ]]; then
     jq -e --arg setId "$set_id" --slurpfile plan "$plan" '
       def counter: type == "number" and floor == . and . >= 0;
-      ([$plan[0].sets[] | select(.id == $setId)][0].members | map(.release)) as $releases
+      ([$plan[0].sets[] | select(.id == $setId)]
+        | if length == 1 then .[0] else error("plan set selection is not unique") end
+        | .members | map(.release)) as $releases
       | (["native"]
         + ($releases | map("after-forward-" + .))
         + ($releases | reverse | map("after-reverse-" + .))) as $boundaries

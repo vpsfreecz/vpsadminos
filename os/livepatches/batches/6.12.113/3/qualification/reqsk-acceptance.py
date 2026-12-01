@@ -257,24 +257,181 @@ Path(sys.argv[1]).write_text(str(operation))
         elif label == "fatal-noise":
             candidate["kernelHealth"] = "warning"
         cases[label] = candidate
-    for label, candidate in cases.items():
+    def run_validator_case(label, plan_file, capture_path, candidate, *, accepted, fatal_log=False):
         result_state = work / label
         semantic_dir = result_state / "os-test-fixture"
         semantic_dir.mkdir(parents=True)
         (result_state / "runner.status").write_text("0\n")
         runner = result_state / "test.log"
-        runner.write_text("1 tests successful\n" + ("WARNING: fixture\n" if label == "fatal-log" else ""))
+        runner.write_text("1 tests successful\n" + ("WARNING: fixture\n" if fatal_log else ""))
         semantic = semantic_dir / "test-runner.log"
         semantic.write_text("VPSADMINOS_LIVEPATCH_ORACLE_RESULT " + json.dumps(candidate) + "\n")
         output = result_state / "result.json"
-        result = run(["bash", str(validator_path), "--plan", str(plan_path),
-                      "--capture", str(capture_file), "--row-id", row["rowId"],
+        result = run(["bash", str(validator_path), "--plan", str(plan_file),
+                      "--capture", str(capture_path), "--row-id", row["rowId"],
                       "--state-dir", str(result_state), "--runner-log", str(runner),
                       "--semantic-log", str(semantic), "--runner-status", "0", "--output", str(output)])
-        if label == "positive":
+        if accepted:
             assert result.returncode == 0, (result.stdout, result.stderr)
             assert json.loads(output.read_text())["accepted"] is True
         else:
-            assert result.returncode != 0, label
+            assert result.returncode != 0, (label, result.stdout, result.stderr)
             assert not output.exists(), label
+
+    for label, candidate in cases.items():
+        run_validator_case(label, plan_path, capture_file, candidate,
+                           accepted=label == "positive", fatal_log=label == "fatal-log")
+
+    two_plan = copy.deepcopy(plan)
+    foreign_set = copy.deepcopy(selected)
+    foreign_set.update(id="6.12.48.1", kernelVersion="6.12.48", tipRelease="6.12.48.1",
+                       oracleIds=[], oracles=[])
+    foreign_member = copy.deepcopy(selected["members"][0])
+    foreign_member.update(kernelVersion="6.12.48", release="6.12.48.1", releaseOrdinal=1,
+                          predecessorRelease=None)
+    foreign_set["members"] = [foreign_member]
+    foreign_rows = []
+    for source_row in plan["rows"]:
+        if source_row["scope"] != "set":
+            continue
+        foreign_row = copy.deepcopy(source_row)
+        foreign_row["setId"] = foreign_set["id"]
+        foreign_row["rowId"] = foreign_set["id"] + "--" + source_row["rowId"].split("--", 1)[1]
+        foreign_rows.append(foreign_row)
+    foreign_release = copy.deepcopy(plan["releases"][0])
+    foreign_release.update(kernelVersion="6.12.48", release="6.12.48.1", releaseOrdinal=1)
+    two_plan["sets"].insert(0, foreign_set)
+    two_plan["releases"].insert(0, foreign_release)
+    two_plan["rows"] = foreign_rows + two_plan["rows"]
+    two_plan["matrix"]["include"] = [{key: value for key, value in foreign_row.items()
+                                        if key in ("expectedOutcome", "profileId", "rowId",
+                                                   "runnerClass", "setId", "timeoutClass")}
+                                       for foreign_row in foreign_rows] + two_plan["matrix"]["include"]
+    two_plan["selectedSets"] = len(two_plan["sets"])
+    two_plan["counts"].update(
+        catalogReleases=len(two_plan["releases"]),
+        normalizedReleases=len(two_plan["releases"]),
+        plannedMembers=sum(len(item["members"]) for item in two_plan["sets"]),
+        requiredProfilePlatformTuples=sum(item["scope"] == "set" for item in two_plan["rows"]),
+        activeOracles=sum(len(item["oracleIds"]) for item in two_plan["sets"]),
+        plannedRows=len(two_plan["rows"]),
+        matrixRows=len(two_plan["matrix"]["include"]),
+    )
+    two_plan_file = work / "two-plan.json"
+    write_json(two_plan_file, two_plan)
+
+    foreign_identity = copy.deepcopy(capture["sets"][0]["members"][0]["identity"])
+    foreign_identity.update(module="/nix/store/foreign-fixture/patch.ko",
+                            moduleName="lp_foreign_fixture",
+                            producer="/nix/store/foreign-fixture",
+                            targetId="foreign-fixture-target", vermagic="6.12.48 SMP")
+    foreign_capture_set = {"id": foreign_set["id"], "members": [{
+        "release": foreign_member["release"], "audit": {}, "identity": foreign_identity,
+    }]}
+    two_capture = copy.deepcopy(capture)
+    two_capture["sets"].insert(0, foreign_capture_set)
+    two_capture["selectedSets"] = len(two_capture["sets"])
+    two_capture["counts"] = {
+        "plannedMembers": two_plan["counts"]["plannedMembers"],
+        "capturedMembers": sum(len(item["members"]) for item in two_capture["sets"]),
+    }
+    two_capture_file = work / "two-capture.json"
+    write_json(two_capture_file, two_capture)
+    run_validator_case("two-set-positive", two_plan_file, two_capture_file, marker, accepted=True)
+
+    row_file = work / "two-row.json"
+    write_json(row_file, row)
+    preflight = work / "reqsk-multi-preflight.rb"
+    preflight.write_text(r'''require 'json'
+
+class PreflightExpectation
+  def initialize(value)
+    @value = value
+  end
+
+  def to(matcher)
+    raise "preflight expectation failed: #{@value.inspect}" unless matcher.call(@value)
+  end
+end
+
+def expect(value)
+  PreflightExpectation.new(value)
+end
+
+def eq(expected)
+  ->(actual) { actual == expected }
+end
+
+class FirstMachineOperation < StandardError; end
+class FirstMachineSentinel
+  def succeeds(*)
+    raise FirstMachineOperation, 'first machine operation reached'
+  end
+end
+
+@plan = JSON.parse(File.binread(ARGV.fetch(1)))
+@capture = JSON.parse(File.binread(ARGV.fetch(2)))
+Object.const_set(:ROW, JSON.parse(File.binread(ARGV.fetch(3))))
+def machine
+  @machine ||= FirstMachineSentinel.new
+end
+
+oracle = File.binread(ARGV.fetch(0))
+raise 'request-socket first machine boundary is missing or duplicated' unless
+  oracle.scan("\nvendor = machine.succeeds").length == 1
+begin
+  eval(oracle, TOPLEVEL_BINDING, ARGV.fetch(0))
+rescue FirstMachineOperation => error
+  raise unless error.message == 'first machine operation reached'
+else
+  raise 'request-socket selector did not stop at the first machine operation'
+end
+puts 'request-socket target-second multi-set preflight reached the first machine operation'
+''')
+    rendered_preflight = run(["ruby", str(preflight), str(oracle_path), str(two_plan_file),
+                              str(two_capture_file), str(row_file)])
+    assert rendered_preflight.returncode == 0, (rendered_preflight.stdout,
+                                                 rendered_preflight.stderr)
+
+    document_cases = {}
+    candidate = copy.deepcopy(two_plan)
+    candidate["sets"].pop()
+    document_cases["two-set-missing-plan-set"] = (candidate, two_capture)
+    candidate = copy.deepcopy(two_plan)
+    candidate["sets"].append(copy.deepcopy(selected))
+    document_cases["two-set-duplicate-plan-set"] = (candidate, two_capture)
+    candidate = copy.deepcopy(two_capture)
+    candidate["sets"].pop()
+    document_cases["two-set-missing-capture-set"] = (two_plan, candidate)
+    candidate = copy.deepcopy(two_capture)
+    candidate["sets"].append(copy.deepcopy(capture["sets"][0]))
+    document_cases["two-set-duplicate-capture-set"] = (two_plan, candidate)
+    candidate = copy.deepcopy(two_plan)
+    next(item for item in candidate["rows"] if item["rowId"] == row["rowId"])["setId"] = foreign_set["id"]
+    next(item for item in candidate["matrix"]["include"]
+         if item["rowId"] == row["rowId"])["setId"] = foreign_set["id"]
+    document_cases["two-set-wrong-row-set"] = (candidate, two_capture)
+    candidate = copy.deepcopy(two_plan)
+    duplicate = copy.deepcopy(next(item for item in candidate["rows"] if item["rowId"] == row["rowId"]))
+    duplicate["rowId"] += "-duplicate"
+    candidate["rows"].append(duplicate)
+    candidate["matrix"]["include"].append({key: value for key, value in duplicate.items()
+                                             if key in ("expectedOutcome", "profileId", "rowId",
+                                                        "runnerClass", "setId", "timeoutClass")})
+    candidate["counts"]["plannedRows"] += 1
+    candidate["counts"]["matrixRows"] += 1
+    document_cases["two-set-duplicate-row"] = (candidate, two_capture)
+    candidate = copy.deepcopy(two_plan)
+    candidate["counts"]["plannedMembers"] -= 1
+    document_cases["two-set-stale-plan-count"] = (candidate, two_capture)
+    candidate = copy.deepcopy(two_capture)
+    candidate["counts"]["capturedMembers"] -= 1
+    document_cases["two-set-stale-capture-count"] = (two_plan, candidate)
+
+    for label, (case_plan, case_capture) in document_cases.items():
+        case_plan_file = work / f"{label}-plan.json"
+        case_capture_file = work / f"{label}-capture.json"
+        write_json(case_plan_file, case_plan)
+        write_json(case_capture_file, case_capture)
+        run_validator_case(label, case_plan_file, case_capture_file, marker, accepted=False)
     print("positive native validator evidence and all focused refusals passed")
