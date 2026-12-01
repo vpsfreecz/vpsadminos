@@ -156,25 +156,11 @@
 
       nixos = {
         "26.11" = { };
-        "26.11-impermanence" = { };
-        "25.11" = { };
-        "26.05" = {
-          tags = [
-            "latest"
-            "stable"
-          ];
-        };
         "unstable" = {
           tags = [ "unstable" ];
         };
 
-        "25.11-impermanence" = { };
-        "26.05-impermanence" = {
-          tags = [
-            "latest"
-            "stable"
-          ];
-        };
+        "26.11-impermanence" = { };
         "unstable-impermanence" = {
           tags = [ "unstable" ];
         };

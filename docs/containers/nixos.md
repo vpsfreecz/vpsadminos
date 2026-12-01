@@ -36,8 +36,9 @@ does not require changing stateVersion. The vpsAdminOS flake's own nixpkgs input
 also does not determine which guest module is selected.
 
 The release map contains `22.11`, `23.05`, `23.11`, `24.05`,
-`24.11`, `25.05`, `25.11`, `26.05` and `26.11`. These modules remain available for
-compatibility; their availability does not imply upstream security support.
+`24.11`, `25.05`, `25.11`, `26.05` and `26.11`. Only the current stable release is
+supported. Historical modules remain available for existing configurations and
+recovery; their availability does not imply upstream security support.
 You can select a release explicitly with a literal key:
 
 ```nix
@@ -82,22 +83,23 @@ impermanence variants use the same choice. First boot copies configuration files
 only when they are absent, so an image update does not rewrite an existing
 guest configuration.
 
-The numbered `template-26_11` and `template-impermanence-26_11` outputs build
-NixOS 26.11 from the separate `nixpkgsContainerStable` input (`nixos-26.11`).
-The generic `template` and `template-stable` outputs select 26.05, as do
-`template-impermanence` and `template-impermanence-stable`. Unstable templates
-use their own input. The vpsAdminOS host uses a separate nixpkgs input;
-selecting a 26.11 guest template does not upgrade the host.
+The `template` and `template-stable` outputs build NixOS 26.11 from the separate
+`nixpkgsContainerStable` input (`nixos-26.11`), as do
+`template-impermanence` and `template-impermanence-stable`. The numbered
+`template-26_11` and `template-impermanence-26_11` outputs select the same
+ordinary and impermanence templates. Unstable templates use their own input.
+The host uses the primary nixpkgs input independently of the guest templates.
 
 Generated guest lockfiles record the selected guest nixpkgs separately from the
 complete vpsAdminOS input graph, including non-flake inputs and `follows` paths.
 Keep the generated lockfile to reproduce that combination. Existing guests
 retain their configuration, lockfile and stateVersion.
 
-The image scripts provide `nixos-26.11` and `nixos-26.11-impermanence` recipes.
-Their repository entries have no `latest` or `stable` tags. Existing image
-entries and tags remain in use. Image publication and tag promotion are
-separate operations.
+The active NixOS image list contains 26.11 and unstable, each with ordinary and
+impermanence variants. The image scripts reject older numbered releases.
+The 26.11 repository entries have no `latest` or `stable` tags. Image publication
+and tag promotion are separate operations. Removing old build entries does not
+delete published images.
 
 The grouped exports and release-aware selectors require a vpsAdminOS revision
 that provides this interface. Earlier revisions accept `containerStable` but

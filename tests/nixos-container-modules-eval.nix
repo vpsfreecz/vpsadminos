@@ -128,6 +128,15 @@ let
   retained = fixtures."26.05";
   stable = fixtures."26.11";
   unstable = fixtures.unstable;
+  flakeLock = builtins.fromJSON (builtins.readFile ../flake.lock);
+  rootInputs = flakeLock.nodes.${flakeLock.root}.inputs;
+  hostOnlyOverride = (import ../flake.nix).outputs (
+    vpsadminos.inputs
+    // {
+      self = vpsadminos;
+      nixpkgs = retained;
+    }
+  );
   rawStable = import ../os/lib/nixos-container/stable/vpsadminos.nix;
   rawUnstable = import ../os/lib/nixos-container/unstable/vpsadminos.nix;
 in
@@ -173,8 +182,19 @@ in
   realReleases = lib.genAttrs [ "24.11" "25.11" "26.05" "26.11" ] (
     release: realReleaseCheck release fixtures.${release}
   );
-  guestLibrary = check "26.11 guest is independent of the primary 26.05 input" (
-    lib.trivial.release == "26.05"
+  guestLibrary = check "26.11 guest uses its dedicated input independently of the host" (
+    lib.trivial.release == "26.11"
+    && stable.outPath == vpsadminos.inputs.nixpkgsContainerStable.outPath
+    && builtins.isString rootInputs.nixpkgs
+    && builtins.isString rootInputs.nixpkgsContainerStable
+    && hostOnlyOverride.nixpkgsPath == retained.outPath
+    && hostOnlyOverride.nixpkgsPath != vpsadminos.nixpkgsPath
+    &&
+      hostOnlyOverride.packages.x86_64-linux.template-stable.drvPath
+      == vpsadminos.packages.x86_64-linux.template-stable.drvPath
+    &&
+      hostOnlyOverride.packages.x86_64-linux.template-impermanence-stable.drvPath
+      == vpsadminos.packages.x86_64-linux.template-impermanence-stable.drvPath
     && stable.lib.trivial.release == "26.11"
     && fixtures."24.11".lib.trivial.release == "24.11"
     && retained.lib.trivial.release == "26.05"

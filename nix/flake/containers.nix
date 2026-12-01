@@ -9,7 +9,6 @@ let
   impermanence = inputs.impermanence;
   nixpkgsContainerStable = inputs.nixpkgsContainerStable;
   flakeLock = builtins.fromJSON (builtins.readFile (root + "/flake.lock"));
-  stableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgs};
   containerStableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsContainerStable};
   unstableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsUnstable};
   impermanenceNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.impermanence};
@@ -74,13 +73,13 @@ in
 
       templateStableSystem = mkNixosTemplate {
         module = (root + "/os/lib/nixos-container/stable/minimal.nix");
-        nixpkgsInput = nixpkgs;
-        nixpkgsNode = stableNixpkgsNode;
+        nixpkgsInput = nixpkgsContainerStable;
+        nixpkgsNode = containerStableNixpkgsNode;
       };
       templateStableImpermanenceSystem = mkNixosTemplate {
         module = (root + "/os/lib/nixos-container/stable/impermanence.nix");
-        nixpkgsInput = nixpkgs;
-        nixpkgsNode = stableNixpkgsNode;
+        nixpkgsInput = nixpkgsContainerStable;
+        nixpkgsNode = containerStableNixpkgsNode;
       };
       template2611System = mkNixosTemplate {
         module = (root + "/os/lib/nixos-container/stable/minimal.nix");
