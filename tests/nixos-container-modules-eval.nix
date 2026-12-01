@@ -173,8 +173,10 @@ in
   realReleases = lib.genAttrs [ "24.11" "25.11" "26.05" "26.11" ] (
     release: realReleaseCheck release fixtures.${release}
   );
-  guestLibrary = check "26.11 guest is independent of the primary 26.05 input" (
-    lib.trivial.release == "26.05"
+  guestLibrary = check "26.11 guest uses its dedicated input independently of the host" (
+    lib.trivial.release == "26.11"
+    && stable.outPath == vpsadminos.inputs.nixpkgsContainerStable.outPath
+    && stable.outPath != vpsadminos.inputs.nixpkgs.outPath
     && stable.lib.trivial.release == "26.11"
     && fixtures."24.11".lib.trivial.release == "24.11"
     && retained.lib.trivial.release == "26.05"

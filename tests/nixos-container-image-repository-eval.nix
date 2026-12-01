@@ -21,13 +21,8 @@ in
 assert lib.all
   (
     suffix:
-    builtins.hasAttr ("25.11" + suffix) images
-    && builtins.hasAttr ("26.05" + suffix) images
-    &&
-      tags ("26.05" + suffix) == [
-        "latest"
-        "stable"
-      ]
+    !(builtins.hasAttr ("25.11" + suffix) images)
+    && !(builtins.hasAttr ("26.05" + suffix) images)
     && tags ("26.11" + suffix) == [ ]
     && tags ("unstable" + suffix) == [ "unstable" ]
   )
