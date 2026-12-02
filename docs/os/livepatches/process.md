@@ -477,6 +477,21 @@ test shell becomes ready, the boot gate checks the native target, captured
 module bytes, full manager inventory, livepatch state and tip release. Every
 reboot repeats the gate. Tests use the captured modules directly.
 
+The target-compatibility registry at
+`tests/test-configs/livepatch-regression-target-compatibility.json` records
+ordinary-test prerequisites for an exact configured target ID. Each entry
+names the exact script and evidence-based prerequisite that the target lacks.
+The affected row applies the entry only after capture verification, retains
+the excluded scripts in its count-closed inventory and proves that TestRunner
+selected exactly the remaining eligible paths before starting a VM. A valid
+target without an entry keeps its evaluated inventory unchanged.
+
+This registry is not a kernel-version skip list or an xfail facility. Do not
+use it to hide a product failure, relax a test, or infer compatibility from a
+version string. Adding an exclusion requires source evidence for the missing
+configured-target prerequisite and the exact target identity; adding the
+prerequisite to a future target leaves the ordinary test eligible there.
+
 The ordinary regression overlay loads each distinct non-`vmlinux` target module
 named by the selected releases before it starts the automatic livepatch loader.
 This must happen in `boot.postBootCommands`, because runit loads

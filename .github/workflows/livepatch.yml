@@ -659,7 +659,7 @@ jobs:
                 }
             ] | sort_by(.path)
           ' "$LIVEPATCH_CI_WORKSPACE/tests-meta.json" \
-            > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json"
+            > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-evaluated-inventory.json"
           jq -e '
             length > 0
             and (all(.status == "eligible" or .status == "excluded"))
@@ -674,6 +674,33 @@ jobs:
               and .reason != "fixture:native-lifecycle"
               and .reason != "fixture:activation-policy"
             ))] | length == 0)
+          ' "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-evaluated-inventory.json" >/dev/null
+
+          registry="$GITHUB_WORKSPACE/tests/test-configs/livepatch-regression-target-compatibility.json"
+          cp -- "$registry" "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-target-compatibility.json"
+          tools/livepatch/apply-ordinary-target-compatibility.sh \
+            --capture "$capture" \
+            --set-id "$VPSADMINOS_LIVEPATCH_SET_ID" \
+            --inventory "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-evaluated-inventory.json" \
+            --registry "$registry" \
+            --output "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json"
+          jq -e '
+            length > 0
+            and (all(.status == "eligible" or .status == "excluded"))
+            and (all(.reason != null and (.reason | length) > 0))
+            and ([.[].path] | length == (unique | length))
+            and ([.[] | select(.status == "eligible")] | length > 0)
+            and ([.[] | select(.status == "excluded" and (
+              .reason != "no-vpsadminos"
+              and .reason != "firmware-boot"
+              and .reason != "configuration-bypassed"
+              and .reason != "fixture:production-manager"
+              and .reason != "fixture:native-lifecycle"
+              and .reason != "fixture:activation-policy"
+              and .reason != "target-prerequisite:native-idmapped-file-attributes"
+              and .reason != "target-prerequisite:zfs-mmap-write-truncate-helper"
+              and .reason != "target-prerequisite:zfs-block-cloning"
+            ))] | length == 0)
           ' "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json" >/dev/null
           jq -r '.[] | [.path, .status, .reason] | @tsv' \
             "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json" \
@@ -687,6 +714,43 @@ jobs:
           }' "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json" \
             > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-counts.json"
 
+          eligible_paths="$LIVEPATCH_CI_WORKSPACE/ordinary-ci-eligible-paths.txt"
+          jq -r '.[] | select(.status == "eligible") | .path' \
+            "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json" \
+            | LC_ALL=C sort > "$eligible_paths"
+          test -s "$eligible_paths"
+          mapfile -t eligible < "$eligible_paths"
+          pattern=$(IFS=,; printf '{%s}' "${eligible[*]}")
+          printf '%s' "$pattern" > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-pattern.txt"
+          printf '%q\n' "$pattern" > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-pattern.shell"
+          pattern_sha256=$(sha256sum "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-pattern.txt" | cut -d' ' -f1)
+          printf '%s  ordinary-ci-pattern.txt\n' "$pattern_sha256" \
+            > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-pattern.sha256"
+
+          selected_paths="$LIVEPATCH_CI_WORKSPACE/ordinary-ci-selected-paths.txt"
+          ./test-runner.sh ls \
+            --test-config tests/test-configs/livepatch-regression.nix \
+            -t ci \
+            -l livepatch-regression=eligible \
+            "$pattern" \
+            | LC_ALL=C sort > "$selected_paths"
+          cmp -- "$eligible_paths" "$selected_paths"
+          eligible_sha256=$(sha256sum "$eligible_paths" | cut -d' ' -f1)
+          selected_sha256=$(sha256sum "$selected_paths" | cut -d' ' -f1)
+          jq -n \
+            --arg patternSha256 "$pattern_sha256" \
+            --arg eligibleSha256 "$eligible_sha256" \
+            --arg selectedSha256 "$selected_sha256" \
+            --argjson selectedCount "$(wc -l < "$selected_paths")" \
+            '{
+              schemaVersion: 1,
+              matched: true,
+              selectedCount: $selectedCount,
+              patternSha256: $patternSha256,
+              eligiblePathsSha256: $eligibleSha256,
+              selectedPathsSha256: $selectedSha256
+            }' > "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-selection-comparison.json"
+
       - name: Run ordinary CI with the captured stack active
         id: run-tests
         timeout-minutes: 350
@@ -698,6 +762,7 @@ jobs:
           VPSADMINOS_LIVEPATCH_SET_ID: ${{ matrix.setId }}
         run: |
           set -o pipefail
+          pattern=$(<"${{ steps.workspace.outputs.directory }}/ordinary-ci-pattern.txt")
           args=(
             test
             --test-config tests/test-configs/livepatch-regression.nix
@@ -707,6 +772,7 @@ jobs:
             -f
             -t ci
             -l livepatch-regression=eligible
+            "$pattern"
           )
           ./test-runner.sh "${args[@]}" | tee "$TEST_RUNNER_STATE_DIR/test.log"
 
@@ -723,9 +789,16 @@ jobs:
             ${{ steps.workspace.outputs.directory }}/input/plan.json
             ${{ steps.workspace.outputs.directory }}/input/capture/capture.json
             ${{ steps.workspace.outputs.directory }}/input/capture/ordinary-coverage.json
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-target-compatibility.json
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-evaluated-inventory.json
             ${{ steps.workspace.outputs.directory }}/ordinary-ci-inventory.json
             ${{ steps.workspace.outputs.directory }}/ordinary-ci-inventory.tsv
             ${{ steps.workspace.outputs.directory }}/ordinary-ci-counts.json
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-eligible-paths.txt
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-pattern.shell
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-pattern.sha256
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-selected-paths.txt
+            ${{ steps.workspace.outputs.directory }}/ordinary-ci-selection-comparison.json
 
       - name: Evaluate affected-target test results
         if: ${{ always() && steps.prepare-tests.outcome == 'success' && steps.run-tests.outcome != 'skipped' }}

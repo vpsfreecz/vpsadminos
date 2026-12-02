@@ -1,0 +1,47 @@
+From edf89cb303e0599bd2de4a259ab9cfdc63c378dd Mon Sep 17 00:00:00 2001
+From: Pavel Snajdr <snajpa@snajpa.net>
+Date: Sun, 3 Nov 2024 16:22:07 +0000
+Subject: [PATCH] [vpsAdminOS] Intersect requested affinity with visible CPUs
+
+Container workloads can pass broad CPU masks that include both visible and
+host-only CPUs.  Intersect such requests with the container-visible mask and
+reject them only when the intersection is empty.
+
+This carries the scheduler part of vpsfreecz/linux commit
+06feea8560f4b313760167389be811b4092bcf99 onto the exact vpsAdminOS 6.12.48
+target.  It intentionally excludes the authority commit's unrelated source
+changes.
+
+Co-developed-by: Jakub Skokan <jakub.skokan@havefun.cz>
+Signed-off-by: Jakub Skokan <jakub.skokan@havefun.cz>
+Signed-off-by: Pavel Snajdr <snajpa@snajpa.net>
+---
+ kernel/sched/syscalls.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
+index 6cd3862d3c80..3c93c4aeabc6 100644
+--- a/kernel/sched/syscalls.c
++++ b/kernel/sched/syscalls.c
+@@ -1272,7 +1272,7 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
+ 		return -EINVAL;
+ 
+ 	if (current->nsproxy && current->nsproxy->cgroup_ns != &init_cgroup_ns) {
+-		struct cpumask fake_mask;
++		struct cpumask fake_mask, new_mask;
+ 		if (!fake_online_cpumask(p, &fake_mask))
+ 			goto orig;
+ 		if (!check_same_owner(p)) {
+@@ -1283,9 +1283,10 @@ long sched_setaffinity(pid_t pid, const struct cpumask *in_mask)
+ 			}
+ 			rcu_read_unlock();
+ 		}
+-		if (!cpumask_subset(in_mask, &fake_mask))
++		cpumask_and(&new_mask, in_mask, &fake_mask);
++		if (cpumask_empty(&new_mask))
+ 			return -EINVAL;
+-		set_fake_affinity_cpumask(p, in_mask);
++		set_fake_affinity_cpumask(p, &new_mask);
+ 		return 0;
+ 	}
+ 
