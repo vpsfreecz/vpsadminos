@@ -13,36 +13,12 @@ sequence_oracle=${3-}
 ruby=${4:-ruby}
 nfs_validator=$source_root/os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh
 nfsd_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/nfsd-openowner-list-locking.sh
-mount_core=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/mount-expiry-locked-mount.sh
-network_core=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/network-backlog-unregister-serialization.sh
+mount_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/coredump-parked-task-lifetime.sh
+network_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/bridge-multicast-port-group-teardown.sh
 sequence_validator=$source_root/os/livepatches/batches/6.12.113/5/qualification/validators/nfsd-sequence-reply-bounds.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/livepatch-hybrid-validator.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-
-mount_validator=$work/mount-validator.sh
-network_validator=$work/network-validator.sh
-cat >"$mount_validator" <<EOF
-#!$BASH
-exec "$BASH" "$mount_core" \\
-  --expected-fix-id coredump-parked-task-lifetime \\
-  --expected-oracle-id coredump-operation-safety \\
-  --expected-operation-kind coredump \\
-  --expected-adapter os/livepatches/batches/6.12.113/2/qualification/helpers/coredump-parked-task-lifetime.nix \\
-  --expected-validator os/livepatches/batches/6.12.113/2/qualification/validators/coredump-parked-task-lifetime.sh \\
-  "\$@"
-EOF
-cat >"$network_validator" <<EOF
-#!$BASH
-exec "$BASH" "$network_core" \\
-  --expected-fix-id bridge-multicast-port-group-teardown \\
-  --expected-oracle-id bridge-multicast-operation-safety \\
-  --expected-operation-label 'bridge multicast membership and port lifecycle' \\
-  --expected-adapter os/livepatches/batches/6.12.113/2/qualification/helpers/bridge-multicast-port-group-teardown.nix \\
-  --expected-validator os/livepatches/batches/6.12.113/2/qualification/validators/bridge-multicast-port-group-teardown.sh \\
-  "\$@"
-EOF
-chmod 0700 "$mount_validator" "$network_validator"
 
 jq -e '
   (.sets[0].members | length) as $members
@@ -113,7 +89,12 @@ jq -n --arg sha "$sha" --slurpfile plan "$plan" '
           .release as $release
           | {
               release: $release,
-              audit: {},
+              audit: {
+                deriver: "/nix/store/11111111111111111111111111111111-livepatch.drv",
+                requisites: ["/nix/store/11111111111111111111111111111111-livepatch"],
+                buildLogIdentity: "per-realization-only",
+                buildLogSha256: $sha
+              },
               identity: {
                 closureSha256: $sha,
                 flakeLockSha256: $sha,
@@ -152,7 +133,12 @@ jq -n --arg sha "$sha" --slurpfile plan "$work/two-plan.json" '
           .release as $release
           | {
               release: $release,
-              audit: {},
+              audit: {
+                deriver: "/nix/store/11111111111111111111111111111111-livepatch.drv",
+                requisites: ["/nix/store/11111111111111111111111111111111-livepatch"],
+                buildLogIdentity: "per-realization-only",
+                buildLogSha256: $sha
+              },
               identity: {
                 closureSha256: $sha,
                 flakeLockSha256: $sha,
@@ -339,10 +325,9 @@ run_validator() {
   local semantic=$state/os-test-validator/test-runner.log
   local row_id
 
-  row_id=$(jq -er --arg oracleId "$oracle_id" '
-    [.rows[] | select(.scope == "fix" and .oracleIds == [$oracleId])]
-    | if length == 1 then .[0].rowId else error("targeted row is not unique") end
-  ' "$plan_file")
+  # Keep the requested identity independent of malformed plan mutations, so
+  # rejection cases reach the real validator rather than fail fixture selection.
+  row_id=$(jq -er '.rowId' "$marker")
   mkdir -p "$(dirname -- "$semantic")"
   printf '0\n' >"$state/runner.status"
   printf '1 tests successful\n' >"$state/test.log"
@@ -400,10 +385,33 @@ run_validator nfs-two-positive "$nfs_validator" nfs-client-operation-safety \
   "$work/nfs-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
 run_validator nfsd-two-positive "$nfsd_validator" nfsd-openowner-operation-safety \
   "$work/nfsd-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+write_core_marker coredump-operation-safety coredump-parked-task-lifetime mount coredump \
+  "$work/mount-marker.json" "$plan" "$work/capture.json"
+write_core_marker bridge-multicast-operation-safety bridge-multicast-port-group-teardown \
+  network 'bridge multicast membership and port lifecycle' "$work/network-marker.json" \
+  "$plan" "$work/capture.json"
+run_validator mount-positive "$mount_validator" coredump-operation-safety "$work/mount-marker.json"
+run_validator network-positive "$network_validator" bridge-multicast-operation-safety "$work/network-marker.json"
 run_validator mount-two-positive "$mount_validator" coredump-operation-safety \
   "$work/mount-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
 run_validator network-two-positive "$network_validator" bridge-multicast-operation-safety \
   "$work/network-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+
+# A selected canonical identity change needs matching new oracle evidence.
+jq '.sets[1].members[0].identity.moduleSha256 =
+  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"' \
+  "$work/two-capture.json" >"$work/rebound-capture.json"
+write_marker nfs-client-operation-safety nfs "$work/rebound-marker.json" \
+  "$work/two-plan.json" "$work/rebound-capture.json"
+run_validator rebound-positive "$nfs_validator" nfs-client-operation-safety \
+  "$work/rebound-marker.json" "$work/two-plan.json" "$work/rebound-capture.json"
+if run_validator stale-marker "$nfs_validator" nfs-client-operation-safety \
+  "$work/rebound-marker.json" "$work/two-plan.json" "$work/two-capture.json" \
+  >"$work/stale-marker.stdout" 2>"$work/stale-marker.stderr"; then
+  echo "marker bound to another canonical capture unexpectedly accepted" >&2
+  exit 1
+fi
+[[ ! -e "$work/stale-marker/result.json" ]]
 
 jq 'del(.sets[1])' "$work/two-plan.json" >"$work/two-plan-missing-set.json"
 jq '.sets += [.sets[1]]' "$work/two-plan.json" >"$work/two-plan-duplicate-set.json"
@@ -466,6 +474,29 @@ network	$network_validator	bridge-multicast-operation-safety	$work/network-marke
 storage	$nfsd_validator	nfsd-openowner-operation-safety	$work/nfsd-marker-two.json
 EOF
 }
+
+# Every global count is checked by the shared boundary even for unrelated sets.
+while IFS= read -r count; do
+  jq --arg count "$count" '.counts[$count] += 1' "$work/two-plan.json" \
+    >"$work/stale-plan-count.json"
+  expect_document_refusal "stale-plan-$count" "$work/stale-plan-count.json" "$work/two-capture.json"
+done < <(jq -r '.counts | keys[]' "$work/two-plan.json")
+for count in selectedSets plannedMembers capturedMembers; do
+  jq --arg count "$count" '
+    if $count == "selectedSets" then .selectedSets += 1 else .counts[$count] += 1 end
+  ' "$work/two-capture.json" >"$work/stale-capture-count.json"
+  expect_document_refusal "stale-capture-$count" "$work/two-plan.json" "$work/stale-capture-count.json"
+done
+jq 'del(.rows[] | select(.oracleIds == ["nfs-client-operation-safety"]))' \
+  "$work/two-plan.json" >"$work/missing-row.json"
+expect_document_refusal missing-row "$work/missing-row.json" "$work/two-capture.json"
+jq '.rows += [.rows[-1]]' "$work/two-plan.json" >"$work/duplicate-row.json"
+expect_document_refusal duplicate-identity "$work/duplicate-row.json" "$work/two-capture.json"
+jq '.sourceRevision = "other-source"' "$work/two-capture.json" >"$work/wrong-source.json"
+expect_document_refusal wrong-source "$work/two-plan.json" "$work/wrong-source.json"
+jq '.flakeLockSha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"' \
+  "$work/two-capture.json" >"$work/wrong-lock.json"
+expect_document_refusal wrong-lock "$work/two-plan.json" "$work/wrong-lock.json"
 
 expect_document_refusal missing-plan-set "$work/two-plan-missing-set.json" "$work/two-capture.json"
 expect_document_refusal duplicate-plan-set "$work/two-plan-duplicate-set.json" "$work/two-capture.json"
@@ -555,6 +586,14 @@ if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 5 ]]; then
   write_marker nfsd-sequence-operation-safety sequence "$work/sequence-marker.json"
   run_validator sequence-positive "$sequence_validator" nfsd-sequence-operation-safety \
     "$work/sequence-marker.json"
+  write_marker nfsd-sequence-operation-safety sequence "$work/sequence-marker-two.json" \
+    "$work/two-plan.json" "$work/two-capture.json"
+  run_validator sequence-two-positive "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/sequence-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+  expect_wrong_row_refusal sequence "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/sequence-marker-two.json"
+  expect_target_duplicate_refusal sequence "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/sequence-marker-two.json"
   expect_duplicate_refusal sequence-duplicate "$sequence_validator" \
     nfsd-sequence-operation-safety "$work/sequence-marker.json"
 

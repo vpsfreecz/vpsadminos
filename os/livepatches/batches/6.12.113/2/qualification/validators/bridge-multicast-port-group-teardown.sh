@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id bridge-multicast-port-group-teardown \
   --expected-oracle-id bridge-multicast-operation-safety \
   --expected-operation-label 'bridge multicast membership and port lifecycle' \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id ip-gso-recursion-depth \
   --expected-oracle-id ip-gso-tunnel-operation-safety \
   --expected-operation-label 'shallow IP tunnel TCP GSO traffic' \

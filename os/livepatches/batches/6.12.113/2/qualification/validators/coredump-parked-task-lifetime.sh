@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
+exec "$BASH" "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
   --expected-fix-id coredump-parked-task-lifetime \
   --expected-oracle-id coredump-operation-safety \
   --expected-operation-kind coredump \

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id tc-action-release-ordering \
   --expected-oracle-id tc-action-lifecycle-operation-safety \
   --expected-operation-label 'traffic-control action create use and delete' \

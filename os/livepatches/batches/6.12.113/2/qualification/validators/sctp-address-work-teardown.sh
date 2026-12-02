@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id sctp-address-work-teardown \
   --expected-oracle-id sctp-address-work-operation-safety \
   --expected-operation-label 'SCTP namespace and socket lifecycle' \

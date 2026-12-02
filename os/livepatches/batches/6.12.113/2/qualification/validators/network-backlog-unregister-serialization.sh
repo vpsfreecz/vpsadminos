@@ -125,46 +125,16 @@ semantic_dir=$(dirname -- "$semantic_log")
 [[ -f "$state_dir/runner.status" && ! -L "$state_dir/runner.status" ]] || fail "runner.status is missing"
 [[ $(cat "$state_dir/runner.status") == "$runner_status" ]] || fail "runner status file does not match"
 
-row=$(jq -cer --arg rowId "$row_id" '
-  [.rows[] | select(.rowId == $rowId)]
-  | if length == 1 then .[0] else error("row selection is not unique") end
-' "$plan")
-set_id=$(jq -er '.setId' <<<"$row")
+# shellcheck source=/dev/null
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../../../../../../tools/livepatch/qualification-context.sh"
+qualification=$(livepatch_context "$plan" "$capture" "$row_id")
+row=$(jq -cer '.row' <<<"$qualification")
 
 jq -e \
-  --arg rowId "$row_id" \
-  --arg setId "$set_id" \
   --arg fixId "$expected_fix_id" \
   --arg oracleId "$expected_oracle_id" '
-  . as $plan
-  | ([.sets[] | select(.id == $setId)]
-    | if length == 1 then .[0] else error("set selection is not unique") end) as $set
-  | [.rows[] | select(
-      .scope == "fix" and .setId == $setId and .oracleIds == [$oracleId]
-    )] as $targetRows
-  | .schemaVersion == 1
-  and .dormant == false
-  and .selectedSets == (.sets | length)
-  and (.sets | length) > 0
-  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
-  and .counts.catalogReleases == ($plan.releases | length)
-  and .counts.normalizedReleases == ($plan.releases | length)
-  and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
-  and .counts.requiredProfilePlatformTuples
-    == ([$plan.rows[] | select(.scope == "set")] | length)
-  and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
-  and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
-  and .counts.coverageTuples == ($plan.coverage | length)
-  and .counts.plannedRows == (.rows | length)
-  and .counts.matrixRows == (.matrix.include | length)
-  and .counts.plannedRows == .counts.matrixRows
-  and ([$plan.rows[].rowId] | length) == ([$plan.rows[].rowId] | unique | length)
-  and ([$plan.matrix.include[].rowId] | length)
-    == ([$plan.matrix.include[].rowId] | unique | length)
-  and $plan.matrix.include == ($plan.rows | map({
-    expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
-  }))
-  and $set.kernelVersion == "6.12.113"
+  .planSet as $set
+  | $set.kernelVersion == "6.12.113"
   and ($set.members | length) >= 2
   and $set.members[0].release == "6.12.113.1"
   and $set.members[1].release == "6.12.113.2"
@@ -179,10 +149,7 @@ jq -e \
         == (if $index == 0 then null else $set.members[$index - 1].release end)
   ] | all)
   and ([$set.oracles[] | select(.fixId == $fixId and .id == $oracleId)] | length) == 1
-  and ($targetRows | length) == 1
-  and $targetRows[0].rowId == $rowId
-  and ([.rows[] | select(.rowId == $rowId)] | length) == 1
-' "$plan" >/dev/null
+' <<<"$qualification" >/dev/null
 
 jq -e \
   --arg fixId "$expected_fix_id" \
@@ -208,53 +175,6 @@ jq -e \
   and .testAdapter == $adapter
   and .validator == $validator
 ' <<<"$row" >/dev/null
-
-jq -e --arg setId "$set_id" --slurpfile plan "$plan" '
-  def sha: type == "string" and test("^[0-9a-f]{64}$");
-  def nonempty: type == "string" and length > 0;
-  . as $capture
-  | ([.sets[] | select(.id == $setId)]
-    | if length == 1 then .[0] else error("capture set selection is not unique") end) as $set
-  | ([$plan[0].sets[] | select(.id == $setId)]
-    | if length == 1 then .[0] else error("plan set selection is not unique") end) as $planSet
-  | .schemaVersion == 1
-  and .rawBuildLogIdentity == "per-realization-only"
-  and (.sourceRevision | nonempty)
-  and (.flakeLockSha256 | sha)
-  and .sourceRevision == $plan[0].sourceRevision
-  and .selectedSets == $plan[0].selectedSets
-  and .selectedSets == (.sets | length)
-  and ([.sets[].id]) == ([$plan[0].sets[].id])
-  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
-  and .counts.plannedMembers == $plan[0].counts.plannedMembers
-  and .counts.plannedMembers == ([$plan[0].sets[].members[]] | length)
-  and .counts.capturedMembers == ([$capture.sets[].members[]] | length)
-  and .counts.capturedMembers == .counts.plannedMembers
-  and ([range(0; (.sets | length)) as $index
-    | .sets[$index].id == $plan[0].sets[$index].id
-      and ([.sets[$index].members[].release])
-        == ([$plan[0].sets[$index].members[].release])
-  ] | all)
-  and ($set.members | length) == ($planSet.members | length)
-  and ($set.members | map(.release)) == ($planSet.members | map(.release))
-  and ([.sets[].members[]] | all(
-    (keys | sort) == ["audit", "identity", "release"]
-    and (.identity | keys | sort) == [
-      "closureSha256", "flakeLockSha256", "inputDigest", "inspectionSha256",
-      "manifestSha256", "module", "moduleName", "moduleSha256", "producer",
-      "sourceRevision", "targetId", "vermagic"
-    ]
-    and (.identity.sourceRevision == $capture.sourceRevision)
-    and (.identity.flakeLockSha256 == $capture.flakeLockSha256)
-    and (.identity.moduleSha256 | sha)
-    and (.identity.manifestSha256 | sha)
-    and (.identity.inspectionSha256 | sha)
-    and (.identity.closureSha256 | sha)
-    and (.identity.module | nonempty)
-    and (.identity.moduleName | nonempty)
-    and (.identity.producer | nonempty)
-  ))
-' "$capture" >/dev/null
 
 grep -F '1 tests successful' "$runner_log" >/dev/null || fail "runner summary is missing"
 if grep -F 'tests should have succeeded' "$runner_log" >/dev/null; then
@@ -286,13 +206,9 @@ jq -e \
   --arg oracleId "$expected_oracle_id" \
   --arg operationLabel "$expected_operation_label" \
   --argjson row "$row" \
-  --arg setId "$set_id" \
-  --slurpfile capture "$capture" \
-  --slurpfile plan "$plan" '
-  ([$plan[0].sets[] | select(.id == $setId)]
-    | if length == 1 then .[0] else error("plan set selection is not unique") end) as $set
-  | ([$capture[0].sets[] | select(.id == $setId)]
-    | if length == 1 then .[0] else error("capture set selection is not unique") end) as $capturedSet
+  --argjson qualification "$qualification" '
+  $qualification.planSet as $set
+  | $qualification.capturedSet as $capturedSet
   | ($set.members | map(.release)) as $releases
   | [range(($releases | length) - 1; -1; -1) as $index
       | {
