@@ -1,14 +1,14 @@
 {
-  capture,
   oracle,
-  plan,
   pkgs,
-  qualificationSet,
-  row,
+  qualification,
   profile ? { },
 }:
 
 let
+  rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
+    inherit (pkgs) lib;
+  };
   effectiveProfile = {
     fixId = "tcp-reqsk-migration-timer-lifetime";
     oracleId = "tcp-reqsk-migration-timer-operation-safety";
@@ -431,7 +431,6 @@ let
     esac
   '';
 
-  expectedSetJson = builtins.toJSON qualificationSet;
   oracleScript = ''
     require 'json'
     require 'shellwords'
@@ -467,32 +466,14 @@ let
       end
     end
 
-    expected_set = JSON.parse(${builtins.toJSON expectedSetJson})
-    plan_sets = @plan.fetch('sets').select do |candidate|
-      candidate.fetch('id') == ROW.fetch('setId')
-    end
-    captured_sets = @capture.fetch('sets').select do |candidate|
-      candidate.fetch('id') == ROW.fetch('setId')
-    end
-    expect(plan_sets.length).to eq(1)
-    expect(captured_sets.length).to eq(1)
-    plan_set = plan_sets.fetch(0)
-    captured_set = captured_sets.fetch(0)
-    expect(plan_set).to eq(expected_set)
+    expected_qualification = ${rubyJson qualification}
+    raise 'qualification context does not match helper' unless @qualification == expected_qualification
+    raise 'qualification row does not match helper' unless ROW == @qualification.fetch('row')
+    plan_set = @qualification.fetch('planSet')
+    captured_set = @qualification.fetch('capturedSet')
     validate_reqsk_capture_relation(plan_set, captured_set)
     planned_members = plan_set.fetch('members')
     captured_members = captured_set.fetch('members')
-    expect(@plan.fetch('counts').fetch('catalogReleases')).to eq(@plan.fetch('releases').length)
-    expect(@plan.fetch('counts').fetch('normalizedReleases')).to eq(@plan.fetch('releases').length)
-    expect(@plan.fetch('counts').fetch('plannedMembers')).to eq(
-      @plan.fetch('sets').sum { |candidate| candidate.fetch('members').length },
-    )
-    expect(@plan.fetch('counts').fetch('activeOracles')).to eq(
-      @plan.fetch('sets').sum { |candidate| candidate.fetch('oracleIds').length },
-    )
-    expect(@plan.fetch('counts').fetch('coverageTuples')).to eq(@plan.fetch('coverage').length)
-    expect(@plan.fetch('counts').fetch('plannedRows')).to eq(@plan.fetch('rows').length)
-    expect(@plan.fetch('counts').fetch('matrixRows')).to eq(@plan.fetch('matrix').fetch('include').length)
     expect(plan_set.fetch('kernelVersion')).to eq('6.12.113')
     expect(ROW.fetch('scope')).to eq('fix')
     expect(ROW.fetch('role')).to eq('operation-safety')

@@ -12,7 +12,7 @@ in
 assert builtins.length plan.rows == 23;
 inheritedCheck.overrideAttrs (old: {
   buildCommand = old.buildCommand + ''
-    ${pkgs.bash}/bin/bash ${repo + /tools/livepatch/tests/hybrid-validator-rows.sh} \
+    ${pkgs.bash}/bin/bash ${repo}/tools/livepatch/tests/hybrid-validator-rows.sh \
       ${planFile} ${repo} > "$out/hybrid-validator-rows.log"
   '';
 })

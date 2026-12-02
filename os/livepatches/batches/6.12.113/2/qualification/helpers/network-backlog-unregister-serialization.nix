@@ -1,14 +1,14 @@
 {
-  capture,
   oracle,
-  plan,
   pkgs,
-  qualificationSet,
-  row,
+  qualification,
   profile ? null,
 }:
 
 let
+  rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
+    inherit (pkgs) lib;
+  };
   effectiveProfile =
     if profile == null then
       {
@@ -172,7 +172,6 @@ let
     esac
   '';
 
-  expectedSetJson = builtins.toJSON qualificationSet;
   oracleScript = ''
     require 'json'
     require 'shellwords'
@@ -203,14 +202,11 @@ let
       end
     end
 
-    expected_set = JSON.parse(${builtins.toJSON expectedSetJson})
-    plan_sets = @plan.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }
-    captured_sets = @capture.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }
-    expect(plan_sets.length).to eq(1)
-    expect(captured_sets.length).to eq(1)
-    plan_set = plan_sets.fetch(0)
-    captured_set = captured_sets.fetch(0)
-    expect(plan_set).to eq(expected_set)
+    expected_qualification = ${rubyJson qualification}
+    raise 'qualification context does not match helper' unless @qualification == expected_qualification
+    raise 'qualification row does not match helper' unless ROW == @qualification.fetch('row')
+    plan_set = @qualification.fetch('planSet')
+    captured_set = @qualification.fetch('capturedSet')
     validate_network_capture_relation(plan_set, captured_set)
     planned_members = plan_set.fetch('members')
     captured_members = captured_set.fetch('members')

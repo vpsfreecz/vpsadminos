@@ -287,22 +287,126 @@ let
       row: row.scope == "fix" && row.platformId == "amd"
     ) qualificationNfsCompatibilityRows
   );
+  contextFor =
+    selectedPlan: selectedCapture: row:
+    import (repo + /tests/lib/livepatch-context.nix) {
+      planJson = builtins.toJSON selectedPlan;
+      captureJson = builtins.toJSON selectedCapture;
+      rowId = row.rowId;
+    };
   qualificationActualNfsHelper = import ./helpers/nfs-sysfs-client-lifetime.nix {
-    capture = qualificationActualCapture;
     oracle = qualificationActualOracle;
-    plan = qualificationActualPlan;
     inherit pkgs;
-    qualificationSet = qualificationActualNfsSet;
-    row = qualificationActualFixRow;
+    qualification =
+      contextFor qualificationActualPlan qualificationActualCapture
+        qualificationActualFixRow;
   };
   qualificationNfsCompatibilityHelper = import ./helpers/nfs-sysfs-client-lifetime.nix {
-    capture = qualificationNfsCompatibilityCapture;
     oracle = qualificationActualOracle;
-    plan = qualificationNfsCompatibilityPlan;
     inherit pkgs;
-    qualificationSet = qualificationNfsCompatibilitySet;
-    row = qualificationNfsCompatibilityFixRow;
+    qualification =
+      contextFor qualificationNfsCompatibilityPlan qualificationNfsCompatibilityCapture
+        qualificationNfsCompatibilityFixRow;
   };
+  # Render every actual adapter, including forwarding wrappers, against both
+  # intact single-set documents and an unrelated-first two-set campaign.
+  foreignMember = (builtins.head qualificationActualNfsSet.members) // {
+    release = "6.12.0.1";
+    kernelVersion = "6.12.0";
+  };
+  foreignSet = qualificationActualNfsSet // {
+    id = foreignMember.release;
+    tipRelease = foreignMember.release;
+    kernelVersion = foreignMember.kernelVersion;
+    members = [ foreignMember ];
+    oracleIds = [ ];
+    oracles = [ ];
+  };
+  foreignRows =
+    map
+      (
+        row:
+        row
+        // {
+          setId = foreignSet.id;
+          rowId = "${foreignSet.id}--${pkgs.lib.replaceStrings [ "/" ] [ "-" ] row.profileId}--amd";
+        }
+      )
+      (
+        builtins.filter (
+          row: row.scope == "set" && row.platform.id == "amd" && row.setId == qualificationActualNfsSet.id
+        ) plan.rows
+      );
+  multiPlan = plan // {
+    selectedSets = plan.selectedSets + 1;
+    sets = [ foreignSet ] ++ plan.sets;
+    rows = foreignRows ++ plan.rows;
+    matrix.include = compactQualificationRows (foreignRows ++ plan.rows);
+    releases = [
+      {
+        inherit (foreignMember)
+          release
+          kernelVersion
+          payloadRevision
+          releaseOrdinal
+          ;
+      }
+    ]
+    ++ plan.releases;
+    counts = plan.counts // {
+      catalogReleases = plan.counts.catalogReleases + 1;
+      normalizedReleases = plan.counts.normalizedReleases + 1;
+      plannedMembers = plan.counts.plannedMembers + 1;
+      requiredProfilePlatformTuples =
+        plan.counts.requiredProfilePlatformTuples + builtins.length foreignRows;
+      plannedRows = plan.counts.plannedRows + builtins.length foreignRows;
+      matrixRows = plan.counts.matrixRows + builtins.length foreignRows;
+    };
+  };
+  foreignIdentity = qualificationActualIdentity 99 0 foreignSet foreignMember;
+  multiCapture = qualificationActualCapture // {
+    selectedSets = qualificationActualCapture.selectedSets + 1;
+    sets = [
+      {
+        id = foreignSet.id;
+        members = [
+          {
+            inherit (foreignMember) release;
+            identity = foreignIdentity;
+            audit = qualificationActualAudit foreignSet foreignMember foreignIdentity;
+          }
+        ];
+      }
+    ]
+    ++ qualificationActualCapture.sets;
+    counts = {
+      plannedMembers = qualificationActualCapture.counts.plannedMembers + 1;
+      capturedMembers = qualificationActualCapture.counts.capturedMembers + 1;
+    };
+  };
+  renderFixtures =
+    selectedPlan: selectedCapture:
+    map (
+      row:
+      let
+        qualification = contextFor selectedPlan selectedCapture row;
+        oracle = builtins.head (
+          builtins.filter (oracle: oracle.id == row.id) qualification.planSet.oracles
+        );
+        helper = import (repo + "/${row.testAdapter}") { inherit pkgs oracle qualification; };
+        rubyJson = import (repo + /tests/suite/kernel/livepatch-ruby-json.nix) { inherit (pkgs) lib; };
+      in
+      {
+        script = pkgs.writeText "${row.rowId}-oracle.rb" helper.oracleScripts.${row.role};
+        prelude = pkgs.writeText "${row.rowId}-context.rb" (
+          import (repo + /tests/lib/livepatch-context-ruby.nix) { inherit qualification rubyJson; }
+        );
+        plan = pkgs.writeText "helper-plan.json" (builtins.toJSON selectedPlan);
+        capture = pkgs.writeText "helper-capture.json" (builtins.toJSON selectedCapture);
+      }
+    ) (builtins.filter (row: row.scope == "fix" && row.platformId == "amd") selectedPlan.rows);
+  helperFixtures =
+    renderFixtures plan qualificationActualCapture ++ renderFixtures multiPlan multiCapture;
   compactQualificationRows =
     rows:
     map (row: {
@@ -340,10 +444,10 @@ let
     qualificationNfsCompatibilityHelper.oracleScripts.operation-safety
   );
   qualificationNfsValidator = pkgs.writeShellScript "validate-nfs-livepatch-result" ''
-    exec ${pkgs.bash}/bin/bash ${./validators/nfs-sysfs-client-lifetime.sh} "$@"
+    exec ${pkgs.bash}/bin/bash ${repo}/os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh "$@"
   '';
   genericValidator = pkgs.writeShellScript "validate-generic-livepatch-result" ''
-    exec ${pkgs.bash}/bin/bash ${repo + /tools/livepatch/validate-generic-result.sh} "$@"
+    exec ${pkgs.bash}/bin/bash ${repo}/tools/livepatch/validate-generic-result.sh "$@"
   '';
 in
 assert qualificationActualPlan.schemaVersion == 1;
@@ -455,127 +559,141 @@ assert
 assert builtins.all (
   row: row.aging == qualificationActualExpectedAgingBySet.${row.setId}
 ) qualificationActualAgedRows;
-pkgs.runCommand "livepatch-qualification-6.12.113.1-check" { nativeBuildInputs = [ ciTools ]; } ''
-  actual=${qualificationActualPlanFile}
-  jq -e --slurpfile expectedAging ${qualificationActualExpectedAgingFile} '
-    . as $plan
-    | [$plan.rows[] | select(.scope == "set")] as $setRows
-    | [$plan.rows[] | select(.scope == "fix")] as $fixRows
-    | [
-        $plan.sets[] as $set
-        | $set.oracles[] as $oracle
-        | $oracle.platforms[] as $platformId
-        | {setId: $set.id, fixId: $oracle.fixId, oracleId: $oracle.id, $platformId}
-      ] as $expectedFixMembership
-    | .schemaVersion == 1
-    and .selectedSets == ($plan.sets | length)
-    and (.sets | length) > 0
-    and .counts.catalogReleases == ($plan.releases | length)
-    and .counts.normalizedReleases == ($plan.releases | length)
-    and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
-    and .counts.requiredProfilePlatformTuples == ($setRows | length)
-    and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
-    and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
-    and .counts.coverageTuples == ($plan.coverage | length)
-    and .counts.coverageTuples == ($expectedFixMembership | length)
-    and .counts.plannedRows == ($plan.rows | length)
-    and .counts.plannedRows == (($setRows | length) + ($fixRows | length))
-    and .counts.matrixRows == ($plan.matrix.include | length)
-    and .counts.plannedRows == .counts.matrixRows
-    and ([$plan.releases[].release]) == ([$plan.sets[].members[].release])
-    and ([$plan.sets[] as $set
-      | ($set.members | length) > 0
-        and $set.id == $set.tipRelease
-        and $set.tipRelease == $set.members[-1].release
-        and ([range(0; ($set.members | length)) as $index
-          | $set.members[$index].kernelVersion == $set.kernelVersion
-            and $set.members[$index].releaseOrdinal == ($index + 1)
-            and $set.members[$index].predecessorRelease
-              == (if $index == 0 then null else $set.members[$index - 1].release end)
-        ] | all)
-    ] | all)
-    and ([$plan.sets[] as $set
-      | ([$setRows[] | select(.setId == $set.id) | .role] | unique | sort)
-        == ["aged-transition", "busy-transition", "failure-recovery", "lifecycle"]
-    ] | all)
-    and ($setRows | all(
-      .oracleIds == []
-      and .oracleShard == "none"
-      and .validator == "builtin/generic-livepatch-safety-v1"
-    ))
-    and ($fixRows | map({setId, fixId, oracleId: .id, platformId})
-      | sort_by([.setId, .fixId, .oracleId, .platformId]))
-      == ($expectedFixMembership | sort_by([.setId, .fixId, .oracleId, .platformId]))
-    and ($fixRows | all(. as $row | $row.oracleIds == [$row.id]))
-    and ($plan.coverage | sort_by(.rowId)) == ($fixRows | map({
-      oracleId: .id,
-      platformId,
-      profileId,
-      rowId,
-      setId
-    }) | sort_by(.rowId))
-    and $plan.matrix.include == ($plan.rows | map({
-      expectedOutcome,
-      profileId,
-      rowId,
-      runnerClass,
-      setId,
-      timeoutClass
-    }))
-    and ([$plan.sets[] as $set
-      | ([$setRows[] | select(.setId == $set.id and .role == "aged-transition")] | length)
-        == ([$setRows[] | select(.setId == $set.id) | .platform.id] | unique | length)
-    ] | all)
-    and ([$plan.rows[] | select(.role == "aged-transition")]
-      | all(. as $row | $row.aging == $expectedAging[0][$row.setId]))
-    and ($expectedAging[0] | keys | sort) == ([$plan.sets[].id] | sort)
-    and ($expectedAging[0] | to_entries | map(.value) | all(
-      (keys | sort) == [
-        "checkpointSeconds", "developmentDwellSeconds", "dwellSeconds",
-        "evidenceClass", "releaseDwellSeconds"
-      ]
-      and (.checkpointSeconds | type == "number" and floor == . and . > 0)
-      and (.developmentDwellSeconds | type == "number" and floor == . and . > 0)
-      and (.releaseDwellSeconds | type == "number" and floor == . and . > 0)
-      and .developmentDwellSeconds < .releaseDwellSeconds
-      and (.evidenceClass == "development-short" or .evidenceClass == "release")
-      and .dwellSeconds == (
-        if .evidenceClass == "development-short" then
-          .developmentDwellSeconds
-        else
-          .releaseDwellSeconds
-        end
+pkgs.runCommand "livepatch-qualification-6.12.113.1-check"
+  {
+    nativeBuildInputs = [ ciTools ];
+    passthru = {
+      fixtureHelpers = helperFixtures;
+      fixtureCapture = qualificationActualCapture;
+      fixtureContextFor = contextFor plan qualificationActualCapture;
+    };
+  }
+  ''
+    actual=${qualificationActualPlanFile}
+    jq -e --slurpfile expectedAging ${qualificationActualExpectedAgingFile} '
+      . as $plan
+      | [$plan.rows[] | select(.scope == "set")] as $setRows
+      | [$plan.rows[] | select(.scope == "fix")] as $fixRows
+      | [
+          $plan.sets[] as $set
+          | $set.oracles[] as $oracle
+          | $oracle.platforms[] as $platformId
+          | {setId: $set.id, fixId: $oracle.fixId, oracleId: $oracle.id, $platformId}
+        ] as $expectedFixMembership
+      | .schemaVersion == 1
+      and .selectedSets == ($plan.sets | length)
+      and (.sets | length) > 0
+      and .counts.catalogReleases == ($plan.releases | length)
+      and .counts.normalizedReleases == ($plan.releases | length)
+      and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
+      and .counts.requiredProfilePlatformTuples == ($setRows | length)
+      and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
+      and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
+      and .counts.coverageTuples == ($plan.coverage | length)
+      and .counts.coverageTuples == ($expectedFixMembership | length)
+      and .counts.plannedRows == ($plan.rows | length)
+      and .counts.plannedRows == (($setRows | length) + ($fixRows | length))
+      and .counts.matrixRows == ($plan.matrix.include | length)
+      and .counts.plannedRows == .counts.matrixRows
+      and ([$plan.releases[].release]) == ([$plan.sets[].members[].release])
+      and ([$plan.sets[] as $set
+        | ($set.members | length) > 0
+          and $set.id == $set.tipRelease
+          and $set.tipRelease == $set.members[-1].release
+          and ([range(0; ($set.members | length)) as $index
+            | $set.members[$index].kernelVersion == $set.kernelVersion
+              and $set.members[$index].releaseOrdinal == ($index + 1)
+              and $set.members[$index].predecessorRelease
+                == (if $index == 0 then null else $set.members[$index - 1].release end)
+          ] | all)
+      ] | all)
+      and ([$plan.sets[] as $set
+        | ([$setRows[] | select(.setId == $set.id) | .role] | unique | sort)
+          == ["aged-transition", "busy-transition", "failure-recovery", "lifecycle"]
+      ] | all)
+      and ($setRows | all(
+        .oracleIds == []
+        and .oracleShard == "none"
+        and .validator == "builtin/generic-livepatch-safety-v1"
+      ))
+      and ($fixRows | map({setId, fixId, oracleId: .id, platformId})
+        | sort_by([.setId, .fixId, .oracleId, .platformId]))
+        == ($expectedFixMembership | sort_by([.setId, .fixId, .oracleId, .platformId]))
+      and ($fixRows | all(. as $row | $row.oracleIds == [$row.id]))
+      and ($plan.coverage | sort_by(.rowId)) == ($fixRows | map({
+        oracleId: .id,
+        platformId,
+        profileId,
+        rowId,
+        setId
+      }) | sort_by(.rowId))
+      and $plan.matrix.include == ($plan.rows | map({
+        expectedOutcome,
+        profileId,
+        rowId,
+        runnerClass,
+        setId,
+        timeoutClass
+      }))
+      and ([$plan.sets[] as $set
+        | ([$setRows[] | select(.setId == $set.id and .role == "aged-transition")] | length)
+          == ([$setRows[] | select(.setId == $set.id) | .platform.id] | unique | length)
+      ] | all)
+      and ([$plan.rows[] | select(.role == "aged-transition")]
+        | all(. as $row | $row.aging == $expectedAging[0][$row.setId]))
+      and ($expectedAging[0] | keys | sort) == ([$plan.sets[].id] | sort)
+      and ($expectedAging[0] | to_entries | map(.value) | all(
+        (keys | sort) == [
+          "checkpointSeconds", "developmentDwellSeconds", "dwellSeconds",
+          "evidenceClass", "releaseDwellSeconds"
+        ]
+        and (.checkpointSeconds | type == "number" and floor == . and . > 0)
+        and (.developmentDwellSeconds | type == "number" and floor == . and . > 0)
+        and (.releaseDwellSeconds | type == "number" and floor == . and . > 0)
+        and .developmentDwellSeconds < .releaseDwellSeconds
+        and (.evidenceClass == "development-short" or .evidenceClass == "release")
+        and .dwellSeconds == (
+          if .evidenceClass == "development-short" then
+            .developmentDwellSeconds
+          else
+            .releaseDwellSeconds
+          end
+        )
+      ))
+    ' "$actual" >/dev/null
+
+    for release in ${
+      pkgs.lib.concatStringsSep " " (
+        map pkgs.lib.escapeShellArg (map (member: member.release) qualificationActualNfsSet.members)
       )
-    ))
-  ' "$actual" >/dev/null
+    }; do
+      grep -F "$release" ${qualificationActualNfsOracleFile} >/dev/null
+    done
+    grep -F ${pkgs.lib.escapeShellArg qualificationNfsCompatibilitySetId} ${qualificationNfsCompatibilityOracleFile} >/dev/null
+    if grep -F ${pkgs.lib.escapeShellArg qualificationActualNfsSet.tipRelease} ${qualificationNfsCompatibilityOracleFile} >/dev/null \
+      && test ${pkgs.lib.escapeShellArg qualificationNfsCompatibilitySetId} != ${pkgs.lib.escapeShellArg qualificationActualNfsSet.tipRelease}; then
+      echo 'one-member NFS render retained the full-stack tip' >&2
+      exit 1
+    fi
 
-  for release in ${
-    pkgs.lib.concatStringsSep " " (
-      map pkgs.lib.escapeShellArg (map (member: member.release) qualificationActualNfsSet.members)
-    )
-  }; do
-    grep -F "$release" ${qualificationActualNfsOracleFile} >/dev/null
-  done
-  grep -F ${pkgs.lib.escapeShellArg qualificationNfsCompatibilitySetId} ${qualificationNfsCompatibilityOracleFile} >/dev/null
-  if grep -F ${pkgs.lib.escapeShellArg qualificationActualNfsSet.tipRelease} ${qualificationNfsCompatibilityOracleFile} >/dev/null \
-    && test ${pkgs.lib.escapeShellArg qualificationNfsCompatibilitySetId} != ${pkgs.lib.escapeShellArg qualificationActualNfsSet.tipRelease}; then
-    echo 'one-member NFS render retained the full-stack tip' >&2
-    exit 1
-  fi
-
-  mkdir "$out"
-  ${pkgs.bash}/bin/bash ${./nfs-acceptance.sh} \
-    ${qualificationNfsValidator} \
-    ${qualificationNfsCompatibilityOracleFile} \
-    ${qualificationNfsCompatibilityPlanFile} \
-    ${qualificationNfsCompatibilityCaptureFile} \
-    ${pkgs.ruby}/bin/ruby \
-    ${repo + /tools/livepatch/run-profile.sh} \
-    ${genericValidator} \
-    ${repo + /tools/livepatch/tests/profile-fixture.sh} \
-    ${repo + /tools/livepatch/tests/reverse-fixture.sh} \
-    > "$out/nfs-acceptance.log"
-  cp ${qualificationActualPlanFile} "$out/plan-actual.json"
-  cp ${qualificationActualCaptureFile} "$out/capture-actual.json"
-  cp ${qualificationActualNfsOracleFile} "$out/nfs-oracle-actual.rb"
-''
+    mkdir "$out"
+    source ${repo}/tools/livepatch/tests/reverse-fixture.sh
+    ruby=${pkgs.ruby}/bin/ruby
+    ${pkgs.lib.concatMapStringsSep "\n" (fixture: ''
+      check_rendered_helper_context ${fixture.script} ${fixture.prelude} ${fixture.plan} ${fixture.capture}
+    '') helperFixtures}
+    ${pkgs.bash}/bin/bash ${./nfs-acceptance.sh} \
+      ${qualificationNfsValidator} \
+      ${qualificationNfsCompatibilityOracleFile} \
+      ${qualificationNfsCompatibilityPlanFile} \
+      ${qualificationNfsCompatibilityCaptureFile} \
+      ${pkgs.ruby}/bin/ruby \
+      ${repo}/tools/livepatch/run-profile.sh \
+      ${genericValidator} \
+      ${repo}/tools/livepatch/tests/profile-fixture.sh \
+      ${repo}/tools/livepatch/tests/reverse-fixture.sh \
+      > "$out/nfs-acceptance.log"
+    cp ${qualificationActualPlanFile} "$out/plan-actual.json"
+    cp ${qualificationActualCaptureFile} "$out/capture-actual.json"
+    cp ${qualificationActualNfsOracleFile} "$out/nfs-oracle-actual.rb"
+  ''

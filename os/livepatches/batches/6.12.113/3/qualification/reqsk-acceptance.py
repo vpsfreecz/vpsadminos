@@ -206,7 +206,10 @@ Path(sys.argv[1]).write_text(str(operation))
                          "producer": f"/nix/store/fixture-{index}",
                          "targetId": "fixture-target", "vermagic": "6.12.113 SMP"})
         capture["sets"][0]["members"].append({"release": member["release"],
-                                              "audit": {}, "identity": identity})
+                                              "audit": {"deriver": identity["producer"] + ".drv",
+                      "requisites": [identity["producer"]],
+                      "buildLogIdentity": "per-realization-only",
+                      "buildLogSha256": sha}, "identity": identity})
     capture_file = work / "capture.json"
     write_json(capture_file, capture)
     operations = 2 + 2 * len(members)
@@ -326,7 +329,10 @@ Path(sys.argv[1]).write_text(str(operation))
                             producer="/nix/store/foreign-fixture",
                             targetId="foreign-fixture-target", vermagic="6.12.48 SMP")
     foreign_capture_set = {"id": foreign_set["id"], "members": [{
-        "release": foreign_member["release"], "audit": {}, "identity": foreign_identity,
+        "release": foreign_member["release"], "audit": {"deriver": foreign_identity["producer"] + ".drv",
+                  "requisites": [foreign_identity["producer"]],
+                  "buildLogIdentity": "per-realization-only",
+                  "buildLogSha256": sha}, "identity": foreign_identity,
     }]}
     two_capture = copy.deepcopy(capture)
     two_capture["sets"].insert(0, foreign_capture_set)
@@ -341,57 +347,7 @@ Path(sys.argv[1]).write_text(str(operation))
 
     row_file = work / "two-row.json"
     write_json(row_file, row)
-    preflight = work / "reqsk-multi-preflight.rb"
-    preflight.write_text(r'''require 'json'
-
-class PreflightExpectation
-  def initialize(value)
-    @value = value
-  end
-
-  def to(matcher)
-    raise "preflight expectation failed: #{@value.inspect}" unless matcher.call(@value)
-  end
-end
-
-def expect(value)
-  PreflightExpectation.new(value)
-end
-
-def eq(expected)
-  ->(actual) { actual == expected }
-end
-
-class FirstMachineOperation < StandardError; end
-class FirstMachineSentinel
-  def succeeds(*)
-    raise FirstMachineOperation, 'first machine operation reached'
-  end
-end
-
-@plan = JSON.parse(File.binread(ARGV.fetch(1)))
-@capture = JSON.parse(File.binread(ARGV.fetch(2)))
-Object.const_set(:ROW, JSON.parse(File.binread(ARGV.fetch(3))))
-def machine
-  @machine ||= FirstMachineSentinel.new
-end
-
-oracle = File.binread(ARGV.fetch(0))
-raise 'request-socket first machine boundary is missing or duplicated' unless
-  oracle.scan("\nvendor = machine.succeeds").length == 1
-begin
-  eval(oracle, TOPLEVEL_BINDING, ARGV.fetch(0))
-rescue FirstMachineOperation => error
-  raise unless error.message == 'first machine operation reached'
-else
-  raise 'request-socket selector did not stop at the first machine operation'
-end
-puts 'request-socket target-second multi-set preflight reached the first machine operation'
-''')
-    rendered_preflight = run(["ruby", str(preflight), str(oracle_path), str(two_plan_file),
-                              str(two_capture_file), str(row_file)])
-    assert rendered_preflight.returncode == 0, (rendered_preflight.stdout,
-                                                 rendered_preflight.stderr)
+    # Matching single/two-set helper renders are checked by the inherited Nix fixture.
 
     document_cases = {}
     candidate = copy.deepcopy(two_plan)
