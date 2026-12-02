@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id ipv4-fib-rebalance-zero-weight \
   --expected-oracle-id ipv4-fib-rebalance-operation-safety \
   --expected-operation-label 'IPv4 multipath route rebalance' \

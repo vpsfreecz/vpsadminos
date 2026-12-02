@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
+exec "$BASH" "$(dirname -- "$0")/network-backlog-unregister-serialization.sh" \
   --expected-fix-id conntrack-nonclosing-rst-timeout \
   --expected-oracle-id conntrack-tcp-operation-safety \
   --expected-operation-label 'ordinary tracked TCP connection lifecycle' \

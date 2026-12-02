@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
+exec "$BASH" "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
   --expected-fix-id pidns-livepatch-reaper-progress \
   --expected-oracle-id pidns-livepatch-operation-safety \
   --expected-operation-kind pidns-freezer \

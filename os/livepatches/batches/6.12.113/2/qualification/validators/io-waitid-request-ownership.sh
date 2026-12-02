@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-exec "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
+exec "$BASH" "$(dirname -- "$0")/mount-expiry-locked-mount.sh" \
   --expected-fix-id io-waitid-request-ownership \
   --expected-oracle-id io-waitid-operation-safety \
   --expected-operation-kind io-waitid \

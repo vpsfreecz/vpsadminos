@@ -94,13 +94,13 @@ semantic_dir=$(dirname -- "$semantic_log")
 [[ -f "$state_dir/runner.status" && ! -L "$state_dir/runner.status" ]] || fail "runner.status is missing"
 [[ $(cat "$state_dir/runner.status") == "$runner_status" ]] || fail "runner status file does not match"
 
-row=$(jq -cer --arg rowId "$row_id" '
-  [.rows[] | select(.rowId == $rowId)]
-  | if length == 1 then .[0] else error("row selection is not unique") end
-' "$plan")
+# shellcheck source=/dev/null
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../../../../../../tools/livepatch/qualification-context.sh"
+qualification=$(livepatch_context "$plan" "$capture" "$row_id")
+row=$(jq -cer '.row' <<<"$qualification")
+planned_set=$(jq -cer '.planSet' <<<"$qualification")
+captured_set=$(jq -cer '.capturedSet' <<<"$qualification")
 
-# Global plan/count closure and artifact admission belong to verify.sh. Bind
-# this result to its selected row/set without freezing unrelated catalog rows.
 jq -e '
   .scope == "fix" and .role == "operation-safety"
   and .profileId == "fix/nfsd-sequence-reply-preflight/nfsd-sequence-operation-safety"
@@ -114,43 +114,13 @@ jq -e '
   and .validator == "os/livepatches/batches/6.12.48/1/qualification/validators/nfsd-sequence-reply-preflight.sh"
 ' <<<"$row" >/dev/null
 
-set_id=$(jq -er '.setId' <<<"$row")
-planned_set=$(jq -cer --arg setId "$set_id" '
-  [.sets[] | select(.id == $setId)]
-  | if length == 1 then .[0] else error("planned set is not unique") end
-' "$plan")
-captured_set=$(jq -cer --arg setId "$set_id" '
-  [.sets[] | select(.id == $setId)]
-  | if length == 1 then .[0] else error("captured set is not unique") end
-' "$capture")
-
-jq -e --argjson set "$planned_set" '
-  .schemaVersion == 1 and .dormant == false
-  and $set.kernelVersion == "6.12.48" and $set.tipRelease == "6.12.48.1"
-  and ($set.members | length) == 1
-  and $set.members[0].release == $set.tipRelease
-  and $set.members[0].kernelVersion == $set.kernelVersion
-  and ($set.oracleIds | index("nfsd-sequence-operation-safety")) != null
-' "$plan" >/dev/null
-
-jq -e --argjson set "$planned_set" --argjson captured "$captured_set" '
-  def sha: type == "string" and test("^[0-9a-f]{64}$");
-  .schemaVersion == 1 and .rawBuildLogIdentity == "per-realization-only"
-  and (.sourceRevision | type == "string" and length > 0)
-  and (.flakeLockSha256 | sha)
-  and ($captured.members | length) == ($set.members | length)
-  and ($captured.members[0] | keys | sort) == ["audit", "identity", "release"]
-  and $captured.members[0].release == $set.members[0].release
-  and ($captured.members[0].identity | keys | sort) == [
-    "closureSha256", "flakeLockSha256", "inputDigest", "inspectionSha256",
-    "manifestSha256", "module", "moduleName", "moduleSha256", "producer",
-    "sourceRevision", "targetId", "vermagic"
-  ]
-  and $captured.members[0].identity.sourceRevision == .sourceRevision
-  and $captured.members[0].identity.flakeLockSha256 == .flakeLockSha256
-  and ($captured.members[0].identity | [.moduleSha256, .manifestSha256,
-    .inspectionSha256, .closureSha256, .inputDigest] | all(sha))
-' "$capture" >/dev/null
+jq -e '
+  .kernelVersion == "6.12.48" and .tipRelease == "6.12.48.1"
+  and (.members | length) == 1
+  and .members[0].release == .tipRelease
+  and .members[0].kernelVersion == .kernelVersion
+  and (.oracleIds | index("nfsd-sequence-operation-safety")) != null
+' <<<"$planned_set" >/dev/null
 
 grep -F '1 tests successful' "$runner_log" >/dev/null || fail "runner summary is missing"
 if grep -F 'tests should have succeeded' "$runner_log" >/dev/null; then
