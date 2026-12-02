@@ -7,9 +7,34 @@ let
   lib = super.lib;
   rubyGemConfig = super.callPackage ../packages/ruby-source-gem-config.nix { };
   vpsadminosVersion = "${lib.removeSuffix "\n" (builtins.readFile ../../.version)}.0";
+  # Bundler copies Gemfile/lockfile paths into its generated environment. Give
+  # those inputs their own stable root too, rather than leaking the OS source.
+  callLocalPackage =
+    name:
+    let
+      directory = "os/packages/${name}";
+      files = lib.optional (name == "osctl-exporter") "osctl-exporter/config.ru";
+      source = lib.cleanSourceWith {
+        name = "ruby-${name}-package";
+        src = toString ../../.;
+        filter =
+          path: type:
+          let
+            relative = lib.removePrefix "${toString ../../.}/" (toString path);
+          in
+          relative == directory
+          || lib.hasPrefix "${directory}/" relative
+          || lib.any (
+            selected: relative == selected || (type == "directory" && lib.hasPrefix "${relative}/" selected)
+          ) ([ directory ] ++ files);
+      };
+    in
+    super.callPackage (source + "/${directory}");
   sourceGemConfig =
     (rubyGemConfig.mkGemConfig {
       repoPath = ../../.;
+      # Gems read this from their original repository-relative directories.
+      sharedFiles = [ ".ruby-version" ];
       gems = {
         libosctl.version = vpsadminosVersion;
         osctl.version = vpsadminosVersion;
@@ -76,51 +101,51 @@ in
   inherit vpsadminosRubyGemConfig;
 
   ctstartmenu = super.callPackage ../packages/ctstartmenu { };
-  osctl = super.callPackage ../packages/osctl {
+  osctl = callLocalPackage "osctl" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctld = super.callPackage ../packages/osctld {
+  osctld = callLocalPackage "osctld" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osup = super.callPackage ../packages/osup {
+  osup = callLocalPackage "osup" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-exporter = super.callPackage ../packages/osctl-exporter {
+  osctl-exporter = callLocalPackage "osctl-exporter" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-exportfs = super.callPackage ../packages/osctl-exportfs {
+  osctl-exportfs = callLocalPackage "osctl-exportfs" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-image = super.callPackage ../packages/osctl-image {
+  osctl-image = callLocalPackage "osctl-image" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-oomd = super.callPackage ../packages/osctl-oomd {
+  osctl-oomd = callLocalPackage "osctl-oomd" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-repo = super.callPackage ../packages/osctl-repo {
+  osctl-repo = callLocalPackage "osctl-repo" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-env-exec = super.callPackage ../packages/osctl-env-exec {
+  osctl-env-exec = callLocalPackage "osctl-env-exec" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osvm = super.callPackage ../packages/osvm {
+  osvm = callLocalPackage "osvm" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  svctl = super.callPackage ../packages/svctl {
+  svctl = callLocalPackage "svctl" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  test-runner = super.callPackage ../packages/test-runner {
+  test-runner = callLocalPackage "test-runner" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };

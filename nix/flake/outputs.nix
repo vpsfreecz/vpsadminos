@@ -392,6 +392,7 @@ let
     inherit
       forAllSystems
       impermanence
+      inputs
       nixpkgs
       nixpkgsUnstable
       root

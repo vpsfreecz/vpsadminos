@@ -820,3 +820,44 @@ kernel overrides as part of a reusable suite.
   boot.qemu.memory = 4096;
 }
 ```
+
+## Ruby source package isolation
+
+First-party gems keep their complete repository subtrees and the root
+`.ruby-version` file. `os/packages/ruby-source-gem-config.nix` filters each
+source with a constant name, retaining the relative layout required by gemspecs,
+including `tools/osctl-env-exec`. Callers can declare additional shared files
+through `sharedFiles` or per-gem `extraFiles`; missing files and paths outside
+the repository are rejected. Independent repositories using `gemDir = "."`
+retain their complete sources.
+
+The OS overlay also isolates each `os/packages/<name>` definition directory,
+including its Gemfile, lockfile and gemset. The exporter additionally needs its
+`config.ru`. These paths are inputs to generated Bundler environments, so
+filtering only the gem's `src` would still allow unrelated OS source changes to
+change package identities. Root `.version` remains the explicit gem version
+input. Real gem, shared-file, package-definition and dependency changes continue
+to rebuild affected packages.
+
+Run `nix build .#checks.x86_64-linux.ruby-source-gem-isolation` for source
+manifests, gemspecs, package/service identity comparisons and the production
+switch restart classifier. The check compares a real unrelated configuration
+change and an unrelated source-file removal. Its classifier fixture resolves
+materialized service run symlinks in a temporary directory; it never switches
+configurations or controls host services.
+
+For full content-change controls, first run
+`ruby tests/ruby-source-gem-isolation/prepare_variants.rb SOURCE EMPTY_PACKET NETLINKRB_SOURCE`
+with the locked netlinkrb source. It copies tracked files into a disposable
+packet before Nix evaluation, then changes one real gem file, the shared Ruby
+version file's bytes, and the normal netlinkrb dependency source independently.
+Pass its `variants.json` to the check expression's `variantSources` argument and
+its baseline directory as `source`, keeping the original locked `inputs` and
+`testFramework`. Inspect the dry build graph before realizing the focused check;
+it must require only userspace/check outputs, without kernel or livepatch builds.
+No import from derivation is needed.
+
+The first switch from whole-repository sources to isolated sources can change
+package paths and legitimately restart services. Rolling back can do the same.
+Identity stability applies to subsequent unrelated changes using the same
+isolation mechanism; service restart policies and triggers remain authoritative.

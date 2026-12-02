@@ -1,6 +1,7 @@
 {
   forAllSystems,
   impermanence,
+  inputs,
   nixpkgs,
   nixpkgsUnstable,
   root,
@@ -25,6 +26,10 @@
       };
     in
     {
+      ruby-source-gem-isolation = import (root + "/tests/ruby-source-gem-isolation-check.nix") {
+        inherit inputs pkgs testFramework;
+        source = root;
+      };
       qemu-disk-lifecycle = import (root + "/tests/qemu-disk-lifecycle-check.nix") {
         inherit pkgs;
         makeSystem = args: vpsadminosSystem (args // { inherit system; });
