@@ -1147,9 +1147,11 @@ class Batch:
                     return True
                 self.report()
                 raise
+            if target == 1 and (enabled, transition, replace) == (1, 0, 0):
+                return True
             require(not replace, f"{self.name} unexpectedly has replace=1")
             require(enabled == target and (transition == 1 or target == 0 and transition == 0),
-                    f"{self.name} entered an unexpected {'reverse ' if not target else ''}state")
+                    f"{self.name} entered an unexpected state: target={target}, enabled={enabled}, transition={transition}, replace={replace}")
             self.manager.poll_sleep(attempt)
         return self.converged(target)
 

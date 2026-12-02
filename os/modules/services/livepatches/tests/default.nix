@@ -646,6 +646,16 @@ let
           printf '%s\n' "$published_release" > "$control/uname"
         fi
         ;;
+      forward-read-*:$ordinal)
+        write_state 1 0 0 1
+        if [ "''${scenario##*-}" = "$ordinal" ]; then
+          printf '1\n' > "$patch/transition"
+          printf '%s\n' "$patch/transition" > "$control/forward-read-file"
+          printf '%s\n' "$published_release" > "$control/forward-read-release"
+        else
+          printf '%s\n' "$published_release" > "$control/uname"
+        fi
+        ;;
       delayed-*:$ordinal)
         failure_ordinal="''${scenario##*-}"
         if [ "$failure_ordinal" = "$ordinal" ]; then
@@ -785,6 +795,22 @@ let
   # No worker or timing assumption is needed to remove state between reads.
   stateReadCat = pkgs.writeShellScript "livepatch-synthetic-state-cat" ''
     control=${lib.escapeShellArg "${testRoot}/control"}
+    if [ "$#" -eq 1 ] && [ -f "$control/forward-read-file" ] &&
+       [ "$1" = "$(${pkgs.coreutils}/bin/cat "$control/forward-read-file")" ]; then
+      ${pkgs.coreutils}/bin/cat "$1" || exit
+      rm "$control/forward-read-file"
+      printf '%s\n' "$1" > "$control/forward-read-observed"
+      printf '0\n' > "$1"
+      scenario=$(${pkgs.coreutils}/bin/cat "$control/scenario")
+      case "$scenario" in
+        forward-read-wrong-uname-*) printf 'wrong-release\n' > "$control/uname" ;;
+        *) ${pkgs.coreutils}/bin/cat "$control/forward-read-release" > "$control/uname" ;;
+      esac
+      case "$scenario" in
+        forward-read-missing-coverage-*) printf '0\n' > "''${1%/transition}/vmlinux/patched" ;;
+      esac
+      exit 0
+    fi
     if [ "$#" -eq 1 ] && [ -f "$control/reverse-read-file" ] &&
        [ "$1" = "$(${pkgs.coreutils}/bin/cat "$control/reverse-read-file")" ]; then
       ${pkgs.coreutils}/bin/cat "$1" || exit

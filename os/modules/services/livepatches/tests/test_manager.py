@@ -718,6 +718,52 @@ class StackManagerTest(unittest.TestCase):
         self.assert_prefix(3)
         self.assertEqual("3", self.control_value("date-count"))
 
+    def assert_forward_read_completed(self, ordinal):
+        self.assertEqual(str(self.patch_dir(ordinal) / "transition"),
+                         self.control_value("forward-read-observed"))
+        self.assertFalse((TEST_ROOT / "control/forward-read-file").exists())
+        self.assertEqual("123", self.control_value("insmod-order"))
+        self.assertEqual("3", self.control_value("date-count"))
+        self.assert_prefix(3)
+        for member in range(1, 4):
+            self.assertFalse(self.operation(member).exists())
+        for action in ("disable-order", "rmmod-order", "enable-order"):
+            self.assertEqual("", self.control_value(action), action)
+
+    def test_forward_second_read_completion_finishes_aggregate_middle_and_tail(self):
+        for ordinal in (2, 3):
+            with self.subTest(ordinal=ordinal):
+                self.setUp()
+                self.set_scenario(f"forward-read-{ordinal}")
+                self.run_manager("load")
+                self.assert_forward_read_completed(ordinal)
+
+    def test_forward_second_read_completion_finishes_selective_without_reinsertion(self):
+        self.run_manager("load", "1")
+        marker = self.marker(1).read_bytes(), self.marker(1).stat().st_mtime_ns
+        self.set_scenario("forward-read-2")
+        self.run_manager("load", "2")
+        self.assertEqual(marker, (self.marker(1).read_bytes(), self.marker(1).stat().st_mtime_ns))
+        self.assert_prefix(2)
+        self.assertFalse(self.operation(2).exists())
+        self.run_manager("load", "3")
+        self.assert_forward_read_completed(2)
+
+    def test_forward_second_read_completion_still_requires_final_verification(self):
+        for scenario, diagnostic in (("forward-read-wrong-uname-2", "does not match expected"),
+                                     ("forward-read-missing-coverage-2", "not patched")):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.set_scenario(scenario)
+                result = self.run_manager("load", expected=1)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertTrue(self.marker(1).is_file())
+                self.assertFalse(self.marker(2).exists())
+                self.assertTrue(self.operation(2).is_file())
+                self.assertEqual("12", self.control_value("insmod-order"))
+                self.assertFalse(self.patch_dir(3).exists())
+                self.assertEqual("", self.control_value("disable-order"))
+
     def test_marker_publication_failure_is_not_reported_active(self):
         self.set_scenario("marker-publication-failure-2")
         result = self.run_manager("load", expected=1)
