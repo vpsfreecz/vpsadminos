@@ -25,6 +25,8 @@ prepare=$source_root/tools/livepatch/prepare-ci-tools.sh
 ci_workspace=$source_root/tools/livepatch/ci-workspace.sh
 run_profile=$source_root/tools/livepatch/run-profile.sh
 result_verifier=$source_root/tools/livepatch/verify.sh
+target_compatibility_transformer=$source_root/tools/livepatch/apply-ordinary-target-compatibility.sh
+target_compatibility_registry=$source_root/tests/test-configs/livepatch-regression-target-compatibility.json
 test_runner=$source_root/test-runner.sh
 workflow=$source_root/.github/workflows/livepatch.yml
 main_workflow=$source_root/.github/workflows/ci.yml
@@ -33,13 +35,16 @@ docs_workflow=$source_root/.github/workflows/livepatch-docs.yml
 osvm_machine=$source_root/osvm/lib/osvm/machine.rb
 osvm_shared_dir=$source_root/osvm/lib/osvm/shared_dir.rb
 test_runner_executor=$source_root/test-runner/lib/test-runner/executor.rb
+test_runner_script=$source_root/test-runner/lib/test-runner/test_script.rb
 [[ -f "$inventory" && -x "$prepare" && -x "$ci_workspace" && -x "$run_profile" &&
-  -x "$result_verifier" &&
+  -x "$result_verifier" && -x "$target_compatibility_transformer" &&
+  -f "$target_compatibility_registry" &&
   -x "$test_runner" && -f "$workflow" && -f "$main_workflow" &&
   -f "$qualification_workflow" && -f "$docs_workflow" && -f "$osvm_machine" &&
-  -f "$osvm_shared_dir" && -f "$test_runner_executor" ]] || usage
+  -f "$osvm_shared_dir" && -f "$test_runner_executor" && -f "$test_runner_script" ]] || usage
 "$bash_path" -n "$test_runner"
 "$bash_path" -n "$ci_workspace"
+"$bash_path" -n "$target_compatibility_transformer"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/livepatch-ci-tool-test.XXXXXX")
 cleanup() {
@@ -161,6 +166,7 @@ tests/make-template.nix
 tests/make-test.nix
 tests/test-configs/ci.nix
 tests/test-configs/livepatch-regression.nix
+tests/test-configs/livepatch-regression-target-compatibility.json
 tests/configs/vpsadminos/base.nix
 tests/configs/vpsadminos/livepatch*.nix
 tests/machines/vpsadminos/**
@@ -242,6 +248,230 @@ done
   fail 'result closure no longer waits for qualification'
 [[ $(grep -Fc -- "$results_directory_argument" "$results_job") -eq 1 ]] ||
   fail 'result count-closure invocation changed'
+[[ $(grep -Fc 'tools/livepatch/apply-ordinary-target-compatibility.sh' "$affected_job") -eq 1 ]] ||
+  fail 'affected regression target compatibility transformation changed'
+[[ $(grep -Fc './test-runner.sh ls' "$affected_job") -eq 1 ]] ||
+  fail 'affected regression selection preflight changed'
+[[ $(grep -Fc -- '--test-config tests/test-configs/livepatch-regression.nix' "$affected_job") -eq 2 ]] ||
+  fail 'affected regression test configuration is not shared by list and test'
+[[ $(grep -Fc -- '-t ci' "$affected_job") -eq 2 ]] ||
+  fail 'affected regression ci filter is not shared by list and test'
+[[ $(grep -Fc -- '-l livepatch-regression=eligible' "$affected_job") -eq 2 ]] ||
+  fail 'affected regression eligibility filter is not shared by list and test'
+# The dollar expression is the literal workflow shell variable under test.
+# shellcheck disable=SC2016
+[[ $(grep -Ec '^[[:space:]]{12}"\$pattern"( \\)?$' "$affected_job") -eq 2 ]] ||
+  fail 'affected regression does not pass one shared pattern to list and test'
+[[ $(grep -Fc -- '--jobs auto' "$affected_job") -eq 1 ]] ||
+  fail 'affected regression automatic job scheduling changed'
+[[ $(grep -Fc 'ordinary-ci-selection-comparison.json' "$affected_job") -eq 2 ]] ||
+  fail 'affected regression selection comparison evidence changed'
+grep -Fq 'File.fnmatch?(pattern, path, File::FNM_EXTGLOB)' "$test_runner_script" ||
+  fail 'TestRunner brace-pattern matching contract changed'
+
+jq -e '
+  .schemaVersion == 1
+  and (.targets | type == "array" and length == 1)
+  and .targets[0].targetId == "configured-6-12-48-4f21727cba98"
+  and .targets[0].exclusions == [
+    {
+      path: "kernel/misc#misc-attrs",
+      reason: "target-prerequisite:native-idmapped-file-attributes"
+    },
+    {
+      path: "kernel/vpsadminos#misc-attrs",
+      reason: "target-prerequisite:native-idmapped-file-attributes"
+    },
+    {
+      path: "zfs/mmap-write-truncate",
+      reason: "target-prerequisite:zfs-mmap-write-truncate-helper"
+    },
+    {
+      path: "zfs/block-cloning-corruption",
+      reason: "target-prerequisite:zfs-block-cloning"
+    }
+  ]
+' "$target_compatibility_registry" >/dev/null
+
+compatibility_work=$work/ordinary-target-compatibility
+mkdir "$compatibility_work"
+compatibility_capture=$compatibility_work/capture.json
+compatibility_inventory=$compatibility_work/inventory.json
+compatibility_output=$compatibility_work/output.json
+jq -n '{
+  schemaVersion: 1,
+  sets: [{
+    id: "test-set",
+    members: [{identity: {targetId: "configured-6-12-48-4f21727cba98"}}]
+  }]
+}' >"$compatibility_capture"
+jq -n '[
+  {path: "kernel/misc#misc-attrs", status: "eligible", reason: "eligible"},
+  {path: "kernel/vpsadminos#misc-attrs", status: "eligible", reason: "eligible"},
+  {path: "zfs/mmap-write-truncate", status: "eligible", reason: "eligible"},
+  {path: "zfs/block-cloning-corruption", status: "eligible", reason: "eligible"}
+] + [range(0; 287) | {
+  path: "synthetic/eligible-\(.)", status: "eligible", reason: "eligible"
+}] + [range(0; 28) | {
+  path: "synthetic/excluded-\(.)", status: "excluded", reason: "no-vpsadminos"
+}]' >"$compatibility_inventory"
+jq -e '
+  length == 319
+  and ([.[] | select(.status == "eligible")] | length) == 291
+  and ([.[] | select(.status == "excluded")] | length) == 28
+' "$compatibility_inventory" >/dev/null
+env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
+  --capture "$compatibility_capture" \
+  --set-id test-set \
+  --inventory "$compatibility_inventory" \
+  --registry "$target_compatibility_registry" \
+  --output "$compatibility_output"
+jq -e '
+  length == 319
+  and ([.[] | select(.status == "eligible")] | length) == 287
+  and ([.[] | select(.status == "excluded")] | length) == 32
+  and ([.[] | select(
+    .path == "kernel/misc#misc-attrs"
+    and .status == "excluded"
+    and .reason == "target-prerequisite:native-idmapped-file-attributes"
+  )] | length) == 1
+  and ([.[] | select(
+    .path == "kernel/vpsadminos#misc-attrs"
+    and .status == "excluded"
+    and .reason == "target-prerequisite:native-idmapped-file-attributes"
+  )] | length) == 1
+  and ([.[] | select(
+    .path == "zfs/mmap-write-truncate"
+    and .status == "excluded"
+    and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper"
+  )] | length) == 1
+  and ([.[] | select(
+    .path == "zfs/block-cloning-corruption"
+    and .status == "excluded"
+    and .reason == "target-prerequisite:zfs-block-cloning"
+  )] | length) == 1
+' "$compatibility_output" >/dev/null
+jq -e --slurpfile before "$compatibility_inventory" '
+  length == ($before[0] | length)
+  and ([.[].path] == [$before[0][].path])
+' "$compatibility_output" >/dev/null
+
+no_entry_capture=$compatibility_work/no-entry-capture.json
+no_entry_output=$compatibility_work/no-entry-output.json
+jq '.sets[0].members[0].identity.targetId = "configured-future-target"' \
+  "$compatibility_capture" >"$no_entry_capture"
+env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
+  --capture "$no_entry_capture" \
+  --set-id test-set \
+  --inventory "$compatibility_inventory" \
+  --registry "$target_compatibility_registry" \
+  --output "$no_entry_output"
+jq -S . "$compatibility_inventory" >"$compatibility_work/no-entry-expected.json"
+jq -S . "$no_entry_output" >"$compatibility_work/no-entry-actual.json"
+cmp -- "$compatibility_work/no-entry-expected.json" "$compatibility_work/no-entry-actual.json"
+
+expect_compatibility_refusal() {
+  local name=$1
+  local selected_capture=$2
+  local selected_inventory=$3
+  local selected_registry=$4
+  local selected_set_id=${5:-test-set}
+  local selected_output=$compatibility_work/refused-$name.json
+
+  if env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
+    --capture "$selected_capture" \
+    --set-id "$selected_set_id" \
+    --inventory "$selected_inventory" \
+    --registry "$selected_registry" \
+    --output "$selected_output" \
+    >"$compatibility_work/$name.stdout" 2>"$compatibility_work/$name.stderr"; then
+    fail "target compatibility transformer accepted $name"
+  fi
+  [[ ! -e "$selected_output" ]] || fail "target compatibility transformer retained $name output"
+}
+
+mutated_json() {
+  local name=$1
+  local filter=$2
+  local source=$3
+  local destination=$compatibility_work/$name.json
+
+  jq "$filter" "$source" >"$destination"
+  printf '%s\n' "$destination"
+}
+
+expect_compatibility_refusal malformed-capture-schema \
+  "$(mutated_json malformed-capture-schema '.schemaVersion = 2' "$compatibility_capture")" \
+  "$compatibility_inventory" "$target_compatibility_registry"
+expect_compatibility_refusal missing-capture-set \
+  "$compatibility_capture" "$compatibility_inventory" "$target_compatibility_registry" missing-set
+expect_compatibility_refusal duplicate-capture-set \
+  "$(mutated_json duplicate-capture-set '.sets += [.sets[0]]' "$compatibility_capture")" \
+  "$compatibility_inventory" "$target_compatibility_registry"
+expect_compatibility_refusal zero-target-identities \
+  "$(mutated_json zero-target-identities '.sets[0].members = []' "$compatibility_capture")" \
+  "$compatibility_inventory" "$target_compatibility_registry"
+expect_compatibility_refusal multiple-target-identities \
+  "$(mutated_json multiple-target-identities \
+    '.sets[0].members += [{identity: {targetId: "configured-other-target"}}]' \
+    "$compatibility_capture")" \
+  "$compatibility_inventory" "$target_compatibility_registry"
+expect_compatibility_refusal malformed-registry-schema \
+  "$compatibility_capture" "$compatibility_inventory" \
+  "$(mutated_json malformed-registry-schema '.schemaVersion = 2' "$target_compatibility_registry")"
+expect_compatibility_refusal unknown-registry-key \
+  "$compatibility_capture" "$compatibility_inventory" \
+  "$(mutated_json unknown-registry-key '.targets[0].unknown = true' "$target_compatibility_registry")"
+expect_compatibility_refusal unknown-target-reason \
+  "$compatibility_capture" "$compatibility_inventory" \
+  "$(mutated_json unknown-target-reason \
+    '.targets[0].exclusions[0].reason = "target-prerequisite:unknown"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal duplicate-registry-path \
+  "$compatibility_capture" "$compatibility_inventory" \
+  "$(mutated_json duplicate-registry-path \
+    '.targets[0].exclusions += [.targets[0].exclusions[0]]' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal duplicate-registry-target \
+  "$compatibility_capture" "$compatibility_inventory" \
+  "$(mutated_json duplicate-registry-target '.targets += [.targets[0]]' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal duplicate-inventory-path \
+  "$compatibility_capture" \
+  "$(mutated_json duplicate-inventory-path '. += [.[0]]' "$compatibility_inventory")" \
+  "$target_compatibility_registry"
+expect_compatibility_refusal missing-inventory-path \
+  "$compatibility_capture" \
+  "$(mutated_json missing-inventory-path \
+    'map(select(.path != "kernel/misc#misc-attrs"))' "$compatibility_inventory")" \
+  "$target_compatibility_registry"
+expect_compatibility_refusal ineligible-mapped-path \
+  "$compatibility_capture" \
+  "$(mutated_json ineligible-mapped-path \
+    'map(if .path == "kernel/misc#misc-attrs" then .status = "excluded" | .reason = "no-vpsadminos" else . end)' \
+    "$compatibility_inventory")" \
+  "$target_compatibility_registry"
+expect_compatibility_refusal malformed-inventory-row \
+  "$compatibility_capture" \
+  "$(mutated_json malformed-inventory-row '.[0].unknown = true' "$compatibility_inventory")" \
+  "$target_compatibility_registry"
+expect_compatibility_refusal unsafe-inventory-path \
+  "$compatibility_capture" \
+  "$(mutated_json unsafe-inventory-path '.[4].path = "synthetic/unsafe*"' "$compatibility_inventory")" \
+  "$target_compatibility_registry"
+
+compatibility_eligible=$compatibility_work/eligible-paths.txt
+compatibility_selected=$compatibility_work/selected-paths.txt
+jq -r '.[] | select(.status == "eligible") | .path' "$compatibility_output" \
+  | LC_ALL=C sort >"$compatibility_eligible"
+mapfile -t compatibility_paths <"$compatibility_eligible"
+compatibility_pattern=$(IFS=,; printf '{%s}' "${compatibility_paths[*]}")
+[[ "$compatibility_pattern" == \{*\} ]] || fail 'selection pattern is not brace-delimited'
+compatibility_pattern_body=${compatibility_pattern:1:${#compatibility_pattern}-2}
+IFS=, read -r -a compatibility_round_trip <<<"$compatibility_pattern_body"
+printf '%s\n' "${compatibility_round_trip[@]}" | LC_ALL=C sort >"$compatibility_selected"
+cmp -- "$compatibility_eligible" "$compatibility_selected"
+[[ ${#compatibility_round_trip[@]} -eq 287 ]] || fail 'selection pattern count changed'
 
 campaign_plan=$work/campaign-plan.json
 campaign_full=$work/campaign-full
@@ -326,6 +556,8 @@ expect_match ruby-patch qualification_paths os/packages/ruby/export-timer-functi
 expect_match ruby-gem-config qualification_paths os/packages/ruby-source-gem-config.nix
 expect_match osvm-ruby-source qualification_paths osvm/lib/osvm/machine.rb
 expect_match test-profile qualification_paths tests/configs/vpsadminos/livepatch-root.nix
+expect_match target-compatibility-registry qualification_paths \
+  tests/test-configs/livepatch-regression-target-compatibility.json
 expect_match qualification-tool qualification_paths tools/livepatch/verify.sh
 expect_match rename-into-watched qualification_paths \
   docs/internal/old.nix os/livepatches/lib/new.nix
@@ -662,6 +894,30 @@ env PATH="$wrapper_path" \
   "$bash_path" "$wrapper/test-runner.sh" test --fresh 'two words'
 [[ $(cat "$record/root") == "$wrapper" ]] || fail 'test-runner root forwarding changed'
 [[ $(cat "$record/revision") == "$revision" ]] || fail 'test-runner revision forwarding changed'
+cmp -- "$expected_argv" "$record/argv"
+
+printf '%s\n' \
+  ls \
+  --test-config \
+  tests/test-configs/livepatch-regression.nix \
+  -t \
+  ci \
+  -l \
+  livepatch-regression=eligible \
+  "$compatibility_pattern" \
+  >"$expected_argv"
+env PATH="$wrapper_path" \
+  FAKE_EXPECTED_ROOT="$wrapper" \
+  FAKE_GIT_REVISION="$revision" \
+  FAKE_BASH_PATH="$bash_path" \
+  FAKE_RECORD_DIR="$record" \
+  FAKE_CHILD_STATUS=0 \
+  "$bash_path" "$wrapper/test-runner.sh" \
+  ls \
+  --test-config tests/test-configs/livepatch-regression.nix \
+  -t ci \
+  -l livepatch-regression=eligible \
+  "$compatibility_pattern"
 cmp -- "$expected_argv" "$record/argv"
 
 runner_status=0

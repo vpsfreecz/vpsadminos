@@ -37,6 +37,7 @@ on:
       - tests/make-test.nix
       - tests/test-configs/ci.nix
       - tests/test-configs/livepatch-regression.nix
+      - tests/test-configs/livepatch-regression-target-compatibility.json
       - tests/configs/vpsadminos/base.nix
       - tests/configs/vpsadminos/livepatch*.nix
       - tests/machines/vpsadminos/**
