@@ -96,6 +96,7 @@ in
   };
 
   testScript = ''
+    require 'json'
     require 'shellwords'
 
     nfs_cancellation_example_filter = ${builtins.toJSON exampleFilter}
@@ -108,6 +109,26 @@ in
           &block
         )
       end
+    end
+
+    def assert_nfs_bridge_state(expected_mac)
+      link = JSON.parse(machine.succeeds('ip -j -d link show dev lxcbr0')[1]).fetch(0)
+      expect(link.fetch('address')).to eq(expected_mac)
+      expect(link.fetch('flags')).to include('PROMISC')
+      expect(link.fetch('promiscuity')).to be > 0
+      expect(link.dig('linkinfo', 'info_data', 'vlan_filtering')).to eq(0)
+
+      raw_fdb = machine.succeeds('bridge -j -d fdb show br lxcbr0')[1]
+      puts "lxcbr0 FDB: #{raw_fdb}"
+      local_entries = JSON.parse(raw_fdb).select do |entry|
+        entry.fetch('mac') == expected_mac &&
+          entry.fetch('ifname') == 'lxcbr0' &&
+          entry.fetch('master') == 'lxcbr0' &&
+          entry.fetch('state') == 'permanent' &&
+          entry.fetch('flags') == [] &&
+          !entry.key?('vlan')
+      end
+      expect(local_entries.length).to eq(1)
     end
 
     before(:suite) do
@@ -138,6 +159,7 @@ in
         'test "$(cat /sys/class/net/lxcbr0/addr_assign_type)" = 3 && ' \
           'cat /sys/class/net/lxcbr0/address',
       )[1].strip
+      assert_nfs_bridge_state(@nfs_bridge_mac)
 
       nfs1_init_pid = nil
       %w[nfs1 nfs2].each_with_index do |ct, i|
@@ -149,6 +171,7 @@ in
           "osctl ct set dns-resolver #{ct} 1.1.1.1",
           "osctl ct start #{ct}",
         )
+        machine.wait_until_container_online(ct, timeout: 60)
         container_apk(machine, ct, 'update', name: "Update APK indexes in #{ct}")
         container_apk(machine, ct, 'add', 'nfs-utils', 'iproute2', 'util-linux', name: "Install NFS utilities in #{ct}")
         if ct == 'nfs1'
