@@ -3,15 +3,17 @@ import ../../make-template.nix (
   let
     planPath = builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN";
     capturePath = builtins.getEnv "VPSADMINOS_LIVEPATCH_CAPTURE";
-    plan = builtins.fromJSON (builtins.readFile planPath);
-    capture = builtins.fromJSON (builtins.readFile capturePath);
-    sets = builtins.filter (candidate: candidate.id == row.setId) plan.sets;
-    set = builtins.head sets;
+    qualification = import ../../lib/livepatch-context.nix {
+      planJson = builtins.readFile planPath;
+      captureJson = builtins.readFile capturePath;
+      rowId = row.rowId;
+    };
+    set = qualification.planSet;
     selected = builtins.filter (oracle: builtins.elem oracle.id row.oracleIds) set.oracles;
   in
   assert planPath != "";
   assert capturePath != "";
-  assert builtins.length sets == 1;
+  assert row == qualification.row;
   assert builtins.length selected == builtins.length row.oracleIds;
   {
     instance = row.rowId;
@@ -27,14 +29,7 @@ import ../../make-template.nix (
           let
             adapterPath = repositoryRoot + "/${oracle.testAdapter}";
             adapter = import adapterPath {
-              inherit
-                capture
-                oracle
-                plan
-                pkgs
-                row
-                ;
-              qualificationSet = set;
+              inherit oracle pkgs qualification;
             };
           in
           assert lib.hasPrefix "os/livepatches/batches/" oracle.testAdapter;
@@ -80,13 +75,13 @@ import ../../make-template.nix (
           require 'json'
 
           ROW = ${rubyJson row}
+          ${import ../../lib/livepatch-context-ruby.nix { inherit qualification rubyJson; }}
           ORACLE_SCRIPTS = ${rubyJson oracleScripts}
 
           before(:suite) do
             machine.start
             machine.wait_until_online
-            @plan = JSON.parse(machine.succeeds('cat /etc/livepatch-qualification/plan.json')[1])
-            @capture = JSON.parse(machine.succeeds('cat /etc/livepatch-qualification/capture.json')[1])
+            @qualification = qualification_context
           end
 
           describe 'declared fix-local oracle', order: :defined do

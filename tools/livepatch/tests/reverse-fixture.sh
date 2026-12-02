@@ -190,3 +190,123 @@ RUBY
   F9_TEST_BASH=$BASH "$ruby" -c "$work/generic-reverse-convergence.rb" >/dev/null
   F9_TEST_BASH=$BASH "$ruby" "$work/generic-reverse-convergence.rb"
 }
+
+# Exercise the actual generated prelude and adapter before any workload command.
+# These synthetic inputs prove boundary binding, not capture/store realization.
+check_rendered_helper_context() {
+  "$ruby" - "$@" <<'RUBY'
+require 'json'
+
+script, prelude, plan_path, capture_path = ARGV
+prelude_source = File.binread(prelude)
+script_source = File.binread(script)
+class FirstWorkload < StandardError; end
+class ContextMachine
+  attr_reader :workloads
+
+  def initialize(plan, capture)
+    @plan = plan
+    @capture = capture
+    @workloads = 0
+  end
+
+  def succeeds(command, **)
+    case command
+    when 'cat /etc/livepatch-qualification/plan.json' then [0, @plan]
+    when 'cat /etc/livepatch-qualification/capture.json' then [0, @capture]
+    else
+      @workloads += 1
+      raise FirstWorkload
+    end
+  end
+end
+
+class ContextHarness
+  def initialize(machine)
+    @machine = machine
+  end
+
+  attr_reader :machine
+
+  def expect(actual)
+    Object.new.tap do |expectation|
+      expectation.define_singleton_method(:to) do |predicate|
+        raise 'preflight expectation failed' unless predicate.call(actual)
+      end
+    end
+  end
+
+  def eq(expected)
+    ->(actual) { actual == expected }
+  end
+end
+
+harness_class = Class.new(ContextHarness)
+harness_class.class_eval(prelude_source, prelude)
+expected = harness_class.const_get(:EXPECTED_QUALIFICATION)
+harness_class.const_set(:ROW, expected.fetch('row'))
+# Helpers historically use a top-level ROW constant; the templates define it.
+Object.const_set(:ROW, expected.fetch('row'))
+clone = ->(value) { JSON.parse(JSON.generate(value)) }
+cases = {
+  'valid' => nil,
+  'wrong-row' => ->(context) { context['row']['rowId'] = 'foreign-row' },
+  'wrong-plan-set' => ->(context) { context['planSet']['id'] = 'foreign-set' },
+  'wrong-captured-set' => ->(context) { context['capturedSet']['id'] = 'foreign-set' },
+  'wrong-member-identity' => ->(context) { context['capturedSet']['members'][0]['identity']['moduleSha256'] = '0' * 64 },
+  'wrong-plan-binding' => ->(context) { context['bindings']['planSha256'] = '0' * 64 },
+  'wrong-capture-binding' => ->(context) { context['bindings']['captureSha256'] = '0' * 64 },
+  'wrong-source-binding' => ->(context) { context['bindings']['sourceRevision'] = 'foreign-source' },
+  'wrong-lock-binding' => ->(context) { context['bindings']['flakeLockSha256'] = '0' * 64 },
+}
+cases.each do |label, mutation|
+  machine = ContextMachine.new(File.binread(plan_path), File.binread(capture_path))
+  harness = harness_class.new(machine)
+  context = clone.call(harness.qualification_context)
+  mutation.call(context) unless mutation.nil?
+  harness.instance_variable_set(:@qualification, context)
+  begin
+    harness.instance_eval(script_source, script)
+  rescue FirstWorkload
+    raise "#{label} reached workload" unless mutation.nil?
+    next
+  rescue RuntimeError
+    raise if mutation.nil?
+    raise "#{label} ran a workload before refusal" unless machine.workloads.zero?
+    next
+  end
+  raise "#{label} did not reach expected boundary"
+end
+wrong_row = clone.call(expected.fetch('row'))
+wrong_row['profileId'] = 'foreign-profile'
+Object.send(:remove_const, :ROW)
+Object.const_set(:ROW, wrong_row)
+harness_class.send(:remove_const, :ROW)
+harness_class.const_set(:ROW, wrong_row)
+machine = ContextMachine.new(File.binread(plan_path), File.binread(capture_path))
+begin
+  harness_class.new(machine).qualification_context
+rescue RuntimeError
+  raise 'wrong complete template row ran a workload' unless machine.workloads.zero?
+else
+  raise 'accepted wrong complete template row with unchanged row ID'
+end
+Object.send(:remove_const, :ROW)
+Object.const_set(:ROW, expected.fetch('row'))
+harness_class.send(:remove_const, :ROW)
+harness_class.const_set(:ROW, expected.fetch('row'))
+[['plan', "#{File.binread(plan_path)}\n", File.binread(capture_path)],
+ ['capture', File.binread(plan_path), "#{File.binread(capture_path)}\n"]].each do |label, plan, capture|
+  machine = ContextMachine.new(plan, capture)
+  harness = harness_class.new(machine)
+  begin
+    harness.qualification_context
+  rescue RuntimeError
+    raise "changed #{label} ran a workload" unless machine.workloads.zero?
+    next
+  end
+  raise "accepted changed canonical #{label} bytes"
+end
+puts "rendered helper context admission/refusal passed: #{expected.fetch('row').fetch('rowId')}"
+RUBY
+}

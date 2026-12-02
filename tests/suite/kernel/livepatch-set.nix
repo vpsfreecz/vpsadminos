@@ -17,17 +17,17 @@ else
     let
       planPath = builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN";
       capturePath = builtins.getEnv "VPSADMINOS_LIVEPATCH_CAPTURE";
-      plan = builtins.fromJSON (builtins.readFile planPath);
-      capture = builtins.fromJSON (builtins.readFile capturePath);
-      sets = builtins.filter (candidate: candidate.id == row.setId) plan.sets;
-      set = builtins.head sets;
-      capturedSets = builtins.filter (candidate: candidate.id == row.setId) capture.sets;
-      capturedSet = builtins.head capturedSets;
+      qualification = import ../../lib/livepatch-context.nix {
+        planJson = builtins.readFile planPath;
+        captureJson = builtins.readFile capturePath;
+        rowId = row.rowId;
+      };
+      set = qualification.planSet;
+      capturedSet = qualification.capturedSet;
     in
     assert planPath != "";
     assert capturePath != "";
-    assert builtins.length sets == 1;
-    assert builtins.length capturedSets == 1;
+    assert row == qualification.row;
     assert row.scope == "set";
     assert row.oracleIds == [ ];
     assert row.oracleShard == "none";
@@ -79,6 +79,7 @@ else
             require 'shellwords'
 
             ROW = ${rubyJson row}
+            ${import ../../lib/livepatch-context-ruby.nix { inherit qualification rubyJson; }}
             EXPECTED_SET = ${rubyJson set}
             EXPECTED_CAPTURE = ${rubyJson capturedSet}
             WORKLOAD_DIMENSIONS = %w[
@@ -125,19 +126,6 @@ else
             end
             # F9_GENERIC_REMOVAL_WAIT_END
 
-            # F6_GENERIC_CAPTURE_RELATION_BEGIN
-            def validate_capture_relation
-              planned_members = @set.fetch('members')
-              captured_members = @captured_set.fetch('members')
-              raise 'capture member count does not match plan' unless captured_members.length == planned_members.length
-
-              captured_members.each_with_index do |member, index|
-                planned_member = planned_members.fetch(index)
-                raise 'capture member release does not match plan' unless member.fetch('release') == planned_member.fetch('release')
-                raise 'planned member target does not match set target' unless planned_member.fetch('kernelVersion') == @set.fetch('kernelVersion')
-              end
-            end
-            # F6_GENERIC_CAPTURE_RELATION_END
 
             def validate_capture
               expect(@set).to eq(EXPECTED_SET)
@@ -145,7 +133,6 @@ else
               expect(ROW.fetch('oracleIds')).to eq([])
               expect(ROW.fetch('oracleShard')).to eq('none')
               expect(ROW.fetch('validator')).to eq('builtin/generic-livepatch-safety-v1')
-              validate_capture_relation
 
               @captured_set.fetch('members').each do |member|
                 identity = member.fetch('identity')
@@ -392,10 +379,9 @@ else
             before(:suite) do
               machine.start
               machine.wait_until_online
-              @plan = JSON.parse(machine.succeeds('cat /etc/livepatch-qualification/plan.json')[1])
-              @capture = JSON.parse(machine.succeeds('cat /etc/livepatch-qualification/capture.json')[1])
-              @set = @plan.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }.fetch(0)
-              @captured_set = @capture.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }.fetch(0)
+              @qualification = qualification_context
+              @set = @qualification.fetch('planSet')
+              @captured_set = @qualification.fetch('capturedSet')
             end
 
             describe 'generic catalog-selected livepatch set', order: :defined do

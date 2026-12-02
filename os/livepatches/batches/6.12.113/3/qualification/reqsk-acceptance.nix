@@ -4,6 +4,8 @@
   ciTools,
 }:
 let
+  repo = ../../../../../..;
+  fixtures = import ../../1/qualification/check.nix { inherit pkgs plan ciTools; };
   fixturePkgs = pkgs // {
     # Retain the emitted body and its Python input; only omit the bin directory.
     writeShellScriptBin =
@@ -20,10 +22,8 @@ let
   );
   helper = import ./helpers/tcp-reqsk-migration-timer-lifetime.nix {
     pkgs = fixturePkgs;
-    inherit plan row;
-    capture = { };
+    qualification = fixtures.fixtureContextFor row;
     oracle = { };
-    qualificationSet = builtins.head plan.sets;
   };
   operation = builtins.head ((builtins.head helper.modules) { }).environment.systemPackages;
   oracle = pkgs.writeText "reqsk-oracle.rb" helper.oracleScripts.operation-safety;
@@ -41,10 +41,10 @@ pkgs.runCommand "livepatch-reqsk-acceptance"
   ''
     mkdir "$out"
     bash -n ${operation}
-    bash -n ${./validators/tcp-reqsk-migration-timer-lifetime.sh}
-    shellcheck ${operation} ${./validators/tcp-reqsk-migration-timer-lifetime.sh}
+    bash -n ${repo}/os/livepatches/batches/6.12.113/3/qualification/validators/tcp-reqsk-migration-timer-lifetime.sh
+    shellcheck ${operation} ${repo}/os/livepatches/batches/6.12.113/3/qualification/validators/tcp-reqsk-migration-timer-lifetime.sh
     ruby -c ${oracle}
     python3 ${./reqsk-acceptance.py} ${operation} ${oracle} ${planFile} \
-      ${./validators/tcp-reqsk-migration-timer-lifetime.sh} \
+      ${repo}/os/livepatches/batches/6.12.113/3/qualification/validators/tcp-reqsk-migration-timer-lifetime.sh \
       > "$out/reqsk-acceptance.log" 2>&1
   ''

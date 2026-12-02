@@ -1,14 +1,14 @@
 {
-  capture,
   oracle,
-  plan,
   pkgs,
-  qualificationSet,
-  row,
+  qualification,
   profile,
 }:
 
 let
+  rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
+    inherit (pkgs) lib;
+  };
   inherit (profile)
     adapterPath
     fixId
@@ -397,7 +397,6 @@ let
     esac
   '';
 
-  expectedSetJson = builtins.toJSON qualificationSet;
   fixIdJson = builtins.toJSON fixId;
   oracleIdJson = builtins.toJSON oracleId;
   operationKindJson = builtins.toJSON operationKind;
@@ -496,18 +495,11 @@ let
       }
     end
 
-    expected_set = JSON.parse(${builtins.toJSON expectedSetJson})
-    plan_sets = @plan.fetch('sets').select do |candidate|
-      candidate.fetch('id') == ROW.fetch('setId')
-    end
-    captured_sets = @capture.fetch('sets').select do |candidate|
-      candidate.fetch('id') == ROW.fetch('setId')
-    end
-    expect(plan_sets.length).to eq(1)
-    expect(captured_sets.length).to eq(1)
-    plan_set = plan_sets.fetch(0)
-    captured_set = captured_sets.fetch(0)
-    expect(plan_set).to eq(expected_set)
+    expected_qualification = ${rubyJson qualification}
+    raise 'qualification context does not match helper' unless @qualification == expected_qualification
+    raise 'qualification row does not match helper' unless ROW == @qualification.fetch('row')
+    plan_set = @qualification.fetch('planSet')
+    captured_set = @qualification.fetch('capturedSet')
     validate_core_capture_relation(plan_set, captured_set)
     expect(ROW.fetch('scope')).to eq('fix')
     expect(ROW.fetch('role')).to eq('operation-safety')

@@ -1,13 +1,13 @@
 {
-  capture,
   oracle,
-  plan,
   pkgs,
-  qualificationSet,
-  row,
+  qualification,
 }:
 
 let
+  rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
+    inherit (pkgs) lib;
+  };
   operationTool = pkgs.writeShellScriptBin "nfsd-sequence-operation" ''
     set -euo pipefail
     state=/run/nfsd-sequence-operation
@@ -191,14 +191,11 @@ let
     require 'json'
     require 'shellwords'
 
-    expected_set = JSON.parse(${builtins.toJSON (builtins.toJSON qualificationSet)})
-    plan_sets = @plan.fetch('sets').select { |set| set.fetch('id') == ROW.fetch('setId') }
-    captured_sets = @capture.fetch('sets').select { |set| set.fetch('id') == ROW.fetch('setId') }
-    expect(plan_sets.length).to eq(1)
-    expect(captured_sets.length).to eq(1)
-    plan_set = plan_sets.fetch(0)
-    captured_set = captured_sets.fetch(0)
-    expect(plan_set).to eq(expected_set)
+    expected_qualification = ${rubyJson qualification}
+    raise 'qualification context does not match helper' unless @qualification == expected_qualification
+    raise 'qualification row does not match helper' unless ROW == @qualification.fetch('row')
+    plan_set = @qualification.fetch('planSet')
+    captured_set = @qualification.fetch('capturedSet')
     expect(plan_set.fetch('kernelVersion')).to eq('6.12.48')
     expect(plan_set.fetch('members').length).to eq(1)
     expect(captured_set.fetch('members').length).to eq(plan_set.fetch('members').length)

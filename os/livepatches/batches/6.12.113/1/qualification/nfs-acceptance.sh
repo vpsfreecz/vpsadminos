@@ -335,56 +335,7 @@ RUBY
     | if length == 1 then .[0] else error("NFS row is not unique") end' \
     "$work/nfs-plan-multi.json" >"$work/nfs-row-multi.json"
 
-  cat >"$work/nfs-multi-preflight.rb" <<'RUBY'
-require 'json'
-
-class PreflightExpectation
-  def initialize(value)
-    @value = value
-  end
-
-  def to(matcher)
-    raise "preflight expectation failed: #{@value.inspect}" unless matcher.call(@value)
-  end
-end
-
-def expect(value)
-  PreflightExpectation.new(value)
-end
-
-def eq(expected)
-  ->(actual) { actual == expected }
-end
-
-class FirstMachineOperation < StandardError; end
-class FirstMachineSentinel
-  def succeeds(*)
-    raise FirstMachineOperation, 'first machine operation reached'
-  end
-end
-
-@plan = JSON.parse(File.binread(ARGV.fetch(1)))
-@capture = JSON.parse(File.binread(ARGV.fetch(2)))
-Object.const_set(:ROW, JSON.parse(File.binread(ARGV.fetch(3))))
-def machine
-  @machine ||= FirstMachineSentinel.new
-end
-
-oracle = File.binread(ARGV.fetch(0))
-prefix, suffix = oracle.split("\nvendor = machine.succeeds", 2)
-raise 'NFS first machine boundary is missing or duplicated' if suffix.nil? || suffix.include?("\nvendor = machine.succeeds")
-eval(prefix, TOPLEVEL_BINDING, ARGV.fetch(0))
-begin
-  eval("vendor = machine.succeeds" + suffix.lines.fetch(0), TOPLEVEL_BINDING, ARGV.fetch(0))
-rescue FirstMachineOperation => error
-  raise unless error.message == 'first machine operation reached'
-else
-  raise 'NFS selector did not stop at the first machine operation'
-end
-puts 'NFS target-second multi-set preflight reached the first machine operation'
-RUBY
-  "$ruby" "$work/nfs-multi-preflight.rb" "$nfs_oracle_script" \
-    "$work/nfs-plan-multi.json" "$work/nfs-capture-multi.json" "$work/nfs-row-multi.json"
+  # Matching single/two-set helper renders are exercised by check_rendered_helper_context.
 
   jq '
     . as $source
@@ -398,6 +349,8 @@ RUBY
             "6.12.113.2--fix-synthetic-successor-synthetic-successor-oracle--"
             + .platformId
           )
+        | .id = "synthetic-successor-oracle"
+        | .fixId = "synthetic-successor"
         | .profileId = "fix/synthetic-successor/synthetic-successor-oracle"
         | .role = "fixed-path"
         | .oracleIds = ["synthetic-successor-oracle"]
