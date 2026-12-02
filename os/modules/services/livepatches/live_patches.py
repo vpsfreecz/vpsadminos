@@ -68,6 +68,97 @@ class TaskActionFailure(Refusal):
         self.cleanup_confirmed = cleanup_confirmed
 
 
+class LifecycleEvents:
+    """Best-effort diagnostics, never lifecycle authority or a durable ledger."""
+    EVENTS = {"command_start", "command_end", "operation_start", "operation_resume", "operation_end",
+              "kernel_action", "convergence_start", "convergence_observed", "convergence_end",
+              "assistance_consent", "assistance_round", "pause_action", "metadata_action",
+              "refusal", "exception", "interruption"}
+    ACTIONS = {"load", "unload", "cancel", "recover", "insert", "enable", "disable", "remove",
+               "poll", "sample", "consent", "pause", "link", "receipt", "marker"}
+    RESULTS = {"started", "pending", "observed", "succeeded", "skipped", "refused", "failed", "interrupted"}
+
+    def __init__(self, command, ordinal, clock=time.monotonic):
+        self.command, self.ordinal, self.clock = command, ordinal, clock
+        self.invocation_id, self.pid = str(uuid.uuid4()), os.getpid()
+        self.seq, self.errors, self.observation_seq = 0, 0, 0
+        self.initialized, self.disabled = False, False
+        self.observations = {}
+
+    def remember(self, key, value, module=None):
+        if os.getpid() != self.pid:
+            return
+        try:
+            self.observation_seq += 1
+            self.observations[(key, module)] = {"value": value, "observation_seq": self.observation_seq,
+                                                "monotonic": self.clock()}
+        except Exception:
+            self.errors += 1
+
+    def emit(self, event, action, result, priority, batch=None, **fields):
+        if os.getpid() != self.pid or self.disabled:
+            return
+        try:
+            assert event in self.EVENTS and action in self.ACTIONS and result in self.RESULTS
+            self.seq += 1
+            receipt = self.observations.get(("receipt", batch.name if batch else None), {}).get("value") or {}
+            target = fields.pop("target", None)
+            message = {"schema_version": 1, "invocation_id": self.invocation_id, "seq": self.seq,
+                       "controller_pid": self.pid, "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                       "monotonic": self.clock(), "event": event, "action": action, "result": result,
+                       "command": self.command, "requested_ordinal": self.ordinal,
+                       "ordinal": batch.ordinal if batch else None, "module": batch.name if batch else None,
+                       "canonical_module": batch.data["variants"][0]["name"] if batch and "variants" in batch.data else None,
+                       "direction": "forward" if target == 1 else "reverse" if target == 0 else None,
+                       "goal": "active" if target == 1 else "absent" if target == 0 else None,
+                       "boot_id": self.observations.get(("boot", None), {}).get("value"),
+                       "current_release": None, "expected_release": batch.data["published" if target else "rollback"] if batch and target is not None else None,
+                       "receipt_phase": receipt.get("phase"), "origin": receipt.get("origin"),
+                       "kernel_before": None, "kernel_after": None,
+                       "kernel_observation": self.observations.get(("kernel", batch.name)) if batch else None,
+                       "release_observation": self.observations.get(("release", None)),
+                       "truncated_fields": [], "emission_errors": self.errors}
+            message.update(fields)
+            for key, limit in (("detail", 256), ("comm", 64)):
+                if key in message:
+                    value = str(message[key])
+                    if len(value) > limit:
+                        message[key + "_total"] = len(value)
+                        message["truncated_fields"].append(key)
+                    message[key] = value[:limit]
+            if "tids" in message:
+                message["tids_total"] = len(message["tids"])
+                if len(message["tids"]) > 32:
+                    message["truncated_fields"].append("tids")
+                message["tids"] = message["tids"][:32]
+            def encode():
+                return json.dumps(message, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            encoded = encode()
+            if len(encoded.encode("ascii")) > 4096 and "detail" in message:
+                message.pop("detail")
+                if "detail" not in message["truncated_fields"]:
+                    message["truncated_fields"].append("detail")
+                encoded = encode()
+            while len(encoded.encode("ascii")) > 4096 and message.get("tids"):
+                message["tids"] = message["tids"][:len(message["tids"]) // 2]
+                if "tids" not in message["truncated_fields"]:
+                    message["truncated_fields"].append("tids")
+                encoded = encode()
+            if len(encoded.encode("ascii")) > 4096:
+                self.errors += 1
+                return
+            if not self.initialized:
+                self.initialized = True
+                try:
+                    syslog.openlog(ident="live-patches", logoption=syslog.LOG_PID, facility=syslog.LOG_USER)
+                except Exception:
+                    self.disabled = True
+                    raise
+            syslog.syslog(priority, encoded)
+        except Exception:
+            self.errors += 1  # Do not recurse, retry, or swallow control-flow exceptions.
+
+
 def require(condition, message, collection=False):
     if not condition:
         raise Refusal(message, collection)
@@ -872,7 +963,9 @@ class Batch:
 
     def state(self):
         require(self.patch.is_dir(), f"missing livepatch state directory {self.patch}")
-        return tuple(self.manager.boolean(self.patch / field) for field in ("enabled", "transition", "replace"))
+        value = tuple(self.manager.boolean(self.patch / field) for field in ("enabled", "transition", "replace"))
+        self.manager.remember("kernel", value, self.name)
+        return value
 
     def report(self):
         fields = []
@@ -941,12 +1034,14 @@ class Batch:
             require(self.link.resolve(strict=True) == tree, f"resolved module-tree symlink {self.link} is not owned by this batch")
         except (OSError, RuntimeError) as error:
             raise Refusal(f"cannot resolve module-tree symlink {self.link}", True) from error
+        self.manager.event("metadata_action", "link", "observed", batch=self, mutation="verify")
 
     def ensure_link(self):
         tree = self.manager.module_tree()
         if not present(self.link):
             self.link.parent.mkdir(parents=True, exist_ok=True)
             self.link.symlink_to(tree)
+            self.manager.event("metadata_action", "link", "succeeded", batch=self, mutation="create")
         self.verify_link()
 
     def phase(self):
@@ -988,6 +1083,7 @@ class Batch:
     def publish(self):
         if present(self.marker):
             require(self.marker.is_file() and not self.marker.is_symlink(), f"applied marker {self.marker} is not a regular file")
+            self.manager.event("metadata_action", "marker", "skipped", batch=self, mutation="retain", target=1)
             return
         self.marker.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.marker.with_name(self.marker.name + f".tmp.{os.getpid()}")
@@ -1001,6 +1097,7 @@ class Batch:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.marker)
+            self.manager.event("metadata_action", "marker", "succeeded", syslog.LOG_NOTICE, self, mutation="publish", target=1)
         except (OSError, Refusal) as error:
             if created:
                 temporary.unlink(missing_ok=True)
@@ -1077,6 +1174,7 @@ class Batch:
                         "unexpected applied marker during operation")
             require(operation["direction"] != "load" or operation["goal"] == "active", "conflicting load intent")
             require(operation["direction"] != "unload" or operation["goal"] == "absent", "conflicting unload intent")
+            self.manager.remember("receipt", {key: operation[key] for key in ("bootId", "direction", "goal", "phase", "origin")}, self.name)
             return operation
         except (OSError, ValueError, TypeError) as error:
             raise Refusal(f"cannot read operation receipt: {error}") from error
@@ -1092,6 +1190,10 @@ class Batch:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.operation_path)
+            self.manager.receipts_written.add(self.name)
+            self.manager.remember("receipt", {key: operation[key] for key in ("bootId", "direction", "goal", "phase", "origin")}, self.name)
+            self.manager.event("metadata_action", "receipt", "succeeded", syslog.LOG_INFO, self,
+                               mutation="write", target=1 if operation["goal"] == "active" else 0)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -1110,6 +1212,8 @@ class Batch:
     def clear_operation(self):
         if self.operation() is not None:
             self.operation_path.unlink()
+            self.manager.event("metadata_action", "receipt", "succeeded", batch=self, mutation="clear")
+            self.manager.remember("receipt", None, self.name)
 
     def verify_active(self):
         self.identity()
@@ -1137,23 +1241,60 @@ class Batch:
 
     def wait_window(self, target):
         self.manager.progress(f"waiting for {'forward' if target else 'reverse'} convergence: ordinal {self.ordinal}, module {self.name}, up to {self.manager.runtime['pollAttempts']} polls at {self.manager.runtime['pollInterval']} seconds")
+        self.manager.event("convergence_start", "poll", "started", batch=self, target=target,
+                           poll_bound=self.manager.runtime["pollAttempts"], poll_interval=self.manager.runtime["pollInterval"])
+        observed, reads = None, 0
+        def observation(state, attempt, read):
+            nonlocal observed
+            if state != observed:
+                self.manager.event("convergence_observed", "poll", "observed", batch=self, target=target,
+                                   attempt=attempt, read=read, kernel_after=state)
+                observed = state
+        def end(done, reason=None):
+            self.manager.event("convergence_end", "poll", "succeeded" if done else "pending",
+                               syslog.LOG_INFO if done else syslog.LOG_WARNING, self, target=target,
+                               polls=reads, reason=reason, kernel_after=observed if target else None)
+            return done
         for attempt in range(self.manager.runtime["pollAttempts"]):
+            reads = attempt + 1
+            prior_observation = self.manager.events.observation_seq if self.manager.events else None
             if self.converged(target):
-                return True
+                if target:
+                    observation((1, 0, 0), reads, "first")
+                return end(True)
+            if target and self.manager.events:
+                first = self.manager.events.observations.get(("kernel", self.name), {})
+                if first.get("observation_seq", 0) > prior_observation:
+                    observation(first["value"], reads, "first")
             try:
                 enabled, transition, replace = self.state()
             except Refusal:
                 if target == 0 and self.converged(0):
-                    return True
+                    return end(True)
+                self.manager.event("convergence_end", "poll", "refused", syslog.LOG_WARNING, self,
+                                   target=target, polls=reads, observation_failed="second", kernel_after=None)
                 self.report()
                 raise
-            if target == 1 and (enabled, transition, replace) == (1, 0, 0):
-                return True
+            state = (enabled, transition, replace)
+            observation(state, reads, "second")
+            if target == 1 and state == (1, 0, 0):
+                return end(True)
+            if replace or enabled != target or not (transition == 1 or target == 0 and transition == 0):
+                self.manager.event("convergence_end", "poll", "refused", syslog.LOG_WARNING, self,
+                                   target=target, polls=reads, kernel_after=state, reason="invalid_state")
             require(not replace, f"{self.name} unexpectedly has replace=1")
             require(enabled == target and (transition == 1 or target == 0 and transition == 0),
                     f"{self.name} entered an unexpected state: target={target}, enabled={enabled}, transition={transition}, replace={replace}")
             self.manager.poll_sleep(attempt)
-        return self.converged(target)
+        prior_observation = self.manager.events.observation_seq if self.manager.events else None
+        done = self.converged(target)
+        if done and target:
+            observation((1, 0, 0), reads, "final")
+        elif target and self.manager.events:
+            final = self.manager.events.observations.get(("kernel", self.name), {})
+            if final.get("observation_seq", 0) > prior_observation:
+                observation(final["value"], reads, "final")
+        return end(done, None if done else "deadline")
 
     def check_pending_release(self, target):
         operation = self.operation()
@@ -1197,6 +1338,7 @@ class Batch:
             require(operation is not None or selective, "markerless legacy transition requires explicit load ORDINAL")
             self.intent("load", "active")
         elif phase == "complete-unmarked":
+            self.manager.operation_action = "recover"
             require(operation is not None or selective, "markerless completion requires explicit load ORDINAL")
             self.verify_active()
             self.intent("load", "active")
@@ -1204,6 +1346,7 @@ class Batch:
             self.verify_active()
             self.manager.admitted(self, "load", 1)
             self.clear_operation()
+            self.manager.operation_result = "skipped"
             return
         else:
             raise Refusal(f"{self.name} is not safe to load from state {phase}")
@@ -1231,12 +1374,16 @@ class Batch:
         if present(self.link):
             self.verify_link()
             self.link.unlink()
+            self.manager.event("metadata_action", "link", "succeeded", batch=self, mutation="remove")
         if present(self.marker):
             require(marker_required and self.marker.is_file() and not self.marker.is_symlink(), "unexpected applied marker during cancellation cleanup")
             self.marker.unlink()
+            self.manager.event("metadata_action", "marker", "succeeded", batch=self, mutation="remove", target=0)
         # Original marker may now be gone; remove only the previously verified receipt.
         if present(self.operation_path):
             self.operation_path.unlink()
+            self.manager.event("metadata_action", "receipt", "succeeded", batch=self, mutation="clear", target=0)
+            self.manager.remember("receipt", None, self.name)
 
     def unload(self):
         operation = self.operation()
@@ -1251,6 +1398,7 @@ class Batch:
         phase = self.phase()
         if phase == "absent":
             self.manager.check_release(self.data["rollback"], "unload no-op")
+            self.manager.operation_result = "skipped"
             return
         if phase in ("disabled-present", "cleanup-pending"):
             if present(self.link) or self.module.is_dir():
@@ -1344,6 +1492,11 @@ class Manager:
         self.config = config
         self.runtime = config["runtime"]
         self.receipt_uid = os.geteuid() if self.runtime["receiptUid"] == -1 else self.runtime["receiptUid"]
+        self.events = None
+        self.completed_prefix, self.pending_ordinal, self.pending_phase = None, None, None
+        self.receipts_written = set()
+        self.cleanup_observation = None
+        self.operation_action = None
         self.count = len(config["batches"])
         self.names = {v["name"] for b in config["batches"] for v in b["variants"]}
 
@@ -1380,12 +1533,35 @@ class Manager:
     def audit(self, message):
         if not self.interactive():
             self.log(message)
-            return
+
+    def remember(self, key, value, module=None):
+        if self.events is not None:
+            self.events.remember(key, value, module)
+
+    def event(self, event, action, result, priority=syslog.LOG_INFO, batch=None, **fields):
+        # The child and any parent boundary with a live guardian are silent.
+        guard = self.active_guard
+        if self.events is not None and (guard is None or guard.pid is None):
+            self.events.emit(event, action, result, priority, batch, **fields)
+
+    def perform(self, batch, verb, **arguments):
+        self.operation_action = "recover" if verb == "load" and self.pending_phase == "complete-unmarked" else verb
+        self.operation_result = "succeeded"
+        target = 1 if verb == "load" else 0 if verb == "unload" else None
+        self.event("operation_start", self.operation_action, "started", syslog.LOG_NOTICE, batch, target=target)
+        receipt = self.events.observations.get(("receipt", batch.name), {}).get("value") if self.events else None
+        if receipt and batch.name not in self.receipts_written:
+            self.event("operation_resume", verb, "observed", syslog.LOG_NOTICE, batch,
+                       target=1 if receipt["goal"] == "active" else 0,
+                       receipt_direction=receipt["direction"], receipt_boot_id=receipt["bootId"])
         try:
-            syslog.openlog("live-patches")
-            syslog.syslog(syslog.LOG_NOTICE, str(message))
-        except (OSError, ValueError, RuntimeError):
-            pass  # Audit delivery must never bypass signal or resume cleanup.
+            getattr(batch, verb)(**arguments)
+        except BaseException as error:
+            self.event("operation_end", self.operation_action, "interrupted" if isinstance(error, KeyboardInterrupt) else "refused" if isinstance(error, Refusal) else "failed",
+                       syslog.LOG_WARNING if isinstance(error, (KeyboardInterrupt, Refusal)) else syslog.LOG_ERR,
+                       batch, target=self.current_target, error_class=type(error).__name__, detail=str(error))
+            raise
+        self.event("operation_end", self.operation_action, self.operation_result, syslog.LOG_NOTICE, batch, target=self.current_target)
 
     def admitted(self, batch, verb, target):
         self.current_batch, self.current_target = batch, target
@@ -1394,6 +1570,10 @@ class Manager:
     def snapshot(self, batch, target, phase):
         self.progress(f"collecting blocker {phase}: ordinal {batch.ordinal}, module {batch.name}")
         sample = collect_tasks(self, batch, target)
+        self.event("assistance_round", "sample", "observed", batch=batch, target=target, phase=phase,
+                   discovery_complete=sample.complete, global_valid=sample.global_valid,
+                   processes=len(sample.groups), threads=sum(len(group.tasks) for group in sample.groups.values()),
+                   ineligible_processes=len(sample.ineligible), truncated=sample.truncated)
         self.progress(f"blocker {phase} collected: discovery={'finished' if sample.complete else 'partial'}, processes={len(sample.groups)}, threads={sum(len(group.tasks) for group in sample.groups.values())}")
         return sample
 
@@ -1426,11 +1606,23 @@ class Manager:
         self.log(f"interrupted: ordinal={batch.ordinal}, module={batch.name}; {outcome}; retained receipt={batch.operation_path}; resume the same command or run cancel {batch.ordinal} to reverse a pending transition")
 
     def command(self, name, *arguments):
+        action = {"insmod": "insert", "rmmod": "remove", "disable": "disable", "enable": "enable"}.get(name)
+        batch = self.current_batch
+        if action:
+            before = self.events.observations.get(("kernel", batch.name), {}).get("value") if self.events and batch else None
+            self.event("kernel_action", action, "started", syslog.LOG_NOTICE, batch,
+                       target=self.current_target, kernel_before=before)
         try:
             result = subprocess.run(self.config["commands"][name] + list(arguments), check=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if action:
+                self.event("kernel_action", action, "observed", syslog.LOG_NOTICE, batch,
+                           target=self.current_target, subprocess_status=0)
             return result.stdout.rstrip("\n")
         except (OSError, subprocess.SubprocessError) as error:
+            if action:
+                self.event("kernel_action", action, "failed", syslog.LOG_ERR, batch,
+                           target=self.current_target, error_class=type(error).__name__, kernel_after=None)
             raise Refusal(f"{name} command failed", True) from error
 
     def read(self, path):
@@ -1462,7 +1654,9 @@ class Manager:
 
     def uname(self):
         try:
-            return self.command("uname", "-r")
+            value = self.command("uname", "-r")
+            self.remember("release", value)
+            return value
         except Refusal as error:
             raise Refusal("cannot read uname release", True) from error
 
@@ -1538,6 +1732,8 @@ class Manager:
                 raise Refusal(f"configured stack has inconsistent state at ordinal {ordinal}")
         if pending is None:
             self.check_release(self.config["nativeModDir"] if not tip else self.batch(tip).data["published"], "stack preflight")
+        self.completed_prefix, self.pending_ordinal = tip, pending[0] if pending else None
+        self.pending_phase = pending[1] if pending else None
         return tip, pending
 
     def inventory(self, json_output=False):
@@ -1719,35 +1915,41 @@ class Manager:
 
     def mutate(self, verb, ordinal):
         tip, pending = self.scan()
+        if ordinal is None and pending is None and tip == (self.count if verb == "load" else 0):
+            self.event("operation_end", verb, "skipped", syslog.LOG_NOTICE, completed_prefix=tip)
         if verb == "load":
             if ordinal is not None:
                 if ordinal <= tip:
-                    self.admitted(self.batch(ordinal), "load", 1)
+                    batch = self.batch(ordinal)
+                    self.admitted(batch, "load", 1)
+                    self.event("operation_end", "load", "skipped", syslog.LOG_NOTICE, batch, target=1)
                     return
                 require(ordinal == tip + 1, f"ordinal {ordinal} is not the next configured batch")
                 require(pending is None or pending[0] == ordinal and pending[1] in ("forward-transition", "complete-unmarked", "insertion-pending"), f"ordinal {ordinal} cannot be loaded while ordinal {pending}")
-                self.batch(ordinal).load(selective=True)
+                self.perform(self.batch(ordinal), "load", selective=True)
                 new_tip, new_pending = self.scan()
                 require(new_tip == ordinal and new_pending is None, f"ordinal {ordinal} did not become the verified active tip")
                 return
             while tip != self.count or pending:
                 next_ordinal = tip + 1
                 require(pending is None or pending[0] == next_ordinal and pending[1] in ("forward-transition", "complete-unmarked", "insertion-pending"), f"configured stack cannot continue from ordinal {pending}")
-                self.batch(next_ordinal).load()
+                self.perform(self.batch(next_ordinal), "load")
                 tip, pending = self.scan()
         else:
             if ordinal is not None and pending is None and not tip:
                 require(ordinal == 1, f"ordinal {ordinal} is not the active tip")
+                self.event("operation_end", "unload", "skipped", syslog.LOG_NOTICE, target=0, ordinal=ordinal)
                 return
             while pending or tip:
                 target = pending[0] if pending else tip
                 if ordinal is not None:
                     if pending is None and ordinal == tip + 1:
+                        self.event("operation_end", "unload", "skipped", syslog.LOG_NOTICE, target=0, ordinal=ordinal)
                         return
                     require(ordinal == target, f"ordinal {ordinal} is not the active tip")
                 require(pending is None or pending[1] in ("reverse-transition", "disabled-present", "cleanup-pending", "unload-pending"),
                         f"configured stack cannot unload from ordinal {target} state {pending}")
-                self.batch(target).unload()
+                self.perform(self.batch(target), "unload")
                 tip, pending = self.scan()
                 if ordinal is not None:
                     require(tip == ordinal - 1 and pending is None, f"ordinal {ordinal} did not leave the expected prefix")
@@ -1757,6 +1959,7 @@ class Manager:
         try:
             value = (Path(self.runtime["procRoot"]) / "sys/kernel/random/boot_id").read_text().strip()
             require(str(uuid.UUID(value)) == value, "invalid boot ID", True)
+            self.remember("boot", value)
             return value
         except (OSError, ValueError) as error:
             raise Refusal(f"cannot collect boot ID: {error}", True) from error
@@ -1824,14 +2027,22 @@ class Manager:
         self.log("Pausing processes can affect application timeouts and leases.")
         if self.approved:
             self.audit("--yes approves pause/resume assistance for this invocation")
+            self.event("assistance_consent", "consent", "succeeded", syslog.LOG_NOTICE, batch,
+                       target=target, mode="yes", processes=count)
             return True
         if not sys.stdin.isatty():
             self.log(f"no TTY: repeat the exact command with --yes to approve assistance; inspect live-patches blockers {batch.ordinal}")
+            self.event("assistance_consent", "consent", "refused", syslog.LOG_WARNING, batch,
+                       target=target, mode="non_tty", processes=count)
             return False
         self.log("Pause and resume blockers until the transition completes? [y/N]")
         while not batch.converged(target):
             if select.select([sys.stdin], [], [], 1)[0]:
-                return sys.stdin.readline().strip().lower() in ("y", "yes")
+                approved = sys.stdin.readline().strip().lower() in ("y", "yes")
+                self.event("assistance_consent", "consent", "succeeded" if approved else "refused",
+                           syslog.LOG_NOTICE if approved else syslog.LOG_WARNING, batch,
+                           target=target, mode="tty", processes=count)
+                return approved
         return False  # The caller checks convergence before treating this as decline.
 
     def space_samples(self, batch, target):
@@ -1917,6 +2128,11 @@ class Manager:
                 round_number += 1
                 self.progress(f"Round {round_number}: {len(groups)} process{'es' if len(groups) != 1 else ''} to pause, {thread_count} blocking thread{'s' if thread_count != 1 else ''}")
                 self.audit(f"assistance round {round_number}: current processes={len(current)}, current threads={thread_count}, eligible processes={len(groups)}, new processes={len(current - previous)}, exited processes={len(previous - current)}")
+                self.event("assistance_round", "sample", "observed", batch=batch, target=target,
+                           round=round_number, processes=len(current), threads=thread_count,
+                           eligible_processes=len(groups), ineligible_processes=len(first.ineligible | second.ineligible),
+                           new_processes=len(current - previous), exited_processes=len(previous - current),
+                           discovery_complete=first.complete and second.complete)
                 if not self.interactive():
                     self.log(current_display)
                 # History is bounded to this round's live identities; it never
@@ -1925,23 +2141,44 @@ class Manager:
                 for index, group in enumerate(groups, 1):
                     if batch.converged(target):
                         return completed()
-                    require(self.global_state(batch) == second.state and self.boot_id() == second.boot,
-                            "transition identity changed after approval")
-                    batch.identity()
-                    batch.verify_link()
+                    identity = (group.pid, group.start)
+                    task_fields = {"tgid": group.pid, "start": group.start, "comm": ", ".join(sorted({task["comm"] for task in group.tasks.values()})),
+                                   "tids": sorted(group.tasks), "round": round_number, "repeat": repeats[identity] + 1}
+                    self.event("pause_action", "pause", "started", syslog.LOG_NOTICE, batch,
+                               target=target, **task_fields, admission="pending", stop_issued=False)
                     try:
-                        if group.exited():
-                            self.log(f"TGID {group.pid} exited; skipped without signaling a replacement")
-                            continue
-                        if group.revalidate(1 - target) is False:
-                            self.log(f"TGID {group.pid} has no surviving persistent blocker; skipped this round")
-                            continue
+                        require(self.global_state(batch) == second.state and self.boot_id() == second.boot,
+                                "transition identity changed after approval")
+                        batch.identity()
+                        batch.verify_link()
+                        try:
+                            if group.exited():
+                                self.log(f"TGID {group.pid} exited; skipped without signaling a replacement")
+                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                           target=target, **task_fields, reason="original_group_exited",
+                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                                continue
+                            if group.revalidate(1 - target) is False:
+                                self.log(f"TGID {group.pid} has no surviving persistent blocker; skipped this round")
+                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                           target=target, **task_fields, reason="no_persistent_blocker",
+                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                                continue
+                        except (OSError, ValueError, Refusal) as error:
+                            if isinstance(error, OSError) and group.exited():
+                                self.log(f"TGID {group.pid} exited; skipped")
+                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                           target=target, **task_fields, reason="original_group_exited",
+                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                                continue
+                            raise TaskActionFailure(f"action admission refused for TGID {group.pid} start={group.start}: {error}",
+                                                    cleanup_confirmed=True) from error
                     except (OSError, ValueError, Refusal) as error:
-                        if isinstance(error, OSError) and group.exited():
-                            self.log(f"TGID {group.pid} exited; skipped")
-                            continue
-                        raise TaskActionFailure(f"action admission refused for TGID {group.pid} start={group.start}: {error}",
-                                                cleanup_confirmed=True) from error
+                        self.event("pause_action", "pause", "refused", syslog.LOG_WARNING, batch,
+                                   target=target, **task_fields, reason="admission_refused", admission="refused",
+                                   stop_issued=False, cleanup="not_required", cleanup_confirmed=True,
+                                   error_class=type(error).__name__, detail=str(error))
+                        raise
                     identity = (group.pid, group.start)
                     repeats[identity] += 1
                     self.audit(f"assistance round {round_number}: process tgid={group.pid}, start={group.start}, pause count={repeats[identity]}")
@@ -1968,14 +2205,32 @@ class Manager:
                             self.confirmed_actions += 1
                             self.progress(f"{label}: {'exited' if outcome == 'EXIT' else 'resumed'} {process}")
                             self.audit(f"process resumed or exited: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, outcome={outcome}")
+                        self.cleanup_observation = True
+                        self.event("pause_action", "pause", "succeeded" if stopped else "skipped", syslog.LOG_NOTICE, batch,
+                                   target=target, **task_fields, guardian_outcome=outcome,
+                                   stop_issued=stopped, cleanup_confirmed=True, cleanup="exit" if outcome == "EXIT" else "resume" if stopped else "no_stop")
                         self.active_guard = None
                     try:
                         self.active_guard = PauseGuardian(group, clock=self.clock, cleanup=cleaned)
                         outcome = self.active_guard.pause(progressed=lambda: batch.converged(target), before_stop=before_stop)
                         self.active_guard = None
-                    except InterruptedError:
+                    except (InterruptedError, OperationInterrupted) as error:
+                        guard = self.active_guard
+                        terminal = guard.terminal if guard is not None else None
+                        fallback = isinstance(error.__cause__, TaskActionFailure) and error.__cause__.cleanup_confirmed
+                        confirmed = fallback or guard is None or bool(terminal and (not terminal["stopped"] or terminal["resumed"]))
+                        self.cleanup_observation = confirmed
+                        self.event("pause_action", "pause", "interrupted", syslog.LOG_WARNING if confirmed else syslog.LOG_CRIT,
+                                   batch, target=target, **task_fields, cleanup_confirmed=confirmed,
+                                   guardian_outcome=terminal["outcome"] if terminal else None,
+                                   cleanup="fallback" if fallback else "guardian", protocol_failure=bool(error.__cause__))
                         raise
                     except (OSError, Refusal) as error:
+                        confirmed = getattr(error, "cleanup_confirmed", False)
+                        self.cleanup_observation = confirmed
+                        self.event("pause_action", "pause", "failed", syslog.LOG_ERR if confirmed else syslog.LOG_CRIT,
+                                   batch, target=target, **task_fields, cleanup_confirmed=confirmed,
+                                   error_class=type(error).__name__, detail=str(error))
                         raise TaskActionFailure(f"task-pause action failed for TGID {group.pid} start={group.start}; cleanup attempted: {error}") from error
                     self.audit(f"action-outcome={outcome}")
                     if self.interactive() and str(outcome).startswith("skipped:"):
@@ -2004,7 +2259,7 @@ class Manager:
         tip, pending = self.scan()
         require(pending is not None and pending[0] == ordinal and ordinal == tip + 1,
                 "cancel requires the unique configured partial tip and absent descendants")
-        self.batch(ordinal).cancel()
+        self.perform(self.batch(ordinal), "cancel")
         self.scan()
 
     @staticmethod
@@ -2031,6 +2286,44 @@ class Manager:
         return verb, ordinal, approved, json_output
 
     def run(self, arguments):
+        mutation = bool(arguments) and arguments[0] in ("load", "unload", "cancel")
+        if not mutation:
+            self.events = None
+            return self.run_command(arguments)
+        verb, ordinal = arguments[0], None
+        try:
+            _, ordinal, _, _ = self.parse(arguments, self.count)
+        except Refusal:
+            pass  # The ordinary parser below remains the refusal authority.
+        try:
+            self.events = LifecycleEvents(verb, ordinal, self.clock)
+        except Exception:
+            self.events = None
+        try:
+            self.event("command_start", verb, "started", syslog.LOG_NOTICE)
+            status = self.run_command(arguments)
+        except BaseException as error:
+            interrupted = isinstance(error, KeyboardInterrupt)
+            cleanup = self.cleanup_observation
+            unconfirmed = isinstance(error, TaskActionFailure) and not (cleanup if cleanup is not None else error.cleanup_confirmed)
+            result = "interrupted" if interrupted else "refused" if isinstance(error, Refusal) else "failed"
+            io_failure = isinstance(error, OSError) or isinstance(error, Refusal) and error.collection
+            priority = syslog.LOG_CRIT if unconfirmed else syslog.LOG_ERR if io_failure else syslog.LOG_WARNING if interrupted or isinstance(error, Refusal) else syslog.LOG_ERR
+            status = 128 + error.signum if isinstance(error, OperationInterrupted) else 130 if interrupted else 1
+            self.event("interruption" if interrupted else "refusal" if isinstance(error, Refusal) else "exception",
+                       verb, result, priority, self.current_batch, target=self.current_target,
+                       error_class=type(error).__name__, detail=str(error),
+                       signal=error.signum if isinstance(error, OperationInterrupted) else None,
+                       cleanup_confirmed=cleanup if cleanup is not None else error.cleanup_confirmed if isinstance(error, TaskActionFailure) else None)
+            self.event("command_end", verb, result, priority, self.current_batch, target=self.current_target,
+                       exit_status=status, completed_prefix=self.completed_prefix, pending_ordinal=self.pending_ordinal)
+            raise
+        self.event("command_end", verb, "succeeded", syslog.LOG_NOTICE, self.current_batch,
+                   target=self.current_target, exit_status=status, completed_prefix=self.completed_prefix,
+                   pending_ordinal=self.pending_ordinal)
+        return status
+
+    def run_command(self, arguments):
         global JSON_OUTPUT
         JSON_OUTPUT = "--json" in arguments
         verb, ordinal, self.approved, json_output = self.parse(arguments, self.count)

@@ -1568,6 +1568,8 @@ pkgs.runCommand "livepatch-stack-manager-unit" { nativeBuildInputs = [ pkgs.pyth
     ${compatibilityConfig.system.build.livePatchManager}/bin/live-patches \
     ${legacyOwnerConfig.system.build.livePatchManager}/bin/live-patches \
     ${legacyNamesFile} \
+    ${../live_patches.py} \
+    ${genericConfig.system.build.livePatchManagerConfig} \
     ${lib.concatMapStringsSep " " (
       manager: "${manager}/bin/live-patches"
     ) brokenCompatibilityManagers}

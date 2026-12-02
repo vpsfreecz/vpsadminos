@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 
+import contextlib
+import importlib.util
+import io
 import json
 import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -28,7 +32,12 @@ UNREADABLE_HASH_MANAGER = Path(sys.argv[17])
 COMPATIBILITY_MANAGER = Path(sys.argv[18])
 LEGACY_OWNER_MANAGER = Path(sys.argv[19])
 LEGACY_IDENTITY = json.loads(Path(sys.argv[20]).read_text(encoding="utf-8"))
-BROKEN_COMPATIBILITY_MANAGERS = [Path(arg) for arg in sys.argv[21:]]
+MANAGER_SOURCE = Path(sys.argv[21])
+MANAGER_CONFIG = Path(sys.argv[22])
+BROKEN_COMPATIBILITY_MANAGERS = [Path(arg) for arg in sys.argv[23:]]
+spec = importlib.util.spec_from_file_location("live_patches", MANAGER_SOURCE)
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
 NATIVE_RELEASE = "6.12.113"
 
 
@@ -129,6 +138,28 @@ class StackManagerTest(unittest.TestCase):
             msg=f"stdout={result.stdout!r}\nstderr={result.stderr!r}",
         )
         return result
+
+    def logged_manager(self, *arguments, expected=0, delivery_failure=None):
+        output = io.StringIO()
+        with mock.patch.object(cli.syslog, "openlog") as opening, \
+             mock.patch.object(cli.syslog, "syslog", side_effect=delivery_failure) as sending, \
+             contextlib.redirect_stderr(output), contextlib.redirect_stdout(io.StringIO()):
+            manager = cli.Manager(cli.load_config(MANAGER_CONFIG))
+            try:
+                status = manager.run(list(arguments))
+            except cli.Refusal:
+                status = 1
+            self.assertEqual(expected, status, output.getvalue())
+        if delivery_failure is None:
+            opening.assert_called_once_with(ident="live-patches", logoption=cli.syslog.LOG_PID, facility=cli.syslog.LOG_USER)
+        rows = [json.loads(call.args[1]) for call in sending.call_args_list]
+        if rows:
+            self.assertEqual("command_start", rows[0]["event"])
+            self.assertEqual("command_end", rows[-1]["event"])
+            self.assertEqual(expected, rows[-1]["exit_status"])
+            self.assertEqual(1, len({row["invocation_id"] for row in rows}))
+            self.assertEqual(list(range(1, len(rows) + 1)), [row["seq"] for row in rows])
+        return rows
 
     def assert_prefix(self, tip):
         self.assertEqual(
@@ -763,6 +794,112 @@ class StackManagerTest(unittest.TestCase):
                 self.assertEqual("12", self.control_value("insmod-order"))
                 self.assertFalse(self.patch_dir(3).exists())
                 self.assertEqual("", self.control_value("disable-order"))
+
+    def test_syslog_forward_race_and_publication_order_share_aggregate_identity(self):
+        self.set_scenario("forward-read-2")
+        events = self.logged_manager("load")
+        self.assert_forward_read_completed(2)
+        self.assertEqual("succeeded", events[-1]["result"])
+        self.assertEqual(3, events[-1]["completed_prefix"])
+        observations = [event for event in events if event["ordinal"] == 2 and event["event"] == "convergence_observed"]
+        self.assertEqual([[1, 1, 0], [1, 0, 0]], [event["kernel_after"] for event in observations])
+        self.assertEqual(["first", "second"], [event["read"] for event in observations])
+        for ordinal in range(1, 4):
+            member = [event for event in events if event["ordinal"] == ordinal]
+            published = next(i for i, event in enumerate(member) if event["action"] == "marker" and event.get("mutation") == "publish")
+            cleared = next(i for i, event in enumerate(member) if event["action"] == "receipt" and event.get("mutation") == "clear")
+            ended = next(i for i, event in enumerate(member) if event["event"] == "operation_end")
+            self.assertLess(published, cleared)
+            self.assertLess(cleared, ended)
+        actions = [event for event in events if event["event"] == "kernel_action"]
+        self.assertEqual(["insert"] * 6, [event["action"] for event in actions])
+        self.assertTrue(all(event["kernel_after"] is None for event in actions))
+
+    def test_syslog_idempotent_load_and_unload_are_explicitly_skipped(self):
+        events = self.logged_manager("unload", "1")
+        self.assertTrue(any(event["event"] == "operation_end" and event["result"] == "skipped" and event["ordinal"] == 1 for event in events))
+        self.assertFalse(any(event["event"] == "kernel_action" for event in events))
+        self.assert_prefix(0)
+        self.run_manager("load", "1")
+        marker = self.marker(1).read_bytes(), self.marker(1).stat().st_mtime_ns
+        for command in (("load", "1"), ("unload", "2")):
+            with self.subTest(command=command):
+                events = self.logged_manager(*command)
+                self.assertTrue(any(event["event"] == "operation_end" and event["result"] == "skipped" for event in events))
+                self.assertFalse(any(event["event"] == "kernel_action" for event in events))
+                self.assertEqual(marker, (self.marker(1).read_bytes(), self.marker(1).stat().st_mtime_ns))
+                self.assert_prefix(1)
+
+    def test_syslog_deadline_is_pending_before_refusal_and_retains_truthful_receipt(self):
+        self.set_scenario("timeout-2")
+        events = self.logged_manager("load", expected=1)
+        deadline = next(event for event in events if event.get("reason") == "deadline")
+        self.assertEqual("pending", deadline["result"])
+        self.assertEqual("refused", events[-1]["result"])
+        self.assertTrue(self.operation(2).is_file())
+        self.assertFalse(self.marker(2).exists())
+        self.assertTrue(any(event["event"] == "assistance_consent" for event in events))
+
+    def test_syslog_publication_failure_never_claims_marker_or_operation_success(self):
+        self.set_scenario("marker-publication-failure-2")
+        events = self.logged_manager("load", expected=1)
+        self.assertFalse(any(event["ordinal"] == 2 and event["action"] == "marker" and event["result"] == "succeeded" for event in events))
+        self.assertFalse(any(event["ordinal"] == 2 and event["event"] == "operation_end" and event["result"] == "succeeded" for event in events))
+        self.assertIsNone(events[-1]["kernel_after"])
+        self.assertTrue(self.operation(2).is_file())
+
+    def test_syslog_verified_late_completion_is_recovery_without_kernel_action(self):
+        self.set_scenario("timeout-2")
+        self.run_manager("load", expected=1)
+        (self.patch_dir(2) / "transition").write_text("0\n")
+        self.write_uname("6.12.113.2")
+        events = self.logged_manager("load", "2")
+        self.assert_prefix(2)
+        self.assertFalse(self.operation(2).exists())
+        self.assertEqual("12", self.control_value("insmod-order"))
+        self.assertTrue(any(event["event"] == "operation_resume" and event["receipt_direction"] == "load" for event in events))
+        self.assertTrue(any(event["event"] == "operation_end" and event["action"] == "recover" and event["result"] == "succeeded" for event in events))
+        self.assertFalse(any(event["event"] == "kernel_action" for event in events))
+
+    def test_syslog_cancel_directions_and_lost_race_preserve_fixed_goal(self):
+        self.set_scenario("timeout-2")
+        self.run_manager("load", expected=1)
+        self.set_scenario("reverse-stable")
+        events = self.logged_manager("cancel", "2")
+        self.assert_prefix(1)
+        self.assertTrue(any(event["event"] == "kernel_action" and event["action"] == "disable" for event in events))
+        self.assertTrue(any(event["receipt_phase"] == "reversing" and event["goal"] == "absent" for event in events))
+        self.assertFalse(self.operation(2).exists())
+
+        for scenario, expected in (("cancel-reverse-stable", 0), ("cancel-lost-race", 1)):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                self.load_all()
+                original = self.marker(3).read_bytes(), self.marker(3).stat().st_mtime_ns
+                self.set_scenario("reverse-timeout-3")
+                self.run_manager("unload", "3", expected=1)
+                self.set_scenario(scenario)
+                events = self.logged_manager("cancel", "3", expected=expected)
+                self.assertEqual(original, (self.marker(3).read_bytes(), self.marker(3).stat().st_mtime_ns))
+                self.assertEqual("123", self.control_value("insmod-order"))
+                self.assertTrue(any(event["event"] == "kernel_action" and event["action"] == "enable" and event["goal"] == "active" for event in events))
+                if expected:
+                    self.assertTrue(any(event["receipt_phase"] == "lost-race" for event in events))
+                    self.assertEqual("refused", events[-1]["result"])
+                else:
+                    self.assertFalse(self.operation(3).exists())
+                    self.assert_prefix(3)
+
+    def test_syslog_delivery_failure_keeps_real_markers_receipts_and_actions_equal(self):
+        summaries = []
+        for failure in (None, OSError("delivery unavailable")):
+            self.setUp()
+            self.set_scenario("forward-read-2")
+            self.logged_manager("load", delivery_failure=failure)
+            self.assert_forward_read_completed(2)
+            summaries.append((self.control_value("insmod-order"), self.control_value("date-count"), self.uname_release,
+                              [self.marker(i).is_file() for i in range(1, 4)], [self.operation(i).exists() for i in range(1, 4)]))
+        self.assertEqual(*summaries)
 
     def test_marker_publication_failure_is_not_reported_active(self):
         self.set_scenario("marker-publication-failure-2")

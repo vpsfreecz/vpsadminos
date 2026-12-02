@@ -841,13 +841,52 @@ have exited. The round ends with `transition completed` or `transition pending;
 rescanning`. A process found in a later round is named when its pause is
 attempted. Completion during collection is reported explicitly. There are no
 timers, countdowns, spinners or poll lines. Low-level UTC/monotonic action
-records are sent to syslog with the `live-patches` tag on a TTY instead of being
-repeated in the terminal. Syslog delivery is best-effort and does not affect
-signal or resume cleanup. Noninteractive stderr keeps the existing
-consent/refusal and action audit evidence. On
+records are omitted from the interactive terminal. Noninteractive stderr keeps
+the existing consent/refusal and action audit evidence. On
 interruption, the manager names any currently owned pause and reports its actual
 resume/exit acknowledgement before the final pending/completed/unreadable kernel
 state and retained-receipt guidance.
+
+Mutating commands also send structured JSON diagnostics through Python's
+standard syslog interface, tagged `live-patches` with facility `user` and the
+controller PID. Schema version 1 records share an `invocation_id` and an
+increasing `seq`, including all members of an aggregate command. UTC and
+monotonic timestamps identify observations. Events cover command and operation
+boundaries, kernel
+action intent and result, changed convergence samples, consent and assistance
+rounds, pause cleanup, metadata changes, refusals and interruptions. A resumed
+command has a new invocation ID and reports the verified receipt's existing
+identity and goal. Read-only commands do not produce successful inventory audit
+traffic, and their `--json` interface is unchanged.
+
+Each syslog message is at most 4096 bytes of single-line ASCII-escaped JSON.
+Free-form details are limited to 256 characters, task names to 64 and blocking
+TID lists to 32 entries with total counts and truncation fields. Logs exclude
+command lines, environments, configuration bodies, cgroups and kernel stacks.
+Unknown before/after observations are null; retained observations carry their
+own sequence and time. `LOG_INFO` identifies observations; `LOG_NOTICE`
+identifies command, operation, consent and successful recovery or pause
+boundaries; `LOG_WARNING` covers pending deadlines, refusals and cleaned
+interruptions; `LOG_ERR` covers exceptions; and `LOG_CRIT` identifies an
+unconfirmed owned-process resume. A successful subprocess does not prove
+convergence or marker publication.
+
+Logging is best-effort: local or forwarded records may be lost, and a syslog
+call does not prove central delivery. Logging errors do not change operation
+status, receipt retention or signal cleanup. The controller logs only before
+guardian commitment or after its cleanup acknowledgement and join. The guardian
+and signal handlers never log. After cleanup and guardian join, the controller
+may emit `LOG_CRIT` when process resumption remains unconfirmed. Preserve the
+failed invocation's `live-patches` log records and `invocation_id` alongside
+`live-patches status --json` and its operation receipt. Logs do not authorize a
+recovery action. Wait for any owning guardian to finish before switching manager
+generations.
+
+A transition that completes between polling reads proceeds to full verification
+and marker publication. A genuine pending poll-window expiry enters assistance;
+an invalid tuple instead refuses with its target and observed state. For a
+completed but unmarked operation, use the supported same-direction `load N`
+recovery and retain its receipt evidence. Never create a marker manually.
 
 The manager writes a root-owned schema-1 `<module>.operation.json` receipt before
 insertion, disable or reversal. It binds the boot, exact artifact/manifest,

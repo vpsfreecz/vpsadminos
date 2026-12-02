@@ -293,6 +293,81 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
             self.assertFalse(group.revalidate(0))
             self.assertEqual({}, group.tasks)
 
+    def pre_guardian_events(self, mode):
+        self.group()
+        for path in self.root.glob("200/task/*/status"):
+            path.write_text(path.read_text().replace("fixture\\nname", "long-name-" * 20))
+        self.manager.events = cli.LifecycleEvents("load", 1, self.manager.clock)
+        exit_checks = 0
+        def exited():
+            nonlocal exit_checks
+            exit_checks += 1
+            done = mode == "exited" or mode == "exit_during_revalidation" and exit_checks == 2
+            if done:
+                self.batch.value = (1, 0, 0)
+            return done
+        def revalidate(*_):
+            if mode == "no_blocker":
+                self.batch.value = (1, 0, 0)
+                return False
+            raise PermissionError(13, "unreadable " * 100) if mode == "revalidation_error" else ProcessLookupError(3, "exited")
+        with mock.patch.object(cli.syslog, "openlog"), mock.patch.object(cli.syslog, "syslog") as sending, \
+             mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", side_effect=exited), \
+             mock.patch.object(cli.TaskGroup, "revalidate", side_effect=revalidate), \
+             mock.patch.object(self.batch, "identity", side_effect=cli.Refusal("identity refused") if mode == "admission_error" else None), \
+             mock.patch.object(cli, "PauseGuardian") as guardian, \
+             mock.patch.object(cli.signal, "pidfd_send_signal") as signal_send, contextlib.redirect_stderr(io.StringIO()) as output:
+            if mode == "revalidation_error":
+                with self.assertRaises(cli.TaskActionFailure):
+                    self.manager.assist(self.batch, 1)
+            else:
+                self.assertEqual(mode != "admission_error", self.manager.assist(self.batch, 1))
+            guardian.assert_not_called()
+            signal_send.assert_not_called()
+        events = [json.loads(call.args[1]) for call in sending.call_args_list]
+        pauses = [event for event in events if event["event"] == "pause_action"]
+        self.assertEqual(2, len(pauses))
+        self.assertEqual("started", pauses[0]["result"])
+        self.assertEqual("pending", pauses[0]["admission"])
+        self.assertLess(events.index(next(event for event in events if event.get("phase") == "sample 2")), events.index(pauses[0]))
+        self.assertLess(pauses[0]["seq"], pauses[1]["seq"])
+        for event in pauses:
+            self.assertEqual((200, 100, 1, 1), tuple(event[key] for key in ("tgid", "start", "round", "repeat")))
+            self.assertEqual([200, 201], event["tids"])
+            self.assertFalse(event["stop_issued"])
+            self.assertLessEqual(len(event["comm"]), 64)
+            self.assertEqual(200, event["comm_total"])
+            self.assertLessEqual(len(json.dumps(event, sort_keys=True, separators=(",", ":")).encode("ascii")), 4096)
+        self.assertTrue(pauses[-1]["cleanup_confirmed"])
+        self.assertEqual("not_required", pauses[-1]["cleanup"])
+        self.assertIsNone(self.manager.active_guard)
+        return pauses[-1], output.getvalue()
+
+    def test_selected_group_exit_has_terminal_no_stop_event(self):
+        for mode in ("exited", "exit_during_revalidation"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                event, output = self.pre_guardian_events(mode)
+                self.assertEqual(("skipped", "original_group_exited", "skipped"),
+                                 tuple(event[key] for key in ("result", "reason", "admission")))
+                self.assertIn("TGID 200 exited; skipped", output)
+
+    def test_no_surviving_persistent_blocker_has_terminal_no_stop_event(self):
+        event, output = self.pre_guardian_events("no_blocker")
+        self.assertEqual(("skipped", "no_persistent_blocker", "skipped"),
+                         tuple(event[key] for key in ("result", "reason", "admission")))
+        self.assertIn("has no surviving persistent blocker; skipped this round", output)
+
+    def test_selected_admission_and_revalidation_refusals_have_terminal_no_stop_event(self):
+        for mode in ("admission_error", "revalidation_error"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                event, _ = self.pre_guardian_events(mode)
+                self.assertEqual(("refused", "admission_refused", "refused"),
+                                 tuple(event[key] for key in ("result", "reason", "admission")))
+                self.assertIn(event["error_class"], ("Refusal", "TaskActionFailure"))
+                self.assertLessEqual(len(event["detail"]), 256)
+
     def test_selected_candidate_error_is_fatal_even_after_kernel_completion(self):
         self.group()
         def unreadable(*_):
@@ -1173,12 +1248,13 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
                  mock.patch.object(cli.syslog, "openlog"), \
                  mock.patch.object(cli.syslog, "syslog", side_effect=OSError("unavailable") if audit_error else None) as audit, \
                  contextlib.redirect_stderr(stream):
+                self.manager.events = cli.LifecycleEvents("load", None, self.manager.clock)
                 if interrupted:
                     with self.assertRaises(cli.OperationInterrupted):
                         self.manager.assist(self.batch, 1)
                 else:
                     self.assertTrue(self.manager.assist(self.batch, 1))
-                messages = [call.args[1] for call in audit.call_args_list]
+                messages = [json.loads(call.args[1]) for call in audit.call_args_list]
         finally:
             if tty:
                 stream.close()
@@ -1203,9 +1279,11 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
         self.assertTrue(text.rstrip().endswith("transition completed"))
         for removed in ("Discovery is a changing snapshot", "proposed pause:", "action-outcome=", "monotonic=", "\x1b"):
             self.assertNotIn(removed, text)
-        self.assertEqual(3, sum(message.startswith("proposed pause: utc=") for message in audit))
-        self.assertEqual(3, sum(message.startswith("process resumed or exited: utc=") for message in audit))
-        self.assertEqual(3, sum(message.startswith("action-outcome=") for message in audit))
+        pauses = [event for event in audit if event["event"] == "pause_action"]
+        self.assertEqual(["started", "succeeded"] * 3, [event["result"] for event in pauses])
+        self.assertEqual([200, 200, 200, 200, 300, 300], [event["tgid"] for event in pauses])
+        self.assertEqual([1, 1, 2, 2, 1, 1], [event["repeat"] for event in pauses])
+        self.assertEqual(1, len({event["invocation_id"] for event in audit}))
         command = cli.escaped("fixture\\nname")
         self.assertEqual([
             "live-patches: Round 1: 1 process to pause, 2 blocking threads",
@@ -1241,13 +1319,14 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
         text, audit, actions = self.progress_fixture(interrupted=True)
         self.assertEqual([200], actions)
         self.assertRegex(text, r"process 1/1: resumed .*TGID 200")
-        self.assertTrue(any(message.startswith("process resumed or exited: utc=") for message in audit))
+        self.assertTrue(any(event["event"] == "pause_action" and event["result"] == "succeeded"
+                            and event["cleanup_confirmed"] for event in audit))
         self.assertNotIn("transition completed", text)
 
     def test_non_tty_keeps_low_level_audit_and_no_color(self):
         text, audit, actions = self.progress_fixture(tty=False)
         self.assertEqual([200, 200, 300], actions)
-        self.assertEqual([], audit)
+        self.assertEqual(3, sum(event["event"] == "pause_action" and event["result"] == "succeeded" for event in audit))
         self.assertEqual(3, text.count("proposed pause: utc="))
         self.assertEqual(3, text.count("process resumed or exited: utc="))
         self.assertEqual(3, text.count("action-outcome="))
@@ -1261,8 +1340,9 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
             with self.subTest(failure=failure), contextlib.redirect_stderr(stream), \
                  mock.patch.object(cli.syslog, "openlog") as tag, \
                  mock.patch.object(cli.syslog, "syslog", side_effect=failure):
-                self.manager.audit("action-outcome=fixture")
-                tag.assert_called_once_with("live-patches")
+                self.manager.events = cli.LifecycleEvents("load", 1, self.manager.clock)
+                self.manager.event("pause_action", "pause", "observed", cli.syslog.LOG_NOTICE)
+                tag.assert_called_once_with(ident="live-patches", logoption=cli.syslog.LOG_PID, facility=cli.syslog.LOG_USER)
         self.assertEqual("", stream.getvalue())
         text, _, actions = self.progress_fixture(audit_error=True)
         self.assertEqual([200, 200, 300], actions)
@@ -1284,6 +1364,175 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
             return True
         self.manager.consent = consent
         self.assertEqual((False, 0, 0), self.assisted())
+
+
+class LifecycleEventsTest(unittest.TestCase):
+    def setUp(self):
+        self.openlog = mock.patch.object(cli.syslog, "openlog").start()
+        self.syslog = mock.patch.object(cli.syslog, "syslog").start()
+        self.addCleanup(mock.patch.stopall)
+        self.events = cli.LifecycleEvents("load", None, clock=lambda: 12.5)
+
+    def decoded(self):
+        return [json.loads(call.args[1]) for call in self.syslog.call_args_list]
+
+    def test_exact_transport_correlation_priorities_and_unknown_observations(self):
+        self.events.emit("command_start", "load", "started", cli.syslog.LOG_NOTICE)
+        self.events.emit("convergence_end", "poll", "pending", cli.syslog.LOG_WARNING, polls=60, reason="deadline")
+        self.events.emit("command_end", "load", "refused", cli.syslog.LOG_WARNING, exit_status=1)
+        self.openlog.assert_called_once_with(ident="live-patches", logoption=cli.syslog.LOG_PID, facility=cli.syslog.LOG_USER)
+        rows = self.decoded()
+        self.assertEqual([1, 2, 3], [row["seq"] for row in rows])
+        self.assertEqual(1, len({row["invocation_id"] for row in rows}))
+        self.assertEqual([cli.syslog.LOG_NOTICE, cli.syslog.LOG_WARNING, cli.syslog.LOG_WARNING],
+                         [call.args[0] for call in self.syslog.call_args_list])
+        for row in rows:
+            self.assertEqual(1, row["schema_version"])
+            self.assertEqual(os.getpid(), row["controller_pid"])
+            self.assertEqual(12.5, row["monotonic"])
+            self.assertIsNone(row["kernel_before"])
+            self.assertIsNone(row["kernel_after"])
+            self.assertIsNone(row["current_release"])
+            self.assertIsNone(row["receipt_phase"])
+
+    def test_bounded_valid_json_escapes_control_characters_and_reports_totals(self):
+        self.events.emit("pause_action", "pause", "started", cli.syslog.LOG_NOTICE,
+                         detail="\n\r\0\x1b" + "é" * 1000, comm="名" * 100, tids=list(range(100)))
+        raw = self.syslog.call_args.args[1]
+        row = json.loads(raw)
+        self.assertLessEqual(len(raw.encode("ascii")), 4096)
+        self.assertFalse(any(ord(char) < 32 or ord(char) > 126 for char in raw))
+        self.assertEqual(100, row["tids_total"])
+        self.assertLessEqual(len(row["tids"]), 32)
+        self.assertEqual(100, row["comm_total"])
+        self.assertLessEqual(len(row["comm"]), 64)
+        self.assertEqual({"detail", "comm", "tids"}, set(row["truncated_fields"]))
+        self.events.emit("command_start", "load", "started", cli.syslog.LOG_NOTICE, module="x" * 5000)
+        self.assertEqual(1, self.syslog.call_count)  # Drop an unencodable required envelope, never byte-cut it.
+        self.assertEqual(1, self.events.errors)
+
+    def test_observations_keep_their_original_sequence_and_time(self):
+        self.events.remember("release", "6.12.113")
+        self.events.clock = lambda: 40
+        self.events.emit("command_start", "load", "started", cli.syslog.LOG_NOTICE)
+        row = self.decoded()[0]
+        self.assertIsNone(row["current_release"])
+        self.assertEqual({"value": "6.12.113", "observation_seq": 1, "monotonic": 12.5}, row["release_observation"])
+        self.assertEqual(40, row["monotonic"])
+
+    def test_ordinary_format_openlog_and_delivery_failures_do_not_escape(self):
+        for target in ("format", "openlog", "syslog"):
+            with self.subTest(target=target):
+                events = cli.LifecycleEvents("unload", 1)
+                with mock.patch.object(cli.json, "dumps", side_effect=TypeError("format")) if target == "format" else contextlib.nullcontext(), \
+                     mock.patch.object(cli.syslog, "openlog", side_effect=RuntimeError("open")) if target == "openlog" else contextlib.nullcontext(), \
+                     mock.patch.object(cli.syslog, "syslog", side_effect=OSError("delivery")) if target == "syslog" else contextlib.nullcontext():
+                    events.emit("command_start", "unload", "started", cli.syslog.LOG_NOTICE)
+                self.assertEqual(1, events.errors)
+
+    def test_real_interrupt_and_exit_are_not_logging_failures(self):
+        for error in (cli.OperationInterrupted(signal.SIGINT), KeyboardInterrupt(), SystemExit(7)):
+            with self.subTest(error=type(error).__name__), mock.patch.object(cli.syslog, "syslog", side_effect=error):
+                with self.assertRaises(type(error)):
+                    self.events.emit("command_start", "load", "started", cli.syslog.LOG_NOTICE)
+                self.assertEqual(0, self.events.errors)
+
+    def test_child_live_guardian_and_signal_handler_are_silent(self):
+        import types
+        with mock.patch.object(cli.os, "getpid", return_value=self.events.pid + 1):
+            self.events.emit("command_start", "load", "started", cli.syslog.LOG_NOTICE)
+        manager = cli.Manager(copy.deepcopy(CONFIG))
+        manager.events = self.events
+        manager.active_guard = types.SimpleNamespace(pid=123)
+        manager.event("pause_action", "pause", "started")
+        manager.active_guard = None
+        with contextlib.redirect_stderr(io.StringIO()):
+            manager.interrupt_requested(signal.SIGINT)
+        self.syslog.assert_not_called()
+        manager.event("pause_action", "pause", "observed")
+        self.assertEqual(1, self.syslog.call_count)
+
+    def test_command_members_share_id_and_success_follows_publication(self):
+        import types
+        manager = cli.Manager(copy.deepcopy(CONFIG))
+        actions = []
+        def command(_):
+            for ordinal in (1, 2):
+                data = copy.deepcopy(CONFIG["batches"][ordinal - 1])
+                batch = types.SimpleNamespace(ordinal=ordinal, name=data["variants"][0]["name"], data=data)
+                def load(batch=batch):
+                    manager.admitted(batch, "load", 1)
+                    actions.append((batch.ordinal, "verify"))
+                    manager.event("metadata_action", "marker", "succeeded", batch=batch, mutation="publish")
+                    actions.append((batch.ordinal, "publish"))
+                    manager.event("metadata_action", "receipt", "succeeded", batch=batch, mutation="clear")
+                batch.load = load
+                manager.perform(batch, "load")
+            manager.completed_prefix = 2
+            return 0
+        manager.run_command = command
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(0, manager.run(["load"]))
+        rows = self.decoded()
+        self.assertEqual("command_start", rows[0]["event"])
+        self.assertEqual("command_end", rows[-1]["event"])
+        self.assertEqual(2, rows[-1]["completed_prefix"])
+        self.assertEqual(1, len({row["invocation_id"] for row in rows}))
+        for ordinal in (1, 2):
+            member = [row for row in rows if row["ordinal"] == ordinal and row["event"] != "command_end"]
+            self.assertEqual(["operation_start", "metadata_action", "metadata_action", "operation_end"], [row["event"] for row in member])
+        self.assertEqual([(1, "verify"), (1, "publish"), (2, "verify"), (2, "publish")], actions)
+
+    def test_command_failure_and_interrupt_keep_original_exit_and_never_report_success(self):
+        for error, result, status in ((cli.Refusal("publication failed"), "refused", 1),
+                                      (OSError("I/O"), "failed", 1),
+                                      (cli.OperationInterrupted(signal.SIGINT), "interrupted", 130)):
+            with self.subTest(result=result):
+                self.syslog.reset_mock()
+                manager = cli.Manager(copy.deepcopy(CONFIG))
+                manager.run_command = mock.Mock(side_effect=error)
+                with self.assertRaises(type(error)):
+                    manager.run(["load", "1"])
+                rows = self.decoded()
+                self.assertEqual(["command_start", "interruption" if status == 130 else "refusal" if status == 1 and isinstance(error, cli.Refusal) else "exception", "command_end"],
+                                 [row["event"] for row in rows])
+                self.assertEqual(result, rows[-1]["result"])
+                self.assertEqual(status, rows[-1]["exit_status"])
+                self.assertIsNone(rows[-1]["kernel_after"])
+
+    def test_delivery_failure_preserves_the_mutation_result_and_order(self):
+        for failure in (None, OSError("delivery")):
+            manager = cli.Manager(copy.deepcopy(CONFIG))
+            effects = []
+            def command(_):
+                effects.extend(["intent", "insert", "verify", "publish", "clear"])
+                return 0
+            manager.run_command = command
+            with mock.patch.object(cli.syslog, "syslog", side_effect=failure):
+                self.assertEqual(0, manager.run(["load", "1"]))
+            self.assertEqual(["intent", "insert", "verify", "publish", "clear"], effects)
+
+    def test_logging_failures_preserve_complete_invocation_effects(self):
+        for target in ("format", "openlog", "syslog"):
+            with self.subTest(target=target):
+                manager = cli.Manager(copy.deepcopy(CONFIG))
+                effects = []
+                def command(_):
+                    effects.extend(["intent", "insert", "verify", "publish", "clear"])
+                    return 0
+                manager.run_command = command
+                with mock.patch.object(cli.json, "dumps", side_effect=TypeError("format")) if target == "format" else contextlib.nullcontext(), \
+                     mock.patch.object(cli.syslog, "openlog", side_effect=RuntimeError("open")) if target == "openlog" else contextlib.nullcontext(), \
+                     mock.patch.object(cli.syslog, "syslog", side_effect=OSError("delivery")) if target == "syslog" else contextlib.nullcontext():
+                    self.assertEqual(0, manager.run(["load", "1"]))
+                self.assertEqual(["intent", "insert", "verify", "publish", "clear"], effects)
+
+    def test_readonly_does_not_log_even_after_a_mutation(self):
+        manager = cli.Manager(copy.deepcopy(CONFIG))
+        manager.events = self.events
+        with mock.patch.object(manager, "inventory", return_value=0):
+            self.assertEqual(0, manager.run(["status", "--json"]))
+        self.syslog.assert_not_called()
 
 
 class NativePidfdTest(unittest.TestCase):

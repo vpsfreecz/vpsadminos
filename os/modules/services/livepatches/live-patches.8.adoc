@@ -180,10 +180,8 @@ have exited. The round ends with `transition completed` or `transition pending;
 rescanning`. A process found in a later round is named when its pause is
 attempted. Completion during collection is reported explicitly. There are no
 timers, countdowns, spinners or poll lines. Low-level UTC/monotonic action
-records are sent to syslog with the `live-patches` tag on a TTY instead of being
-repeated in the terminal. Syslog delivery is best-effort and does not affect
-signal or resume cleanup. Noninteractive stderr keeps the existing
-consent/refusal and action audit evidence. On
+records are omitted from the interactive terminal. Noninteractive stderr keeps
+the existing consent/refusal and action audit evidence. On
 interruption, the manager names any currently owned pause and reports its actual
 resume/exit acknowledgement before the final pending/completed/unreadable kernel
 state and retained-receipt guidance.
@@ -234,6 +232,48 @@ original interface.
 Wait for the current invocation to finish with cleanup evidence before replacing
 or rolling back the manager. Older userspace may refuse more conservatively;
 never replace a guardian while it owns a pause.
+
+== Lifecycle diagnostics
+
+Mutating commands send schema-version-1 JSON events through Python's standard
+syslog interface with tag *live-patches*, facility *user* and the controller
+PID. One *invocation_id* and an increasing *seq* correlate an aggregate
+command's members. Events include UTC and monotonic observation times, command
+and batch identity, direction and goal, receipt phase, and independently
+observed kernel state. Unknown before/after values are null; cached observations
+carry their own sequence and time. A resumed command gets a new ID and reports
+the verified existing receipt. Read-only commands and their *--json* output
+retain their existing interface.
+
+Events cover command/operation boundaries, kernel action intent/results,
+changed convergence samples, consent and round summaries, pause cleanup,
+metadata, refusals and interruptions. *LOG_INFO* is observational; *LOG_NOTICE*
+marks boundaries and successful consent, recovery and pause results;
+*LOG_WARNING* marks pending deadlines, refusals and cleaned interruptions;
+*LOG_ERR* reports exceptions; and *LOG_CRIT* reports an unconfirmed
+owned-process resume. Command success follows verification and metadata
+publication; subprocess success alone does not establish convergence.
+
+Messages are single-line ASCII-escaped JSON bounded to 4096 bytes. Details are
+limited to 256 characters, task names to 64 and TID lists to 32, with total
+counts and explicit truncation fields. No command line, environment, complete
+configuration/receipt, cgroup or kernel stack is logged. Preserve the failed
+invocation's records and ID alongside *status --json* and its operation receipt.
+
+Delivery is best-effort and may be lost locally or during forwarding. A syslog
+return does not prove central delivery. Logging failures do not change operation
+status, receipts or cleanup. Only the controller logs at safe boundaries; no
+logging occurs in the guardian or signal handler. After cleanup and guardian
+join, the controller may emit *LOG_CRIT* if process resumption remains
+unconfirmed. Wait for owning guardian cleanup and join before replacing the
+manager. Logs never authorize recovery and introduce no receipt or
+persistent-state migration.
+
+A normal forward completion between polling reads still passes full
+verification before publication. Pending poll-window expiry enters assistance;
+an invalid tuple refuses with its target and observed values. Use the supported
+same-direction *load ORDINAL* for completed-but-unmarked receipt recovery,
+never manual marker creation.
 
 == Late completion, receipts and cancellation races
 
