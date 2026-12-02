@@ -618,10 +618,24 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
   end
 
   it 'retains the nfs1 init pid through the early ABI setup' do
+    bridge_mac = '02:00:00:00:00:01'
+    link_command = 'ip -j -d link show dev lxcbr0'
+    fdb_command = 'bridge -j -d fdb show br lxcbr0'
     machine = Class.new do
+      attr_reader :online_waits
+
+      def initialize
+        @online_waits = []
+      end
+
       def start; end
       def wait_for_osctl_pool(*) end
       def wait_until_online; end
+
+      def wait_until_container_online(ct, timeout:)
+        @online_waits << [ct, timeout]
+      end
+
       def push_file(*) end
       def succeeds(*) end
       def all_succeed(*) end
@@ -634,8 +648,31 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     harness.machine = machine
     allow(machine).to receive(:succeeds) do |command, **|
       commands << command
-      output = if command.include?('cat /sys/class/net/lxcbr0/address')
-                 "02:00:00:00:00:01\n"
+      output = if command == link_command
+                 JSON.generate(
+                   [
+                     {
+                       address: bridge_mac,
+                       flags: ['PROMISC'],
+                       promiscuity: 1,
+                       linkinfo: { info_data: { vlan_filtering: 0 } }
+                     }
+                   ]
+                 )
+               elsif command == fdb_command
+                 JSON.generate(
+                   [
+                     {
+                       mac: bridge_mac,
+                       ifname: 'lxcbr0',
+                       master: 'lxcbr0',
+                       state: 'permanent',
+                       flags: []
+                     }
+                   ]
+                 )
+               elsif command.include?('cat /sys/class/net/lxcbr0/address')
+                 "#{bridge_mac}\n"
                elsif command.include?('osctl ct show -H -o init_pid nfs1')
                  "123\n"
                elsif command.include?('NFS_CONTAINER_NAMESPACE_HELPERS_READY')
@@ -655,6 +692,9 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
 
     expect { harness.instance_exec(&harness_class.suite_setup) }
       .to raise_error(setup_complete)
+    expect(commands.count(link_command)).to eq(1)
+    expect(commands.count(fdb_command)).to eq(1)
+    expect(machine.online_waits).to eq([['nfs1', 60], ['nfs2', 60]])
     expect(commands.grep(/NFS_CANCELLATION_ABI_READY/).length).to eq(1)
   end
 

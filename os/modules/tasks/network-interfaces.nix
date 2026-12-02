@@ -277,7 +277,11 @@ in
           # Keep the generated address instead of adopting the lowest port MAC.
           # Otherwise stopping a container can invalidate other clients' ARP
           # entries and interrupt their established connections to the gateway.
-          ip link set dev lxcbr0 address "$(cat /sys/class/net/lxcbr0/address)"
+          bridge_mac="$(cat /sys/class/net/lxcbr0/address)"
+          ip link set dev lxcbr0 address "$bridge_mac"
+          # Setting an unchanged address does not populate the bridge's VID-0
+          # local FDB entry, so install it explicitly for gateway traffic.
+          bridge fdb replace "$bridge_mac" dev lxcbr0 self local || exit 1
           brctl setfd lxcbr0 0
           ip addr add 192.168.1.1 dev lxcbr0
           ip link set promisc on lxcbr0
