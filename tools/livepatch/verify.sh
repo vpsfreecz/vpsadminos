@@ -78,6 +78,13 @@ for input in "$plan"; do
   }
 done
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+plan_sha256=$(sha256sum "$plan" | cut -d' ' -f1)
+jq -en -L "$script_dir" --slurpfile plan "$plan" '
+  include "qualification-context";
+  if ($plan | length) != 1 then error("expected one canonical plan") else $plan[0] | validate_plan end
+' >/dev/null
+
 verify_result_file() {
   local selected_row_id=$1
   local selected_result=$2
@@ -146,7 +153,7 @@ if $campaign; then
       and .runnerStatus == 0
       and .validator.status == "accepted"
     )
-  ' "${receipts[@]}" >/dev/null
+  ' "${receipts[@]}" </dev/null >/dev/null
   output_tmp=$(mktemp "$(dirname -- "$output")/.livepatch-results.XXXXXX")
   trap 'rm -f -- "$output_tmp"' EXIT HUP INT TERM
   jq -s --slurpfile plan "$plan" '{
@@ -154,7 +161,7 @@ if $campaign; then
     accepted: true,
     plannedRows: $plan[0].counts.matrixRows,
     receipts: sort_by(.rowId)
-  }' "${receipts[@]}" >"$output_tmp"
+  }' "${receipts[@]}" </dev/null >"$output_tmp"
   jq -e '.schemaVersion == 1 and .accepted == true and .plannedRows == (.receipts | length)' \
     "$output_tmp" >/dev/null
   mv -T -- "$output_tmp" "$output"
@@ -166,6 +173,7 @@ fi
   echo "input must be a regular non-symlink file: $capture" >&2
   exit 1
 }
+capture_sha256=$(sha256sum "$capture" | cut -d' ' -f1)
 capture_path=$(readlink -e -- "$capture")
 if [[ -n "$evidence_dir" ]]; then
   [[ -d "$evidence_dir" && ! -L "$evidence_dir" ]] || {
@@ -181,47 +189,12 @@ fi
   exit 1
 }
 
-jq -e --slurpfile plan "$plan" '
-  def sha: type == "string" and test("^[0-9a-f]{64}$");
-  def nonempty: type == "string" and length > 0;
-  . as $capture
-  | .schemaVersion == 1
-  and .rawBuildLogIdentity == "per-realization-only"
-  and (.sourceRevision | nonempty)
-  and (.flakeLockSha256 | sha)
-  and (.sets | type == "array")
-  and (.selectedSets == (.sets | length))
-  and (.selectedSets == $plan[0].selectedSets)
-  and (.counts.plannedMembers == $plan[0].counts.plannedMembers)
-  and (.counts.capturedMembers == ([.sets[].members | length] | add // 0))
-  and (.counts.capturedMembers == .counts.plannedMembers)
-  and ([.sets[].id] == [$plan[0].sets[].id])
-  and ([.sets[].members[].release] == [$plan[0].sets[].members[].release])
-  and (.sets | all(.members | all(
-    (.identity | type == "object")
-    and (.identity | keys | sort) == [
-      "closureSha256", "flakeLockSha256", "inputDigest", "inspectionSha256",
-      "manifestSha256", "module", "moduleName", "moduleSha256", "producer",
-      "sourceRevision", "targetId", "vermagic"
-    ]
-    and (.identity.producer | nonempty)
-    and (.identity.module | nonempty)
-    and (.identity.moduleName | nonempty)
-    and (.identity.targetId | nonempty)
-    and (.identity.vermagic | nonempty)
-    and (.identity.moduleSha256 | sha)
-    and (.identity.inputDigest | sha)
-    and (.identity.manifestSha256 | sha)
-    and (.identity.inspectionSha256 | sha)
-    and (.identity.closureSha256 | sha)
-    and (.identity.sourceRevision == $plan[0].sourceRevision)
-    and (.identity.flakeLockSha256 == $capture.flakeLockSha256)
-    and (.audit.deriver | nonempty)
-    and (.audit.requisites | type == "array" and length > 0)
-    and (.audit.buildLogIdentity == "per-realization-only")
-    and (.audit.buildLogSha256 | sha)
-  )))
-' "$capture" >/dev/null
+jq -en -L "$script_dir" --slurpfile plan "$plan" --slurpfile capture "$capture" '
+  include "qualification-context";
+  if ($plan | length) != 1 or ($capture | length) != 1 then error("expected canonical documents")
+  else ($plan[0] | validate_plan) as $validatedPlan
+    | $capture[0] | validate_capture($validatedPlan) end
+' >/dev/null
 
 source_revision=$(git rev-parse HEAD)
 flake_lock_sha256=$(sha256sum flake.lock | cut -d' ' -f1)
@@ -292,7 +265,10 @@ if [[ -n "$row_id" ]]; then
   verify_result_file "$row_id" "$result"
 fi
 
+[[ -f "$plan" && ! -L "$plan" && -f "$capture" && ! -L "$capture" ]]
+[[ $(sha256sum "$plan" | cut -d' ' -f1) == "$plan_sha256" ]]
+[[ $(sha256sum "$capture" | cut -d' ' -f1) == "$capture_sha256" ]]
 jq -n \
-  --arg planSha256 "$(sha256sum "$plan" | cut -d' ' -f1)" \
-  --arg captureSha256 "$(sha256sum "$capture" | cut -d' ' -f1)" \
+  --arg planSha256 "$plan_sha256" \
+  --arg captureSha256 "$capture_sha256" \
   '{schemaVersion: 1, verified: true, planSha256: $planSha256, captureSha256: $captureSha256}'

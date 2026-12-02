@@ -475,23 +475,49 @@ cmp -- "$compatibility_eligible" "$compatibility_selected"
 
 campaign_plan=$work/campaign-plan.json
 campaign_full=$work/campaign-full
-jq -n '{
-  counts: {matrixRows: 2},
-  matrix: {include: [{rowId: "row-one"}, {rowId: "row-two"}]},
-  rows: [
-    {rowId: "row-one", setId: "test-set", profileId: "test-one", scope: "fix"},
-    {rowId: "row-two", setId: "test-set", profileId: "test-two", scope: "fix"}
-  ]
-}' >"$campaign_plan"
+jq -n '
+  ["aged-transition", "busy-transition", "failure-recovery", "lifecycle"] as $roles
+  | [$roles[] | {
+      rowId: ("generic-" + .), setId: "test-set", profileId: ("set/vendor-" + .),
+      role: ., scope: "set", oracleIds: [], oracleShard: "none",
+      validator: "builtin/generic-livepatch-safety-v1", template: "kernel/livepatch-set",
+      timeoutClass: "synthetic", expectedOutcome: "success", runnerClass: "amd-livepatch",
+      supported: true, platform: {id: "amd", runnerClass: "amd-livepatch", supported: true}
+    }] as $generic
+  | ["one", "two"] | map({id: ("oracle-" + .), fixId: ., scope: "fix", role: "operation-safety",
+      platforms: ["amd"], testAdapter: "fixture.nix", validator: "fixture.sh"}) as $oracles
+  | {
+      schemaVersion: 1, dormant: false, system: "x86_64-linux", sourceRevision: "synthetic",
+      selectedSets: 1, releases: [{release: "test-set"}],
+      sets: [{id: "test-set", tipRelease: "test-set", kernelVersion: "synthetic",
+        members: [{release: "test-set", kernelVersion: "synthetic", producerAttr: "fixture"}],
+        oracleIds: ($oracles | map(.id)), oracles: $oracles}],
+      rows: ($generic + [$oracles[] | . as $oracle | $generic[0] + $oracle + {
+        rowId: ("row-" + .fixId), profileId: ("fix/" + .fixId + "/" + .id),
+        oracleIds: [.id], oracleShard: .id, platformId: "amd", template: "kernel/livepatch-fix"}]),
+      counts: {catalogReleases: 1, normalizedReleases: 1, plannedMembers: 1,
+        requiredProfilePlatformTuples: 4, activeOracles: 2, coverageTuples: 2, plannedRows: 6, matrixRows: 6}
+    }
+  | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+  | .coverage = [.rows[] | select(.scope == "fix") | {rowId, setId, profileId, platformId, oracleId: .id}]
+' >"$campaign_plan"
 mkdir -p "$campaign_full/one" "$campaign_full/two"
-jq -n '{
-  schemaVersion: 1, rowId: "row-one", setId: "test-set", profileId: "test-one",
-  accepted: true, runnerStatus: 0, validator: {status: "accepted"}
-}' >"$campaign_full/one/result.json"
-jq -n '{
-  schemaVersion: 1, rowId: "row-two", setId: "test-set", profileId: "test-two",
-  accepted: true, runnerStatus: 0, validator: {status: "accepted"}
-}' >"$campaign_full/two/result.json"
+while IFS= read -r row; do
+  row_id=$(jq -er .rowId <<<"$row")
+  directory="$campaign_full/$row_id"
+  if [[ "$row_id" == row-one ]]; then directory="$campaign_full/one"; fi
+  if [[ "$row_id" == row-two ]]; then directory="$campaign_full/two"; fi
+  mkdir -p "$directory"
+  jq -n --argjson row "$row" '{
+    schemaVersion: 1, rowId: $row.rowId, setId: $row.setId, profileId: $row.profileId,
+    accepted: true, runnerStatus: 0,
+    validator: {status: "accepted", id: $row.validator},
+    semantic: (if $row.scope == "set" then {
+      schemaVersion: 1, contract: "generic-livepatch-safety-v1", rowId: $row.rowId,
+      setId: $row.setId, profileId: $row.profileId, role: $row.role, platform: $row.platform
+    } else null end)
+  }' >"$directory/result.json"
+done < <(jq -c '.rows[]' "$campaign_plan")
 env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$result_verifier" \
   --plan "$campaign_plan" --results-dir "$campaign_full" \
   --output "$work/campaign-full.json"

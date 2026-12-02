@@ -170,86 +170,159 @@ jq -e '
   ]
 ' "$work/capture.json" >/dev/null
 
-awk '
-  /F6_GENERIC_CAPTURE_RELATION_BEGIN/ { capture = 1; next }
-  /F6_GENERIC_CAPTURE_RELATION_END/ { capture = 0 }
-  capture { print }
-' "$generic_template" >"$work/generic-capture-relation-method.rb"
-[[ -s "$work/generic-capture-relation-method.rb" ]]
-
-{
-  printf 'require "json"\n\nclass GenericCaptureRelation\n'
-  cat "$work/generic-capture-relation-method.rb"
-  cat <<'RUBY'
-  def initialize(planned_set, captured_set)
-    @set = planned_set
-    @captured_set = captured_set
-  end
-end
-
-def deep_copy(value)
-  Marshal.load(Marshal.dump(value))
-end
-
-def refuse(label)
-  yield
-rescue KeyError, RuntimeError
-  return
-else
-  raise "generic capture relation unexpectedly accepted #{label}"
-end
-
-planned_set = {
-  'kernelVersion' => '6.12.113',
-  'members' => [{'release' => '6.12.113.1', 'kernelVersion' => '6.12.113'}],
+# Exercise the real owning selectors with the same exact canonical bytes.
+context_nix=$(readlink -e -- "${12:-$repository_root/tests/lib/livepatch-context.nix}")
+context_shell=${13:-$repository_root/tools/livepatch/qualification-context.sh}
+source "$context_shell"
+context_case() {
+  local label=$1 expected=$2 selected_plan=$3 selected_capture=$4 selected_row=$5
+  local shell_status=0 nix_status=0
+  livepatch_context "$selected_plan" "$selected_capture" "$selected_row" \
+    >"$work/context-$label.shell" 2>"$work/context-$label.shell-err" || shell_status=$?
+  CONTEXT_NIX="$context_nix" CONTEXT_PLAN="$selected_plan" CONTEXT_CAPTURE="$selected_capture" \
+    CONTEXT_ROW="$selected_row" nix --extra-experimental-features nix-command eval --store dummy:// --json --impure --expr '
+      import (builtins.toPath (builtins.getEnv "CONTEXT_NIX")) {
+        planJson = builtins.readFile (builtins.getEnv "CONTEXT_PLAN");
+        captureJson = builtins.readFile (builtins.getEnv "CONTEXT_CAPTURE");
+        rowId = builtins.getEnv "CONTEXT_ROW";
+      }
+    ' >"$work/context-$label.nix" 2>"$work/context-$label.nix-err" || nix_status=$?
+  if [[ "$expected" == accept ]]; then
+    if ((shell_status || nix_status)); then
+      cat "$work/context-$label.shell-err" "$work/context-$label.nix-err" >&2
+      echo "context acceptance failed: $label" >&2
+      exit 1
+    fi
+    diff -u <(jq -S . "$work/context-$label.shell") <(jq -S . "$work/context-$label.nix")
+    jq -e --arg planSha "$(sha256sum "$selected_plan" | cut -d' ' -f1)" \
+      --arg captureSha "$(sha256sum "$selected_capture" | cut -d' ' -f1)" '
+        .bindings.planSha256 == $planSha and .bindings.captureSha256 == $captureSha
+      ' "$work/context-$label.shell" >/dev/null
+  else
+    ((shell_status && nix_status)) || { echo "context mutation accepted: $label" >&2; exit 1; }
+    [[ ! -s "$work/context-$label.shell" ]]
+  fi
 }
-captured_set = {'members' => [{'release' => '6.12.113.1'}]}
-GenericCaptureRelation.new(planned_set, captured_set).validate_capture_relation
 
-missing_target = deep_copy(planned_set)
-missing_target.fetch('members').fetch(0).delete('kernelVersion')
-refuse('missing planned member target') do
-  GenericCaptureRelation.new(missing_target, captured_set).validate_capture_relation
-end
-
-mismatched_target = deep_copy(planned_set)
-mismatched_target.fetch('members').fetch(0)['kernelVersion'] = '6.12.114'
-refuse('mismatched planned member target') do
-  GenericCaptureRelation.new(mismatched_target, captured_set).validate_capture_relation
-end
-
-mismatched_release = deep_copy(captured_set)
-mismatched_release.fetch('members').fetch(0)['release'] = '6.12.113.2'
-refuse('capture/plan release mismatch') do
-  GenericCaptureRelation.new(planned_set, mismatched_release).validate_capture_relation
-end
-
-two_member_plan = deep_copy(planned_set)
-two_member_plan.fetch('members') << {
-  'release' => '6.12.113.2',
-  'kernelVersion' => '6.12.113',
+context_case single accept "$work/plan.json" "$work/capture.json" generic-lifecycle-amd
+jq '
+  . as $original
+  | .sets[0].members = [range(1;6) | . as $ordinal | $original.sets[0].members[0]
+      | .release = ("6.12.113." + ($ordinal | tostring)) | .releaseOrdinal = $ordinal
+      | .predecessorRelease = (if $ordinal == 1 then null else "6.12.113." + (($ordinal - 1) | tostring) end)]
+  | .sets[0].id = "6.12.113.5" | .sets[0].tipRelease = "6.12.113.5"
+  | .rows |= map(.setId = "6.12.113.5")
+  | ($original.sets[0] | .id = "6.12.48.1" | .tipRelease = .id | .kernelVersion = "6.12.48"
+      | .members[0].release = .id | .members[0].kernelVersion = .kernelVersion) as $other
+  | .sets = [$other] + .sets
+  | .rows = ($original.rows | map(.rowId = ("other-" + .rowId) | .setId = $other.id)) + .rows
+  | .selectedSets = 2
+  | .releases = [.sets[].members[] | {release, kernelVersion, payloadRevision, releaseOrdinal}]
+  | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+  | .counts.catalogReleases = 6 | .counts.normalizedReleases = 6 | .counts.plannedMembers = 6
+  | .counts.requiredProfilePlatformTuples = 8 | .counts.plannedRows = 8 | .counts.matrixRows = 8
+' "$work/plan.json" >"$work/context-plan.json"
+jq --slurpfile plan "$work/context-plan.json" '
+  .sets[0].members[0] as $member
+  | .selectedSets = 2 | .counts.plannedMembers = 6 | .counts.capturedMembers = 6
+  | .sets = [$plan[0].sets[] | {id, members: [.members[] | .release as $release
+      | $member | .release = $release]}]
+' "$work/capture.json" >"$work/context-capture.json"
+context_case target-second accept "$work/context-plan.json" "$work/context-capture.json" generic-lifecycle-amd
+# Add declared targeted oracles to exercise descriptor/platform/coverage relations.
+jq '
+  .sets |= map(. as $set
+    | {id: ("oracle-" + .kernelVersion), fixId: "fixture-fix", role: "operation-safety", scope: "fix",
+       platforms: ["amd"], testAdapter: "fixture.nix", validator: "fixture.sh"} as $oracle
+    | .oracles = [$oracle] | .oracleIds = [$oracle.id])
+  | . as $plan
+  | .rows += [.sets[] | . as $set | .oracles[] | . as $oracle | $plan.rows[0] + $oracle + {
+      rowId: ("fix-" + $set.id), setId: $set.id, profileId: ("fix/" + $oracle.fixId + "/" + $oracle.id),
+      template: "kernel/livepatch-fix", oracleIds: [$oracle.id], oracleShard: $oracle.id, platformId: "amd"}]
+  | .coverage = [.rows[] | select(.scope == "fix") | {rowId, setId, profileId, platformId, oracleId: .id}]
+  | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+  | .counts.activeOracles = 2 | .counts.coverageTuples = 2 | .counts.plannedRows = 10 | .counts.matrixRows = 10
+' "$work/context-plan.json" >"$work/context-fix-plan.json"
+context_case fix-target-second accept "$work/context-fix-plan.json" "$work/context-capture.json" fix-6.12.113.5
+context_fix_refuse() {
+  local label=$1 filter=$2
+  jq "$filter" "$work/context-fix-plan.json" >"$work/context-mutated-plan.json"
+  context_case "$label" refuse "$work/context-mutated-plan.json" "$work/context-capture.json" fix-6.12.113.5
 }
-reordered_capture = {
-  'members' => [
-    {'release' => '6.12.113.2'},
-    {'release' => '6.12.113.1'},
-  ],
+context_fix_refuse missing-oracle '.sets[1].oracles = []'
+context_fix_refuse wrong-oracle-binding '(.rows[] | select(.rowId == "fix-6.12.113.5") | .oracleIds) = ["foreign-oracle"]'
+context_fix_refuse wrong-oracle-platform '.sets[1].oracles[0].platforms = ["intel"]'
+context_fix_refuse wrong-oracle-adapter '.sets[1].oracles[0].testAdapter = "foreign.nix"'
+context_fix_refuse wrong-oracle-coverage '.coverage[1].rowId = "foreign-row"'
+context_fix_refuse missing-oracle-row '
+  .rows |= map(select(.rowId != "fix-6.12.48.1"))
+  | .coverage |= map(select(.setId != "6.12.48.1"))
+  | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+  | .counts.coverageTuples = 1 | .counts.plannedRows = 9 | .counts.matrixRows = 9'
+context_case other-target accept "$work/context-plan.json" "$work/context-capture.json" other-generic-lifecycle-amd
+[[ $(jq '.planSet.members | length' "$work/context-target-second.shell") -eq 5 ]]
+[[ $(jq '.capturedSet.members | length' "$work/context-other-target.shell") -eq 1 ]]
+
+context_plan_refuse() {
+  local label=$1 filter=$2 row=${3:-generic-lifecycle-amd}
+  jq "$filter" "$work/context-plan.json" >"$work/context-mutated-plan.json"
+  context_case "$label" refuse "$work/context-mutated-plan.json" "$work/context-capture.json" "$row"
 }
-refuse('reordered members') do
-  GenericCaptureRelation.new(two_member_plan, reordered_capture).validate_capture_relation
-end
+context_capture_refuse() {
+  local label=$1 filter=$2
+  jq "$filter" "$work/context-capture.json" >"$work/context-mutated-capture.json"
+  context_case "$label" refuse "$work/context-plan.json" "$work/context-mutated-capture.json" generic-lifecycle-amd
+}
+for count in catalogReleases normalizedReleases plannedMembers requiredProfilePlatformTuples activeOracles coverageTuples plannedRows matrixRows; do
+  context_plan_refuse "count-$count" ".counts.$count += 1"
+done
+context_plan_refuse selected-count '.selectedSets += 1'
+context_plan_refuse duplicate-row '
+  .rows += [.rows[-1]] | .matrix.include += [.matrix.include[-1]]
+  | .counts.requiredProfilePlatformTuples += 1 | .counts.plannedRows += 1 | .counts.matrixRows += 1'
+context_plan_refuse missing-row '.rows |= map(select(.rowId != "generic-lifecycle-amd"))'
+context_plan_refuse duplicate-set '.sets += [.sets[1]]'
+context_plan_refuse missing-set '.sets = [.sets[0]]'
+context_plan_refuse wrong-row-set '(.rows[] | select(.rowId == "generic-lifecycle-amd") | .setId) = "missing-set"'
+context_plan_refuse wrong-target '.sets[0].members[0].kernelVersion = "wrong-target"'
+context_plan_refuse wrong-release '.releases[0].release = "wrong-release"'
+context_plan_refuse wrong-matrix '.matrix.include[0].profileId = "wrong-profile"'
+context_plan_refuse wrong-platform '.rows[0].platform.runnerClass = "wrong-runner"'
+context_plan_refuse missing-whole-role '
+  .rows |= map(select(.scope != "set" or .role != "busy-transition" or .setId != "6.12.113.5"))
+  | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+  | .counts.requiredProfilePlatformTuples = (.rows | length)
+  | .counts.plannedRows = (.rows | length) | .counts.matrixRows = (.rows | length)'
+context_capture_refuse capture-schema '.schemaVersion = 2'
+context_capture_refuse capture-count '.counts.capturedMembers += 1'
+context_capture_refuse capture-planned-count '.counts.plannedMembers += 1'
+context_capture_refuse capture-selected-count '.selectedSets += 1'
+context_capture_refuse duplicate-capture-set '.sets += [.sets[1]]'
+context_capture_refuse missing-capture-set '.sets = [.sets[0]]'
+context_capture_refuse reordered-capture '.sets |= reverse'
+context_capture_refuse per-set-boundary '.sets[0].members += [.sets[1].members[0]] | .sets[1].members = .sets[1].members[1:]'
+context_capture_refuse capture-source '.sourceRevision = "changed"'
+context_capture_refuse capture-lock '.flakeLockSha256 = ("b" * 64)'
+context_capture_refuse member-source '.sets[0].members[0].identity.sourceRevision = "changed"'
+context_capture_refuse member-lock '.sets[0].members[0].identity.flakeLockSha256 = ("b" * 64)'
+context_capture_refuse member-key '.sets[0].members[0].extra = true'
+context_capture_refuse identity-key '.sets[0].members[0].identity.extra = true'
+context_capture_refuse identity-hash '.sets[0].members[0].identity.moduleSha256 = "invalid"'
+context_capture_refuse identity-empty '.sets[0].members[0].identity.moduleName = ""'
+context_capture_refuse audit-log '.sets[0].members[0].audit.buildLogIdentity = "cross-realization"'
+context_case unknown-row refuse "$work/context-plan.json" "$work/context-capture.json" unknown-row
+# Byte changes retain meaning but require a new binding, including trailing whitespace.
+cp "$work/context-plan.json" "$work/context-spaced-plan.json"
+printf '\n' >>"$work/context-spaced-plan.json"
+context_case changed-bytes accept "$work/context-spaced-plan.json" "$work/context-capture.json" generic-lifecycle-amd
+[[ $(jq -r '.bindings.planSha256' "$work/context-target-second.shell") != \
+   $(jq -r '.bindings.planSha256' "$work/context-changed-bytes.shell") ]]
+ln -s "$work/context-plan.json" "$work/context-symlink-plan.json"
+if livepatch_context "$work/context-symlink-plan.json" "$work/context-capture.json" generic-lifecycle-amd; then
+  echo 'context accepted symlink input' >&2; exit 1
+fi
+printf 'canonical livepatch context parity and rejection matrix passed\n'
 
-extra_capture = deep_copy(captured_set)
-extra_capture.fetch('members') << {'release' => '6.12.113.2'}
-refuse('extra captured member') do
-  GenericCaptureRelation.new(planned_set, extra_capture).validate_capture_relation
-end
-
-puts 'generic livepatch capture relation passed'
-RUBY
-} >"$work/generic-capture-relation.rb"
-
-"$ruby" "$work/generic-capture-relation.rb"
 
 grep -F 'TREE = Path("/tmp/livepatch-generic-workload")' "$workload_source" >/dev/null
 if grep -F '/var/tmp/livepatch-generic-workload' "$workload_source" >/dev/null; then
@@ -1196,6 +1269,14 @@ for profile_case in \
     "$work/lifecycle.json" VPSADMINOS_LIVEPATCH_GENERIC_RESULT "$profile_case"
 done
 
+for changed_document in plan capture; do
+  cp "$work/plan.json" "$work/change-plan.json"
+  cp "$work/capture.json" "$work/change-capture.json"
+  expect_profile_refuse "changed-$changed_document" \
+    "$work/change-plan.json" "$work/change-capture.json" generic-lifecycle-amd \
+    "$work/lifecycle.json" VPSADMINOS_LIVEPATCH_GENERIC_RESULT "changed-$changed_document"
+done
+
 if "$validator" \
   --plan "$work/plan.json" \
   --capture "$work/capture.json" \
@@ -1212,14 +1293,9 @@ fi
 
 jq '(.rows[] | select(.rowId == "generic-lifecycle-amd") | .validator)
   = "builtin/test-runner"' "$work/plan.json" >"$work/status-only-plan.json"
-run_profile_case status-only \
+expect_profile_refuse status-only \
   "$work/status-only-plan.json" "$work/capture.json" generic-lifecycle-amd \
   "$work/lifecycle.json" VPSADMINOS_LIVEPATCH_GENERIC_RESULT no-result
-jq -e '
-  .accepted == true
-  and .validator.id == "builtin/test-runner"
-  and .runnerStatus == 0
-' "$work/profile-status-only/result.json" >/dev/null
 
 printf 'livepatch profile result handoff matrix passed\n'
 printf 'generic livepatch safety validator matrix passed\n'

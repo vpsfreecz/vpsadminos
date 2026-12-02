@@ -94,10 +94,11 @@ semantic_dir=$(dirname -- "$semantic_log")
 [[ -f "$state_dir/runner.status" && ! -L "$state_dir/runner.status" ]] || fail "runner.status is missing"
 [[ $(cat "$state_dir/runner.status") == "$runner_status" ]] || fail "runner status file does not match"
 
-row=$(jq -cer --arg rowId "$row_id" '
-  [.rows[] | select(.rowId == $rowId)]
-  | if length == 1 then .[0] else error("row selection is not unique") end
-' "$plan")
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/qualification-context.sh"
+context=$(livepatch_context "$plan" "$capture" "$row_id")
+row=$(jq -c '.row' <<<"$context")
+plan_set=$(jq -c '.planSet' <<<"$context")
 
 jq -e '
   .scope == "set"
@@ -143,15 +144,6 @@ jq -e '
   )
 ' <<<"$row" >/dev/null
 
-jq -e --arg setId "$(jq -er '.setId' <<<"$row")" --slurpfile plan "$plan" '
-  .schemaVersion == 1
-  and .selectedSets == $plan[0].selectedSets
-  and .counts.capturedMembers == $plan[0].counts.plannedMembers
-  and ([.sets[] | select(.id == $setId)] | length) == 1
-  and ([.sets[] | select(.id == $setId)][0].members | map(.release))
-    == ([ $plan[0].sets[] | select(.id == $setId) ][0].members | map(.release))
-' "$capture" >/dev/null
-
 success_summary_pattern='^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}\] 1 tests successful$'
 [[ $(LC_ALL=C grep -Ec "$success_summary_pattern" "$runner_log") -eq 1 ]] || fail "runner success summary is missing or duplicated"
 if grep -F 'tests should have succeeded' "$runner_log" >/dev/null; then
@@ -180,7 +172,7 @@ trap cleanup EXIT HUP INT TERM
 chmod 0600 "$marker_tmp" "$result_tmp"
 printf '%s\n' "$marker_json" >"$marker_tmp"
 
-jq -e --argjson row "$row" --slurpfile plan "$plan" '
+jq -e --argjson row "$row" --argjson set "$plan_set" '
   def counter_keys: [
     "cgroupMigration", "cpu", "filesystemIntegrity", "forkExec",
     "loopbackNetwork", "scheduler"
@@ -245,9 +237,7 @@ jq -e --argjson row "$row" --slurpfile plan "$plan" '
     )
     and $aging.observedSeconds >= $elapsed[-1];
 
-  $row.setId as $setId
-  | ([ $plan[0].sets[] | select(.id == $setId) ] | if length == 1 then .[0] else null end) as $set
-  | ($set.members | map(.release)) as $members
+  ($set.members | map(.release)) as $members
   | ($set.members | to_entries | reverse | map({
       removedRelease: .value.release,
       release: (if .key == 0 then $set.kernelVersion else $set.members[.key - 1].release end)

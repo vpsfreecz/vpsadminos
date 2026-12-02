@@ -134,7 +134,7 @@ make_fixture() {
       flakeLockSha256: $flakeLockSha256,
       selectedSets: 1,
       sets: [{
-        id: "test-set",
+        id: $release,
         members: [{
           release: $release,
           identity: {
@@ -169,10 +169,26 @@ make_fixture() {
     '{
       schemaVersion: 1,
       sourceRevision: $sourceRevision,
+      dormant: false,
+      system: "x86_64-linux",
       selectedSets: 1,
-      sets: [{id: "test-set", members: [{release: $release, producerAttr: "test-producer"}]}],
-      counts: {plannedMembers: 1}
-    }' >"$root/plan.json"
+      releases: [{release: $release}],
+      sets: [{id: $release, tipRelease: $release, kernelVersion: "6.12.113",
+        oracleIds: [], oracles: [],
+        members: [{release: $release, kernelVersion: "6.12.113", producerAttr: "test-producer"}]}],
+      rows: (["aged-transition", "busy-transition", "failure-recovery", "lifecycle"] | map({
+        rowId: ("test-" + .), setId: $release, profileId: ("set/vendor-" + .), role: ., scope: "set",
+        template: "kernel/livepatch-set", testAdapter: "kernel/livepatch-set",
+        timeoutClass: "synthetic", expectedOutcome: "success",
+        validator: "builtin/generic-livepatch-safety-v1", oracleIds: [], oracleShard: "none",
+        runnerClass: "amd-livepatch", supported: true,
+        platform: {id: "amd", runnerClass: "amd-livepatch", supported: true}})),
+      coverage: [],
+      counts: {catalogReleases: 1, normalizedReleases: 1, plannedMembers: 1,
+        requiredProfilePlatformTuples: 4, activeOracles: 0, coverageTuples: 0,
+        plannedRows: 4, matrixRows: 4}
+    }
+    | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]' >"$root/plan.json"
 
   {
     printf '#!%s\n' "$bash_path"
@@ -186,6 +202,7 @@ EOF
     printf '#!%s\n' "$bash_path"
     cat <<'EOF'
 set -euo pipefail
+[[ -z ${FAKE_STORE_CALLS:-} ]] || printf '%s\n' "$*" >>"$FAKE_STORE_CALLS"
 case "$*" in
   "--option fallback false --realise $FAKE_PRODUCER")
     [[ "${FAKE_PRODUCER_AVAILABLE:-true}" == true ]] || {
@@ -222,6 +239,7 @@ run_verifier() {
     export PATH="$root/bin:$PATH"
     export FAKE_SOURCE_REVISION=$source_revision
     export FAKE_PRODUCER="$root/producer"
+    export FAKE_STORE_CALLS="$root/store-calls.log"
     export FAKE_PRODUCER_AVAILABLE=true
     if [[ -e "$root/missing-producer" ]]; then
       FAKE_PRODUCER_AVAILABLE=false
@@ -306,6 +324,18 @@ symlink_current_log() {
 }
 remove_producer_from_store() { : > "$1/missing-producer"; }
 
+stale_plan_count() {
+  jq '.counts.matrixRows += 1' "$1/plan.json" >"$1/plan.next"
+  mv "$1/plan.next" "$1/plan.json"
+}
+wrong_capture_source() {
+  jq '.sourceRevision = "changed-source"' "$1/bundle/capture.json" >"$1/capture.next"
+  mv "$1/capture.next" "$1/bundle/capture.json"
+}
+run_case stale-canonical-plan refuse stale_plan_count
+[[ ! -e "$work/stale-canonical-plan/store-calls.log" ]]
+run_case capture-source-binding refuse wrong_capture_source
+[[ ! -e "$work/capture-source-binding/store-calls.log" ]]
 run_case different-current-log accept unchanged
 run_case missing-producer refuse remove_producer_from_store
 run_case missing-capture-log refuse remove_capture_log
@@ -402,17 +432,30 @@ EOF
 
 make_run_profile_fixture() {
   local root=$1
+  make_fixture "$root"
   mkdir -p -- "$root/tools/livepatch" "$root/evidence"
-  printf '{}\n' >"$root/capture.json"
-  jq -n '{rows: [{
-    rowId: "test-row", setId: "test-set", profileId: "test-profile",
-    template: "kernel/livepatch-set", testAdapter: "kernel/livepatch-set",
-    expectedOutcome: "success",
-    validator: "builtin/test-runner"
-  }]}' >"$root/plan.json"
+  cp "$root/bundle/capture.json" "$root/capture.json"
+  jq '
+    {id: "test-oracle", fixId: "test-fix", role: "fixed-path", scope: "fix",
+     platforms: ["amd"], testAdapter: "kernel/livepatch-set", validator: "builtin/test-runner"} as $oracle
+    | .sets[0].oracles = [$oracle] | .sets[0].oracleIds = [$oracle.id]
+    | .rows += [$oracle + {
+        rowId: "test-row", setId: .sets[0].id, profileId: "fix/test-fix/test-oracle",
+        template: "kernel/livepatch-set", expectedOutcome: "success", timeoutClass: "synthetic",
+        oracleIds: [$oracle.id], oracleShard: $oracle.id, platformId: "amd", runnerClass: "amd-livepatch",
+        supported: true, platform: {id: "amd", runnerClass: "amd-livepatch", supported: true}}]
+    | .coverage = [.rows[] | select(.scope == "fix") | {rowId, setId, profileId, platformId, oracleId: .id}]
+    | .matrix.include = [.rows[] | {rowId, setId, profileId, runnerClass, timeoutClass, expectedOutcome}]
+    | .counts.activeOracles = 1 | .counts.coverageTuples = 1
+    | .counts.plannedRows = 5 | .counts.matrixRows = 5
+  ' "$root/plan.json" >"$root/plan.next"
+  mv "$root/plan.next" "$root/plan.json"
   cat >"$root/tools/livepatch/verify.sh" <<EOF
 #!$bash_path
 printf '%s\n' "\$*" >>"\$FAKE_VERIFY_LOG"
+jq -n --arg planSha256 "\$(sha256sum "\$FAKE_PLAN" | cut -d' ' -f1)" \
+  --arg captureSha256 "\$(sha256sum "\$FAKE_CAPTURE" | cut -d' ' -f1)" \
+  '{schemaVersion: 1, verified: true, planSha256: \$planSha256, captureSha256: \$captureSha256}'
 EOF
   cat >"$root/test-runner.sh" <<EOF
 #!$bash_path
@@ -426,6 +469,7 @@ invoke_run_profile() {
   local state=$2
   (
     cd "$root"
+    export FAKE_PLAN="$root/plan.json" FAKE_CAPTURE="$root/capture.json"
     export FAKE_VERIFY_LOG="$root/verify.log"
     export FAKE_RUNNER_LOG="$root/runner.log"
     "$bash_path" "$run_profile" --plan "$root/plan.json" \
@@ -615,24 +659,14 @@ EOF
 
   owner=$(prepare_workspace "$root/scratch" results)
   mkdir -p -- "$owner/results/fresh"
-  jq -n '{
-    schemaVersion: 1,
-    counts: {matrixRows: 1},
-    matrix: {include: [{rowId: "fresh-row"}]},
-    rows: [{rowId: "fresh-row", setId: "test-set", profileId: "test-profile", scope: "fix"}]
-  }' >"$owner/plan.json"
-  jq -n '{
-    schemaVersion: 1,
-    rowId: "fresh-row",
-    setId: "test-set",
-    profileId: "test-profile",
-    accepted: true,
-    runnerStatus: 0,
-    validator: {status: "accepted"}
-  }' >"$owner/results/fresh/result.json"
+  jq -n '{schemaVersion: 1, sourceRevision: "synthetic", system: "x86_64-linux",
+    dormant: true, selectedSets: 0, sets: [], releases: [], rows: [], coverage: [],
+    matrix: {include: []}, counts: {catalogReleases: 0, normalizedReleases: 0,
+      plannedMembers: 0, requiredProfilePlatformTuples: 0, activeOracles: 0,
+      coverageTuples: 0, plannedRows: 0, matrixRows: 0}}' >"$owner/plan.json"
   "$bash_path" "$verify" --plan "$owner/plan.json" \
     --results-dir "$owner/results" --output "$owner/results/consolidated.json"
-  jq -e '.accepted == true and .plannedRows == 1 and (.receipts | length) == 1' \
+  jq -e '.accepted == true and .plannedRows == 0 and (.receipts | length) == 0' \
     "$owner/results/consolidated.json" >/dev/null
   cleanup_workspace "$root/scratch" results "$owner"
 

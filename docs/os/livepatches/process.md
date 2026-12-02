@@ -383,6 +383,18 @@ Consumer jobs realise the exact captured producer paths with fallback disabled,
 then verify the module and evidence. Cache availability does not permit an
 equivalent rebuild, a different producer or weaker capture checks.
 
+Full canonical plan and capture files remain the provenance authority. Generic
+qualification code validates all sets, members, rows, counts and coverage
+relations before deriving an in-memory context. The context contains the unique
+row, its plan set and captured set, hashes of the exact plan and capture bytes,
+and source and lock identities. Helpers and host validators use it for local
+assertions. The canonical documents remain unchanged. Profile execution verifies
+all captured artifacts before the workload and after its result, and rejects
+canonical byte changes during execution. Standalone synthetic selectors and
+validators check structure, bindings and oracle evidence; they do not prove
+store realization or production admission. Final aggregation requires every
+canonical matrix row.
+
 The stable maintainer entry points are:
 
 ```sh
