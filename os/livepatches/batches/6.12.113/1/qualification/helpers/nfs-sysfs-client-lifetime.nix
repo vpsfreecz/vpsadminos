@@ -188,8 +188,12 @@ let
     validate_nfs_capture_relation(plan_set, captured_set)
     expect(@plan.fetch('counts').fetch('catalogReleases')).to eq(@plan.fetch('releases').length)
     expect(@plan.fetch('counts').fetch('normalizedReleases')).to eq(@plan.fetch('releases').length)
-    expect(@plan.fetch('counts').fetch('plannedMembers')).to eq(plan_set.fetch('members').length)
-    expect(@plan.fetch('counts').fetch('activeOracles')).to eq(plan_set.fetch('oracleIds').length)
+    expect(@plan.fetch('counts').fetch('plannedMembers')).to eq(
+      @plan.fetch('sets').sum { |candidate| candidate.fetch('members').length },
+    )
+    expect(@plan.fetch('counts').fetch('activeOracles')).to eq(
+      @plan.fetch('sets').sum { |candidate| candidate.fetch('oracleIds').length },
+    )
     expect(@plan.fetch('counts').fetch('coverageTuples')).to eq(@plan.fetch('coverage').length)
     expect(@plan.fetch('counts').fetch('plannedRows')).to eq(@plan.fetch('rows').length)
     expect(@plan.fetch('counts').fetch('matrixRows')).to eq(@plan.fetch('matrix').fetch('include').length)

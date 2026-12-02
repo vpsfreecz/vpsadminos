@@ -497,8 +497,16 @@ let
     end
 
     expected_set = JSON.parse(${builtins.toJSON expectedSetJson})
-    plan_set = @plan.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }.fetch(0)
-    captured_set = @capture.fetch('sets').select { |candidate| candidate.fetch('id') == ROW.fetch('setId') }.fetch(0)
+    plan_sets = @plan.fetch('sets').select do |candidate|
+      candidate.fetch('id') == ROW.fetch('setId')
+    end
+    captured_sets = @capture.fetch('sets').select do |candidate|
+      candidate.fetch('id') == ROW.fetch('setId')
+    end
+    expect(plan_sets.length).to eq(1)
+    expect(captured_sets.length).to eq(1)
+    plan_set = plan_sets.fetch(0)
+    captured_set = captured_sets.fetch(0)
     expect(plan_set).to eq(expected_set)
     validate_core_capture_relation(plan_set, captured_set)
     expect(ROW.fetch('scope')).to eq('fix')
