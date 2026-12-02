@@ -13,10 +13,36 @@ sequence_oracle=${3-}
 ruby=${4:-ruby}
 nfs_validator=$source_root/os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh
 nfsd_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/nfsd-openowner-list-locking.sh
+mount_core=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/mount-expiry-locked-mount.sh
+network_core=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/network-backlog-unregister-serialization.sh
 sequence_validator=$source_root/os/livepatches/batches/6.12.113/5/qualification/validators/nfsd-sequence-reply-bounds.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/livepatch-hybrid-validator.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
 sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+mount_validator=$work/mount-validator.sh
+network_validator=$work/network-validator.sh
+cat >"$mount_validator" <<EOF
+#!$BASH
+exec "$BASH" "$mount_core" \\
+  --expected-fix-id coredump-parked-task-lifetime \\
+  --expected-oracle-id coredump-operation-safety \\
+  --expected-operation-kind coredump \\
+  --expected-adapter os/livepatches/batches/6.12.113/2/qualification/helpers/coredump-parked-task-lifetime.nix \\
+  --expected-validator os/livepatches/batches/6.12.113/2/qualification/validators/coredump-parked-task-lifetime.sh \\
+  "\$@"
+EOF
+cat >"$network_validator" <<EOF
+#!$BASH
+exec "$BASH" "$network_core" \\
+  --expected-fix-id bridge-multicast-port-group-teardown \\
+  --expected-oracle-id bridge-multicast-operation-safety \\
+  --expected-operation-label 'bridge multicast membership and port lifecycle' \\
+  --expected-adapter os/livepatches/batches/6.12.113/2/qualification/helpers/bridge-multicast-port-group-teardown.nix \\
+  --expected-validator os/livepatches/batches/6.12.113/2/qualification/validators/bridge-multicast-port-group-teardown.sh \\
+  "\$@"
+EOF
+chmod 0700 "$mount_validator" "$network_validator"
 
 jq -e '
   (.sets[0].members | length) as $members
@@ -29,6 +55,45 @@ jq -e '
     == (if $members == 4 then 0 else 1 end)
   and ([.rows[] | select(.scope == "fix" and .platformId == "intel")] | length) == 0
 ' "$plan" >/dev/null
+
+jq '
+  . as $source
+  | [
+      $source.rows[]
+      | select(.scope == "set")
+      | .setId = "6.12.48.1"
+      | .rowId |= sub("^[^-]+--"; "6.12.48.1--")
+    ] as $foreignRows
+  | ($source.sets[0]
+      | .id = "6.12.48.1"
+      | .kernelVersion = "6.12.48"
+      | .tipRelease = "6.12.48.1"
+      | .members = [(.members[0]
+          | .kernelVersion = "6.12.48"
+          | .release = "6.12.48.1"
+          | .releaseOrdinal = 1
+          | .predecessorRelease = null)]
+      | .oracleIds = []
+      | .oracles = []) as $foreignSet
+  | (.releases[0]
+      | .kernelVersion = "6.12.48"
+      | .release = "6.12.48.1"
+      | .releaseOrdinal = 1) as $foreignRelease
+  | .sets = [$foreignSet] + .sets
+  | .releases = [$foreignRelease] + .releases
+  | .rows = $foreignRows + .rows
+  | .matrix.include = ($foreignRows | map({
+      expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
+    })) + .matrix.include
+  | .selectedSets = (.sets | length)
+  | .counts.catalogReleases = (.releases | length)
+  | .counts.normalizedReleases = (.releases | length)
+  | .counts.plannedMembers = ([.sets[].members[]] | length)
+  | .counts.requiredProfilePlatformTuples = ([.rows[] | select(.scope == "set")] | length)
+  | .counts.activeOracles = ([.sets[].oracleIds[]] | length)
+  | .counts.plannedRows = (.rows | length)
+  | .counts.matrixRows = (.matrix.include | length)
+' "$plan" >"$work/two-plan.json"
 
 jq -n --arg sha "$sha" --slurpfile plan "$plan" '
   $plan[0] as $plan
@@ -69,22 +134,67 @@ jq -n --arg sha "$sha" --slurpfile plan "$plan" '
     }
 ' >"$work/capture.json"
 
+jq -n --arg sha "$sha" --slurpfile plan "$work/two-plan.json" '
+  $plan[0] as $plan
+  | {
+      schemaVersion: 1,
+      rawBuildLogIdentity: "per-realization-only",
+      sourceRevision: $plan.sourceRevision,
+      flakeLockSha256: $sha,
+      selectedSets: $plan.selectedSets,
+      counts: {
+        plannedMembers: ([$plan.sets[].members[]] | length),
+        capturedMembers: ([$plan.sets[].members[]] | length)
+      },
+      sets: ($plan.sets | map({
+        id,
+        members: (.members | map(
+          .release as $release
+          | {
+              release: $release,
+              audit: {},
+              identity: {
+                closureSha256: $sha,
+                flakeLockSha256: $sha,
+                inputDigest: $sha,
+                inspectionSha256: $sha,
+                manifestSha256: $sha,
+                module: ("/nix/store/11111111111111111111111111111111-livepatch/" + $release + ".ko"),
+                moduleName: ("livepatch_" + ($release | gsub("\\."; "_"))),
+                moduleSha256: $sha,
+                producer: "/nix/store/11111111111111111111111111111111-livepatch",
+                sourceRevision: $plan.sourceRevision,
+                targetId: ("target-" + .kernelVersion),
+                vermagic: (.kernelVersion + " SMP")
+              }
+            }
+        ))
+      }))
+    }
+' >"$work/two-capture.json"
+
 write_marker() {
   local oracle_id=$1
   local kind=$2
   local output=$3
+  local plan_file=${4:-$plan}
+  local capture_file=${5:-$work/capture.json}
 
   jq -nc --arg oracleId "$oracle_id" --arg sha "$sha" --arg kind "$kind" \
-    --slurpfile plan "$plan" --slurpfile capture "$work/capture.json" '
+    --slurpfile plan "$plan_file" --slurpfile capture "$capture_file" '
     $plan[0] as $plan
     | ([$plan.rows[] | select(.scope == "fix" and .oracleIds == [$oracleId])]
       | if length == 1 then .[0] else error("targeted row is not unique") end) as $row
-    | ($plan.sets[0].members | map(.release)) as $releases
-    | ($capture[0].sets[0].members | map(.identity)) as $identities
+    | ([$plan.sets[] | select(.id == $row.setId)]
+      | if length == 1 then .[0] else error("target set is not unique") end) as $set
+    | ([$capture[0].sets[] | select(.id == $row.setId)]
+      | if length == 1 then .[0] else error("captured target set is not unique") end) as $capturedSet
+    | ($set.members | map(.release)) as $releases
+    | ($capturedSet.members | map(.identity)) as $identities
     | [range(($releases | length) - 1; -1; -1) as $index
         | {
             removedRelease: $releases[$index],
-            release: (if $index == 0 then $plan.sets[0].kernelVersion else $releases[$index - 1] end),
+            release: (if $index == 0 then $set.kernelVersion else $releases[$index - 1] end),
             moduleRemoved: true
           }
       ] as $reverse
@@ -97,9 +207,9 @@ write_marker() {
         runnerClass: $row.runnerClass,
         rowId: $row.rowId,
         setId: $row.setId,
-        nativeRelease: $plan.sets[0].kernelVersion,
-        tipRelease: $plan.sets[0].tipRelease,
-        members: ($capture[0].sets[0].members | map({release, identity})),
+        nativeRelease: $set.kernelVersion,
+        tipRelease: $set.tipRelease,
+        members: ($capturedSet.members | map({release, identity})),
         workload: {mounts: 2, freshMounts: 2, operations: 1, integritySha256: $sha},
         quiescence: {mountCreation: true, finalUnmount: true, shutdownSysfsWrites: true},
         forward: ($releases | map({release: ., enabled: 1, transition: 0, replace: 0})),
@@ -112,17 +222,17 @@ write_marker() {
         setId: $row.setId,
         platformId: $row.platformId,
         runnerClass: $row.runnerClass,
-        release: $plan.sets[0].tipRelease,
-        nativeRelease: $plan.sets[0].kernelVersion,
+        release: $set.tipRelease,
+        nativeRelease: $set.kernelVersion,
         memberReleases: $releases,
         members: $identities,
         workload: {operations: 1, integritySha256: $sha, operation: $oracleId},
         forward: {
-          release: $plan.sets[0].tipRelease,
+          release: $set.tipRelease,
           converged: true,
           boundaries: ($releases | map({release: ., enabled: 1, transition: 0, replace: 0}))
         },
-        reverse: {release: $plan.sets[0].kernelVersion, modulesRemoved: true, boundaries: $reverse},
+        reverse: {release: $set.kernelVersion, modulesRemoved: true, boundaries: $reverse},
         kernelHealth: "clean"
       } + (if $kind == "sequence" then {
         sequence: {operationNumber: 53, observations: (
@@ -134,12 +244,97 @@ write_marker() {
   ' >"$output"
 }
 
+write_core_marker() {
+  local oracle_id=$1
+  local fix_id=$2
+  local kind=$3
+  local operation=$4
+  local output=$5
+  local plan_file=${6:-$work/two-plan.json}
+  local capture_file=${7:-$work/two-capture.json}
+
+  jq -nc \
+    --arg oracleId "$oracle_id" \
+    --arg fixId "$fix_id" \
+    --arg kind "$kind" \
+    --arg operation "$operation" \
+    --slurpfile plan "$plan_file" \
+    --slurpfile capture "$capture_file" '
+    $plan[0] as $plan
+    | ([$plan.rows[] | select(.scope == "fix" and .oracleIds == [$oracleId])]
+      | if length == 1 then .[0] else error("targeted row is not unique") end) as $row
+    | ([$plan.sets[] | select(.id == $row.setId)]
+      | if length == 1 then .[0] else error("target set is not unique") end) as $set
+    | ([$capture[0].sets[] | select(.id == $row.setId)]
+      | if length == 1 then .[0] else error("captured target set is not unique") end) as $capturedSet
+    | ($set.members | map(.release)) as $releases
+    | [range(($releases | length) - 1; -1; -1) as $index
+        | {
+            removedRelease: $releases[$index],
+            release: (if $index == 0 then $set.kernelVersion else $releases[$index - 1] end),
+            moduleRemoved: true
+          }
+      ] as $reverse
+    | if $kind == "mount" then {
+        schemaVersion: 1,
+        fixId: $fixId,
+        oracleId: $oracleId,
+        operationKind: $operation,
+        rowId: $row.rowId,
+        setId: $row.setId,
+        platformId: $row.platformId,
+        runnerClass: $row.runnerClass,
+        release: $set.tipRelease,
+        nativeRelease: $set.kernelVersion,
+        memberReleases: $releases,
+        members: ($capturedSet.members | map(.identity)),
+        workload: {operations: 1},
+        forward: {
+          release: $set.tipRelease,
+          converged: true,
+          boundaries: ($releases | map({release: ., enabled: 1, transition: 0, replace: 0}))
+        },
+        reverse: {release: $set.kernelVersion, modulesRemoved: true, boundaries: $reverse},
+        cleanup: {release: $set.kernelVersion, predecessorModuleRemoved: true},
+        kernelHealth: "clean"
+      } else {
+        schemaVersion: 1,
+        oracleId: $oracleId,
+        rowId: $row.rowId,
+        setId: $row.setId,
+        platformId: $row.platformId,
+        runnerClass: $row.runnerClass,
+        release: $set.tipRelease,
+        nativeRelease: $set.kernelVersion,
+        memberReleases: $releases,
+        identities: ($capturedSet.members | map(.identity)),
+        workload: {
+          operations: (1 + (2 * ($releases | length))),
+          ordinaryOperation: $operation,
+          checkpoints: [range(1; 2 + (2 * ($releases | length)))]
+        },
+        forward: {
+          orderedReleases: $releases,
+          replace: 0,
+          boundaries: ($releases | map({release: ., enabled: 1, transition: 0, replace: 0}))
+        },
+        reverse: {
+          orderedReleases: ($reverse | map(.release)),
+          modulesRemoved: true,
+          boundaries: $reverse
+        },
+        kernelHealth: "clean"
+      } end
+  ' >"$output"
+}
+
 run_validator() {
   local label=$1
   local validator=$2
   local oracle_id=$3
   local marker=$4
   local plan_file=${5:-$plan}
+  local capture_file=${6:-$work/capture.json}
   local state=$work/$label
   local semantic=$state/os-test-validator/test-runner.log
   local row_id
@@ -147,7 +342,7 @@ run_validator() {
   row_id=$(jq -er --arg oracleId "$oracle_id" '
     [.rows[] | select(.scope == "fix" and .oracleIds == [$oracleId])]
     | if length == 1 then .[0].rowId else error("targeted row is not unique") end
-  ' "$plan")
+  ' "$plan_file")
   mkdir -p "$(dirname -- "$semantic")"
   printf '0\n' >"$state/runner.status"
   printf '1 tests successful\n' >"$state/test.log"
@@ -155,7 +350,7 @@ run_validator() {
 
   "$BASH" "$validator" \
     --plan "$plan_file" \
-    --capture "$work/capture.json" \
+    --capture "$capture_file" \
     --row-id "$row_id" \
     --state-dir "$state" \
     --runner-log "$state/test.log" \
@@ -191,8 +386,167 @@ expect_duplicate_refusal() {
 
 write_marker nfs-client-operation-safety nfs "$work/nfs-marker.json"
 write_marker nfsd-openowner-operation-safety storage "$work/nfsd-marker.json"
+write_marker nfs-client-operation-safety nfs "$work/nfs-marker-two.json" \
+  "$work/two-plan.json" "$work/two-capture.json"
+write_marker nfsd-openowner-operation-safety storage "$work/nfsd-marker-two.json" \
+  "$work/two-plan.json" "$work/two-capture.json"
+write_core_marker coredump-operation-safety coredump-parked-task-lifetime mount coredump \
+  "$work/mount-marker-two.json"
+write_core_marker bridge-multicast-operation-safety bridge-multicast-port-group-teardown \
+  network 'bridge multicast membership and port lifecycle' "$work/network-marker-two.json"
 run_validator nfs-positive "$nfs_validator" nfs-client-operation-safety "$work/nfs-marker.json"
 run_validator nfsd-positive "$nfsd_validator" nfsd-openowner-operation-safety "$work/nfsd-marker.json"
+run_validator nfs-two-positive "$nfs_validator" nfs-client-operation-safety \
+  "$work/nfs-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+run_validator nfsd-two-positive "$nfsd_validator" nfsd-openowner-operation-safety \
+  "$work/nfsd-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+run_validator mount-two-positive "$mount_validator" coredump-operation-safety \
+  "$work/mount-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+run_validator network-two-positive "$network_validator" bridge-multicast-operation-safety \
+  "$work/network-marker-two.json" "$work/two-plan.json" "$work/two-capture.json"
+
+jq 'del(.sets[1])' "$work/two-plan.json" >"$work/two-plan-missing-set.json"
+jq '.sets += [.sets[1]]' "$work/two-plan.json" >"$work/two-plan-duplicate-set.json"
+jq '.selectedSets -= 1' "$work/two-plan.json" >"$work/two-plan-stale-count.json"
+jq '.counts.plannedRows -= 1' "$work/two-plan.json" >"$work/two-plan-stale-row-count.json"
+jq '
+  (.rows[0]
+    | .rowId += "-foreign-extra"
+    | .profileId += "-foreign-extra") as $row
+  | .rows += [$row]
+  | .matrix.include += [($row | {
+      expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
+    })]
+' "$work/two-plan.json" >"$work/two-plan-foreign-row-without-count.json"
+jq '
+  (.sets[1].members[0].release) += "-mismatch"
+' "$work/two-plan.json" >"$work/two-plan-member-release-mismatch.json"
+jq 'del(.sets[1])' "$work/two-capture.json" >"$work/two-capture-missing-set.json"
+jq '.sets += [.sets[1]]' "$work/two-capture.json" >"$work/two-capture-duplicate-set.json"
+jq '.counts.capturedMembers -= 1' "$work/two-capture.json" >"$work/two-capture-stale-count.json"
+jq '
+  .sets[1].members[0].identity.moduleSha256 =
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+' "$work/two-capture.json" >"$work/two-capture-identity-mismatch.json"
+jq '
+  (.sets[0].members[0]
+    | .release = "6.12.48.2"
+    | .releaseOrdinal = 2
+    | .predecessorRelease = "6.12.48.1") as $member
+  | (.releases[0]
+    | .release = "6.12.48.2"
+    | .releaseOrdinal = 2) as $release
+  | .sets[0].members += [$member]
+  | .releases = [.releases[0], $release] + .releases[1:]
+' "$work/two-plan.json" >"$work/two-plan-foreign-member-without-count.json"
+jq '
+  (.sets[0].members[0]
+    | .release = "6.12.48.2"
+    | .identity.module = "/nix/store/22222222222222222222222222222222-livepatch/6.12.48.2.ko"
+    | .identity.moduleName = "livepatch_6_12_48_2") as $member
+  | .sets[0].members += [$member]
+' "$work/two-capture.json" >"$work/two-capture-foreign-member-without-count.json"
+
+expect_document_refusal() {
+  local label=$1
+  local plan_file=$2
+  local capture_file=$3
+
+  while IFS=$'\t' read -r name validator oracle marker; do
+    if run_validator "$label-$name" "$validator" "$oracle" "$marker" \
+      "$plan_file" "$capture_file" >"$work/$label-$name.stdout" 2>"$work/$label-$name.stderr"; then
+      echo "multi-set document refusal unexpectedly accepted: $label/$name" >&2
+      exit 1
+    fi
+    [[ ! -e "$work/$label-$name/result.json" ]]
+  done <<EOF
+nfs	$nfs_validator	nfs-client-operation-safety	$work/nfs-marker-two.json
+mount	$mount_validator	coredump-operation-safety	$work/mount-marker-two.json
+network	$network_validator	bridge-multicast-operation-safety	$work/network-marker-two.json
+storage	$nfsd_validator	nfsd-openowner-operation-safety	$work/nfsd-marker-two.json
+EOF
+}
+
+expect_document_refusal missing-plan-set "$work/two-plan-missing-set.json" "$work/two-capture.json"
+expect_document_refusal duplicate-plan-set "$work/two-plan-duplicate-set.json" "$work/two-capture.json"
+expect_document_refusal stale-plan-count "$work/two-plan-stale-count.json" "$work/two-capture.json"
+expect_document_refusal stale-row-count "$work/two-plan-stale-row-count.json" "$work/two-capture.json"
+expect_document_refusal foreign-row-without-count \
+  "$work/two-plan-foreign-row-without-count.json" "$work/two-capture.json"
+expect_document_refusal member-release-mismatch \
+  "$work/two-plan-member-release-mismatch.json" "$work/two-capture.json"
+expect_document_refusal missing-capture-set "$work/two-plan.json" "$work/two-capture-missing-set.json"
+expect_document_refusal duplicate-capture-set "$work/two-plan.json" "$work/two-capture-duplicate-set.json"
+expect_document_refusal stale-capture-count "$work/two-plan.json" "$work/two-capture-stale-count.json"
+expect_document_refusal identity-mismatch \
+  "$work/two-plan.json" "$work/two-capture-identity-mismatch.json"
+expect_document_refusal foreign-member-without-count \
+  "$work/two-plan-foreign-member-without-count.json" \
+  "$work/two-capture-foreign-member-without-count.json"
+
+expect_wrong_row_refusal() {
+  local name=$1
+  local validator=$2
+  local oracle=$3
+  local marker=$4
+  local wrong_plan=$work/wrong-row-set-$name.json
+
+  jq --arg oracle "$oracle" '
+    ([.rows[] | select(.oracleIds == [$oracle])]
+      | if length == 1 then .[0].rowId else error("target row is not unique") end) as $rowId
+    | (.rows[] | select(.rowId == $rowId) | .setId) = .sets[0].id
+    | (.matrix.include[] | select(.rowId == $rowId) | .setId) = .sets[0].id
+  ' "$work/two-plan.json" >"$wrong_plan"
+  if run_validator "wrong-row-set-$name" "$validator" "$oracle" "$marker" \
+    "$wrong_plan" "$work/two-capture.json" >"$work/wrong-row-set-$name.stdout" \
+    2>"$work/wrong-row-set-$name.stderr"; then
+    echo "wrong row/set binding unexpectedly accepted: $name" >&2
+    exit 1
+  fi
+  [[ ! -e "$work/wrong-row-set-$name/result.json" ]]
+}
+
+expect_wrong_row_refusal nfs "$nfs_validator" nfs-client-operation-safety "$work/nfs-marker-two.json"
+expect_wrong_row_refusal mount "$mount_validator" coredump-operation-safety "$work/mount-marker-two.json"
+expect_wrong_row_refusal network "$network_validator" bridge-multicast-operation-safety \
+  "$work/network-marker-two.json"
+expect_wrong_row_refusal storage "$nfsd_validator" nfsd-openowner-operation-safety \
+  "$work/nfsd-marker-two.json"
+
+expect_target_duplicate_refusal() {
+  local name=$1
+  local validator=$2
+  local oracle=$3
+  local marker=$4
+  local duplicate_plan=$work/duplicate-row-$name.json
+
+  jq --arg oracle "$oracle" '
+    ([.rows[] | select(.oracleIds == [$oracle])]
+      | if length == 1 then .[0] else error("target row is not unique") end) as $row
+    | .rows += [($row | .rowId += "-duplicate")]
+    | .matrix.include += [($row
+        | .rowId += "-duplicate"
+        | {expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass})]
+    | .counts.plannedRows += 1
+    | .counts.matrixRows += 1
+  ' "$work/two-plan.json" >"$duplicate_plan"
+  if run_validator "duplicate-row-$name" "$validator" "$oracle" "$marker" \
+    "$duplicate_plan" "$work/two-capture.json" >"$work/duplicate-row-$name.stdout" \
+    2>"$work/duplicate-row-$name.stderr"; then
+    echo "duplicate target row unexpectedly accepted: $name" >&2
+    exit 1
+  fi
+  [[ ! -e "$work/duplicate-row-$name/result.json" ]]
+}
+
+expect_target_duplicate_refusal nfs "$nfs_validator" nfs-client-operation-safety \
+  "$work/nfs-marker-two.json"
+expect_target_duplicate_refusal mount "$mount_validator" coredump-operation-safety \
+  "$work/mount-marker-two.json"
+expect_target_duplicate_refusal network "$network_validator" bridge-multicast-operation-safety \
+  "$work/network-marker-two.json"
+expect_target_duplicate_refusal storage "$nfsd_validator" nfsd-openowner-operation-safety \
+  "$work/nfsd-marker-two.json"
 expect_duplicate_refusal nfs-duplicate "$nfs_validator" nfs-client-operation-safety "$work/nfs-marker.json"
 expect_duplicate_refusal nfsd-duplicate "$nfsd_validator" nfsd-openowner-operation-safety "$work/nfsd-marker.json"
 

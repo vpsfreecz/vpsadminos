@@ -139,13 +139,31 @@ jq -e \
   . as $plan
   | ([.sets[] | select(.id == $setId)]
     | if length == 1 then .[0] else error("set selection is not unique") end) as $set
+  | [.rows[] | select(
+      .scope == "fix" and .setId == $setId and .oracleIds == [$oracleId]
+    )] as $targetRows
   | .schemaVersion == 1
   and .dormant == false
-  and .selectedSets == 1
-  and .counts.plannedMembers == ($set.members | length)
+  and .selectedSets == (.sets | length)
+  and (.sets | length) > 0
+  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
+  and .counts.catalogReleases == ($plan.releases | length)
+  and .counts.normalizedReleases == ($plan.releases | length)
+  and .counts.plannedMembers == ([$plan.sets[].members[]] | length)
+  and .counts.requiredProfilePlatformTuples
+    == ([$plan.rows[] | select(.scope == "set")] | length)
+  and .counts.activeOracles == ([$plan.sets[].oracleIds[]] | length)
+  and .counts.activeOracles == ([$plan.sets[].oracles[]] | length)
+  and .counts.coverageTuples == ($plan.coverage | length)
   and .counts.plannedRows == (.rows | length)
   and .counts.matrixRows == (.matrix.include | length)
-  and (.sets | length) == 1
+  and .counts.plannedRows == .counts.matrixRows
+  and ([$plan.rows[].rowId] | length) == ([$plan.rows[].rowId] | unique | length)
+  and ([$plan.matrix.include[].rowId] | length)
+    == ([$plan.matrix.include[].rowId] | unique | length)
+  and $plan.matrix.include == ($plan.rows | map({
+    expectedOutcome, profileId, rowId, runnerClass, setId, timeoutClass
+  }))
   and $set.kernelVersion == "6.12.113"
   and ($set.members | length) >= 2
   and $set.members[0].release == "6.12.113.1"
@@ -161,7 +179,8 @@ jq -e \
         == (if $index == 0 then null else $set.members[$index - 1].release end)
   ] | all)
   and ([$set.oracles[] | select(.fixId == $fixId and .id == $oracleId)] | length) == 1
-  and ($plan.rows | all(.setId == $set.id))
+  and ($targetRows | length) == 1
+  and $targetRows[0].rowId == $rowId
   and ([.rows[] | select(.rowId == $rowId)] | length) == 1
 ' "$plan" >/dev/null
 
@@ -202,13 +221,23 @@ jq -e --arg setId "$set_id" --slurpfile plan "$plan" '
   and .rawBuildLogIdentity == "per-realization-only"
   and (.sourceRevision | nonempty)
   and (.flakeLockSha256 | sha)
-  and .selectedSets == 1
-  and .counts.plannedMembers == ($planSet.members | length)
-  and .counts.capturedMembers == ($set.members | length)
-  and (.sets | length) == 1
+  and .sourceRevision == $plan[0].sourceRevision
+  and .selectedSets == $plan[0].selectedSets
+  and .selectedSets == (.sets | length)
+  and ([.sets[].id]) == ([$plan[0].sets[].id])
+  and ([.sets[].id] | length) == ([.sets[].id] | unique | length)
+  and .counts.plannedMembers == $plan[0].counts.plannedMembers
+  and .counts.plannedMembers == ([$plan[0].sets[].members[]] | length)
+  and .counts.capturedMembers == ([$capture.sets[].members[]] | length)
+  and .counts.capturedMembers == .counts.plannedMembers
+  and ([range(0; (.sets | length)) as $index
+    | .sets[$index].id == $plan[0].sets[$index].id
+      and ([.sets[$index].members[].release])
+        == ([$plan[0].sets[$index].members[].release])
+  ] | all)
   and ($set.members | length) == ($planSet.members | length)
   and ($set.members | map(.release)) == ($planSet.members | map(.release))
-  and ($set.members | all(
+  and ([.sets[].members[]] | all(
     (keys | sort) == ["audit", "identity", "release"]
     and (.identity | keys | sort) == [
       "closureSha256", "flakeLockSha256", "inputDigest", "inspectionSha256",
@@ -260,8 +289,10 @@ jq -e \
   --arg setId "$set_id" \
   --slurpfile capture "$capture" \
   --slurpfile plan "$plan" '
-  ([$plan[0].sets[] | select(.id == $setId)][0]) as $set
-  | ([$capture[0].sets[] | select(.id == $setId)][0]) as $capturedSet
+  ([$plan[0].sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("plan set selection is not unique") end) as $set
+  | ([$capture[0].sets[] | select(.id == $setId)]
+    | if length == 1 then .[0] else error("capture set selection is not unique") end) as $capturedSet
   | ($set.members | map(.release)) as $releases
   | [range(($releases | length) - 1; -1; -1) as $index
       | {
