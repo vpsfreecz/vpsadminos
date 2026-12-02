@@ -173,12 +173,17 @@ urgent exit 1 even after Ctrl-C. It names the interrupt and unresolved process
 identity instead of claiming successful interrupt cleanup.
 
 Interactive progress uses stderr TTY detection independently of the consent
-prompt, so it remains visible with `--yes` or redirected stdout. It prints one
-line when the command enters a phase or confirms an action: admission, the
-ordinary wait, snapshots and their spacing, round counts, pause and resume, and
-completion or interruption. It does not print timers, countdowns, spinners or
-individual poll results.
-Noninteractive stderr keeps consent/refusal and action audit evidence. On
+prompt, so it remains visible with `--yes` or redirected stdout. The full blocker
+report appears once before confirmation. Each `Round N` summary is followed by
+numbered messages for each process being paused and then resumed or found to
+have exited. The round ends with `transition completed` or `transition pending;
+rescanning`. A process found in a later round is named when its pause is
+attempted. Completion during collection is reported explicitly. There are no
+timers, countdowns, spinners or poll lines. Low-level UTC/monotonic action
+records are sent to syslog with the `live-patches` tag on a TTY instead of being
+repeated in the terminal. Syslog delivery is best-effort and does not affect
+signal or resume cleanup. Noninteractive stderr keeps the existing
+consent/refusal and action audit evidence. On
 interruption, the manager names any currently owned pause and reports its actual
 resume/exit acknowledgement before the final pending/completed/unreadable kernel
 state and retained-receipt guidance.

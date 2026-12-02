@@ -142,8 +142,7 @@ TGID 300 start=100 TID 300 start=400 boot=11111111-1111-4111-8111-111111111111 p
 Discovery:           finished
 Affected processes:  2
 Blocking threads:    2
-Truncated:           false
-Discovery is a changing snapshot; each action requires its own safety checks.""", sample.render(stream=io.StringIO()))
+Truncated:           false""", sample.render(stream=io.StringIO()))
         self.assertEqual(model, json.dumps(sample.model(), sort_keys=True))
         sample.after = None
         self.assertIn("Enabled     1            not observed", sample.render(stream=io.StringIO()))
@@ -1120,6 +1119,163 @@ Discovery is a changing snapshot; each action requires its own safety checks."""
         self.assertIn("assistance round 5", output.getvalue())
         self.assertIn("tgid=200, start=100, pause count=5", output.getvalue())
         self.assertIn("current processes=2, current threads=3, eligible processes=2, new processes=1", output.getvalue())
+
+    def progress_fixture(self, *, tty=True, rescan=False, interrupted=False, environment=None, audit_error=False):
+        """A real terminal with private proc data and no signals or native manager."""
+        import errno
+        import threading
+        self.group()
+        self.manager.approved = False
+        stdin = io.StringIO("yes\n")
+        stdin.isatty = lambda: True
+        output, chunks, actions = io.StringIO(), [], []
+        master, slave = os.openpty() if tty else (None, None)
+        stream = os.fdopen(slave, "w", buffering=1) if tty else output
+        def drain():
+            while True:
+                try:
+                    value = os.read(master, 8192)
+                    if not value:
+                        break
+                    chunks.append(value)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+        reader = threading.Thread(target=drain) if tty else None
+        if reader:
+            reader.start()
+        def action(guard, **_):
+            actions.append(guard.group.pid)
+            guard.cleanup("OK", True)
+            if interrupted:
+                raise cli.OperationInterrupted(signal.SIGINT)
+            if len(actions) == 1:
+                self.group(300, (300,))
+            if len(actions) == 3:
+                self.batch.value = (1, 0, 0)
+            return "stop-issued=true stop-acknowledged=true CONT/exit confirmed"
+        collect = cli.collect_tasks
+        collected = 0
+        def collecting(*args):
+            nonlocal collected
+            sample = collect(*args)
+            collected += 1
+            if rescan and collected == 4:
+                self.batch.value = (1, 0, 0)
+            return sample
+        try:
+            with mock.patch.dict(os.environ, environment or {"TERM": "xterm", "NO_COLOR": ""}, clear=True), \
+                 mock.patch.object(sys, "stdin", stdin), mock.patch.object(cli.select, "select", return_value=([stdin], [], [])), \
+                 mock.patch.object(cli.TaskGroup, "bind"), mock.patch.object(cli.TaskGroup, "exited", return_value=False), \
+                 mock.patch.object(cli.TaskGroup, "revalidate"), mock.patch.object(cli, "collect_tasks", side_effect=collecting), \
+                 mock.patch.object(cli.PauseGuardian, "pause", autospec=True, side_effect=action), \
+                 mock.patch.object(cli.syslog, "openlog"), \
+                 mock.patch.object(cli.syslog, "syslog", side_effect=OSError("unavailable") if audit_error else None) as audit, \
+                 contextlib.redirect_stderr(stream):
+                if interrupted:
+                    with self.assertRaises(cli.OperationInterrupted):
+                        self.manager.assist(self.batch, 1)
+                else:
+                    self.assertTrue(self.manager.assist(self.batch, 1))
+                messages = [call.args[1] for call in audit.call_args_list]
+        finally:
+            if tty:
+                stream.close()
+                reader.join(timeout=3)
+                self.assertFalse(reader.is_alive())
+                os.close(master)
+        return (b"".join(chunks).decode().replace("\r\n", "\n") if tty else output.getvalue()), messages, actions
+
+    def test_real_tty_progress_reports_overview_once_and_each_process_result(self):
+        text, audit, actions = self.progress_fixture()
+        self.assertEqual([200, 200, 300], actions)
+        self.assertEqual(1, text.count("Before scan"))
+        self.assertEqual(1, text.count("Pause and resume blockers until the transition completes? [y/N]"))
+        self.assertIn("1 process currently blocks the transition. Approval also covers blockers found in later rounds.\n"
+                      "live-patches: Pausing processes can affect application timeouts and leases.\n", text)
+        self.assertIn("Round 1: 1 process to pause, 2 blocking threads", text)
+        self.assertIn("Round 2: 2 processes to pause, 3 blocking threads", text)
+        self.assertEqual(3, text.count(": pausing "))
+        self.assertEqual(3, text.count(": resumed "))
+        self.assertRegex(text, r"process 2/2: pausing .*\(TGID 300\), blocking TID 300")
+        self.assertIn("transition pending; rescanning", text)
+        self.assertTrue(text.rstrip().endswith("transition completed"))
+        for removed in ("Discovery is a changing snapshot", "proposed pause:", "action-outcome=", "monotonic=", "\x1b"):
+            self.assertNotIn(removed, text)
+        self.assertEqual(3, sum(message.startswith("proposed pause: utc=") for message in audit))
+        self.assertEqual(3, sum(message.startswith("process resumed or exited: utc=") for message in audit))
+        self.assertEqual(3, sum(message.startswith("action-outcome=") for message in audit))
+        command = cli.escaped("fixture\\nname")
+        self.assertEqual([
+            "live-patches: Round 1: 1 process to pause, 2 blocking threads",
+            f"live-patches: process 1/1: pausing {command} (TGID 200), blocking TIDs 200, 201",
+            f"live-patches: process 1/1: resumed {command} (TGID 200)",
+            "live-patches: transition pending; rescanning",
+            "live-patches: Round 2: 2 processes to pause, 3 blocking threads",
+            f"live-patches: process 1/2: pausing {command} (TGID 200), blocking TIDs 200, 201",
+            f"live-patches: process 1/2: resumed {command} (TGID 200)",
+            f"live-patches: process 2/2: pausing {command} (TGID 300), blocking TID 300",
+            f"live-patches: process 2/2: resumed {command} (TGID 300)",
+            "live-patches: transition completed",
+        ], [line for line in text.splitlines() if line.startswith("live-patches: Round ")
+            or ": pausing " in line or ": resumed " in line or line.startswith("live-patches: transition ")])
+
+    def test_tty_completion_during_rescan_is_explicit(self):
+        text, _, actions = self.progress_fixture(rescan=True)
+        self.assertEqual([200], actions)
+        self.assertEqual(1, text.count("Before scan"))
+        self.assertNotIn("Round 2", text)
+        self.assertTrue(text.rstrip().endswith("transition completed"))
+
+    def test_tty_progress_color_keeps_the_same_plain_phase_output(self):
+        import re
+        text, _, _ = self.progress_fixture(environment={"TERM": "xterm"})
+        self.assertIn("\x1b[32m", text)
+        self.assertNotIn("proposed pause:", text)
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        self.assertIn("Round 1: 1 process to pause, 2 blocking threads", plain)
+        self.assertTrue(plain.rstrip().endswith("transition completed"))
+
+    def test_tty_interruption_reports_confirmed_resume(self):
+        text, audit, actions = self.progress_fixture(interrupted=True)
+        self.assertEqual([200], actions)
+        self.assertRegex(text, r"process 1/1: resumed .*TGID 200")
+        self.assertTrue(any(message.startswith("process resumed or exited: utc=") for message in audit))
+        self.assertNotIn("transition completed", text)
+
+    def test_non_tty_keeps_low_level_audit_and_no_color(self):
+        text, audit, actions = self.progress_fixture(tty=False)
+        self.assertEqual([200, 200, 300], actions)
+        self.assertEqual([], audit)
+        self.assertEqual(3, text.count("proposed pause: utc="))
+        self.assertEqual(3, text.count("process resumed or exited: utc="))
+        self.assertEqual(3, text.count("action-outcome="))
+        self.assertNotIn("Round 1:", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_syslog_failure_is_best_effort_and_uses_live_patches_tag(self):
+        stream = io.StringIO()
+        stream.isatty = lambda: True
+        for failure in (OSError("unavailable"), ValueError("closed"), RuntimeError("delivery")):
+            with self.subTest(failure=failure), contextlib.redirect_stderr(stream), \
+                 mock.patch.object(cli.syslog, "openlog") as tag, \
+                 mock.patch.object(cli.syslog, "syslog", side_effect=failure):
+                self.manager.audit("action-outcome=fixture")
+                tag.assert_called_once_with("live-patches")
+        self.assertEqual("", stream.getvalue())
+        text, _, actions = self.progress_fixture(audit_error=True)
+        self.assertEqual([200, 200, 300], actions)
+        self.assertEqual(3, self.manager.confirmed_actions)
+        self.assertEqual(3, text.count(": resumed "))
+        self.assertTrue(text.rstrip().endswith("transition completed"))
+
+    def test_tty_progress_phases_do_not_depend_on_sampling_speed(self):
+        text, _, _ = self.progress_fixture()
+        self.setUp()
+        self.manager.sleep = lambda seconds: self.advance(seconds * 20)
+        slow, _, _ = self.progress_fixture()
+        self.assertEqual(text, slow)
 
     def test_direction_change_after_consent_refuses_before_action(self):
         self.group()
