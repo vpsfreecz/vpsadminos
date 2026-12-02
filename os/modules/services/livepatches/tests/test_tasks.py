@@ -788,6 +788,164 @@ Truncated:           false""", sample.render(stream=io.StringIO()))
         self.manager.approved = True
         self.assertTrue(self.manager.consent(self.batch, 1))
 
+    def test_real_pty_prompt_flushes_before_same_line_answer(self):
+        import errno
+        import threading
+
+        self.manager.approved = False
+        prompt = b"live-patches: Pause and resume blockers until the transition completes? [y/N]: "
+        master, slave = os.openpty()
+        stdin = os.fdopen(os.dup(slave), "r", buffering=1)
+        stderr = os.fdopen(slave, "w", buffering=1)
+        transcript = bytearray()
+        prompt_seen = False
+
+        def administrator():
+            nonlocal prompt_seen
+            deadline = time.monotonic() + 2
+            answered = False
+            while time.monotonic() < deadline:
+                if not cli.select.select([master], [], [], 0.1)[0]:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+                if not answered and prompt in transcript:
+                    prompt_seen = True
+                    os.write(master, b"yes\n")
+                    answered = True
+                if answered and prompt + b"yes\r\n" in transcript:
+                    return
+            if not answered:
+                os.write(master, b"no\n")
+
+        reader = threading.Thread(target=administrator)
+        reader.start()
+        try:
+            with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stderr(stderr):
+                approved = self.manager.consent(self.batch, 1)
+            reader.join(timeout=3)
+            self.assertFalse(reader.is_alive())
+        finally:
+            stdin.close()
+            stderr.close()
+            os.close(master)
+
+        self.assertTrue(prompt_seen)
+        self.assertTrue(approved)
+        self.assertIn((prompt + b"yes\r\n").decode(), transcript.decode())
+
+    def test_real_pty_convergence_finishes_prompt_before_progress(self):
+        import errno
+        import re
+        import threading
+
+        self.manager.approved = False
+        prompt = b"live-patches: Pause and resume blockers until the transition completes? [y/N]: "
+        master, slave = os.openpty()
+        stdin = os.fdopen(os.dup(slave), "r", buffering=1)
+        stderr = os.fdopen(slave, "w", buffering=1)
+        transcript = bytearray()
+        prompt_seen = False
+
+        def converge_without_answer():
+            nonlocal prompt_seen
+            deadline = time.monotonic() + 3
+            converged = False
+            while time.monotonic() < deadline:
+                if not cli.select.select([master], [], [], 0.1)[0]:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                transcript.extend(chunk)
+                if not converged and prompt in transcript:
+                    prompt_seen = True
+                    self.batch.value = (1, 0, 0)
+                    converged = True
+                if converged and b"transition completed" in transcript:
+                    return
+
+        reader = threading.Thread(target=converge_without_answer)
+        reader.start()
+        try:
+            with mock.patch.object(sys, "stdin", stdin), contextlib.redirect_stderr(stderr):
+                approved = self.manager.consent(self.batch, 1)
+                self.manager.progress("transition completed")
+            reader.join(timeout=4)
+            self.assertFalse(reader.is_alive())
+        finally:
+            stdin.close()
+            stderr.close()
+            os.close(master)
+
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", transcript.decode()).replace("\r\n", "\n")
+        self.assertTrue(prompt_seen)
+        self.assertFalse(approved)
+        self.assertEqual(1, plain.count(prompt.decode()))
+        self.assertIn(prompt.decode() + "\nlive-patches: transition completed\n", plain)
+
+    def test_assisted_success_event_precedes_metadata_and_operation_end(self):
+        batch = FakeBatch()
+        batch.data = batch.data | {"variants": [{"name": batch.name}]}
+        batch.manager = self.manager
+        batch.wait_window = lambda _target: False
+        batch.report = lambda: None
+        self.manager.events = cli.LifecycleEvents("load", 1, self.manager.clock)
+        self.manager.current_target = 1
+
+        def assist(_batch, _target):
+            batch.value = (1, 0, 0)
+            return True
+
+        self.manager.assist = mock.Mock(side_effect=assist)
+        self.manager.diagnose = mock.Mock()
+        sending = mock.Mock()
+        with mock.patch.object(cli.syslog, "openlog"), mock.patch.object(cli.syslog, "syslog", sending):
+            def load():
+                batch.manager.admitted(batch, "load", 1)
+                cli.Batch.wait(batch, 1)
+                batch.manager.event("metadata_action", "marker", "succeeded", batch=batch, mutation="publish")
+                batch.manager.event("metadata_action", "receipt", "succeeded", batch=batch, mutation="clear")
+            batch.load = load
+            self.manager.perform(batch, "load")
+
+        events = [json.loads(call.args[1]) for call in sending.call_args_list]
+        self.assertEqual([
+            "operation_start",
+            "convergence_end",
+            "metadata_action",
+            "metadata_action",
+            "operation_end",
+        ], [event["event"] for event in events])
+        convergence = [event for event in events if event["event"] == "convergence_end"]
+        self.assertEqual(1, len(convergence))
+        self.assertEqual(
+            (1, "succeeded", "forward", batch.ordinal, batch.name, "assistance"),
+            tuple(convergence[0][key] for key in (
+                "schema_version", "result", "direction", "ordinal", "module", "reason"
+            )),
+        )
+        self.assertEqual(1, len({event["invocation_id"] for event in events}))
+        self.manager.assist.assert_called_once_with(batch, 1)
+        self.manager.diagnose.assert_not_called()
+
+        self.manager.event = mock.Mock()
+        batch.wait_window = lambda _target: True
+        cli.Batch.wait(batch, 1)
+        self.manager.event.assert_not_called()
+
     def test_delayed_approval_discards_overview_and_refreshes_new_processes(self):
         import shutil
         self.group()

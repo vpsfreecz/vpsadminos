@@ -1311,8 +1311,12 @@ class Batch:
         self.report()
         self.manager.assist(self, target)
         if self.converged(target):
+            self.manager.event("convergence_end", "poll", "succeeded", syslog.LOG_NOTICE,
+                               self, target=target, reason="assistance")
             return
         if self.manager.diagnose(self, target):
+            self.manager.event("convergence_end", "poll", "succeeded", syslog.LOG_NOTICE,
+                               self, target=target, reason="assistance")
             return
         raise Refusal(f"{self.name} did not {'converge within the activation deadline' if target else 'finish reverse transition within the deadline'}")
 
@@ -1520,6 +1524,20 @@ class Manager:
         try:
             if sys.stderr.isatty():
                 self.log(message)
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def prompt(message):
+        try:
+            print("live-patches: " + message, end="", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    @staticmethod
+    def finish_prompt():
+        try:
+            print(file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
 
@@ -2035,14 +2053,17 @@ class Manager:
             self.event("assistance_consent", "consent", "refused", syslog.LOG_WARNING, batch,
                        target=target, mode="non_tty", processes=count)
             return False
-        self.log("Pause and resume blockers until the transition completes? [y/N]")
+        self.prompt("Pause and resume blockers until the transition completes? [y/N]: ")
         while not batch.converged(target):
             if select.select([sys.stdin], [], [], 1)[0]:
+                if batch.converged(target):
+                    break
                 approved = sys.stdin.readline().strip().lower() in ("y", "yes")
                 self.event("assistance_consent", "consent", "succeeded" if approved else "refused",
                            syslog.LOG_NOTICE if approved else syslog.LOG_WARNING, batch,
                            target=target, mode="tty", processes=count)
                 return approved
+        self.finish_prompt()
         return False  # The caller checks convergence before treating this as decline.
 
     def space_samples(self, batch, target):
