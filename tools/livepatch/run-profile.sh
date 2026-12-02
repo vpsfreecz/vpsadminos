@@ -70,8 +70,24 @@ verify_args=(--plan "$plan" --capture "$capture")
 if [[ -n "$evidence_dir" ]]; then
   verify_args+=(--evidence-dir "$evidence_dir")
 fi
-tools/livepatch/verify.sh "${verify_args[@]}" >/dev/null
-row=$(jq -cer --arg rowId "$row_id" '[.rows[] | select(.rowId == $rowId)] | if length == 1 then .[0] else error("row selection is not unique") end' "$plan")
+verified=$(tools/livepatch/verify.sh "${verify_args[@]}")
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/qualification-context.sh"
+context=$(livepatch_context "$plan" "$capture" "$row_id")
+jq -e --argjson verified "$verified" '
+  .bindings.planSha256 == $verified.planSha256
+  and .bindings.captureSha256 == $verified.captureSha256
+' <<<"$context" >/dev/null
+row=$(jq -c '.row' <<<"$context")
+assert_context_bytes() {
+  [[ -f "$plan" && ! -L "$plan" && -f "$capture" && ! -L "$capture" ]] \
+    && [[ $(sha256sum "$plan" | cut -d' ' -f1) == $(jq -er '.bindings.planSha256' <<<"$context") ]] \
+    && [[ $(sha256sum "$capture" | cut -d' ' -f1) == $(jq -er '.bindings.captureSha256' <<<"$context") ]] || {
+      echo "canonical qualification bytes changed during the profile" >&2
+      return 1
+    }
+}
+assert_context_bytes
 template=$(jq -er '.template' <<<"$row")
 case "$template" in
   kernel/livepatch-batch|kernel/livepatch-set|kernel/livepatch-fix) ;;
@@ -96,6 +112,8 @@ set +e
 runner_status=${PIPESTATUS[0]}
 set -e
 printf '%s\n' "$runner_status" >"$state_dir/runner.status"
+
+assert_context_bytes
 
 expected=$(jq -er '.expectedOutcome' <<<"$row")
 validator=$(jq -er '.validator // "builtin/test-runner"' <<<"$row")
@@ -215,10 +233,12 @@ else
     --output "$result_tmp"
 fi
 
+assert_context_bytes
 mv -T -- "$result_tmp" "$state_dir/result.json"
 tools/livepatch/verify.sh \
   "${verify_args[@]}" \
   --row-id "$row_id" \
   --result "$state_dir/result.json" \
   >"$state_dir/verification.json"
+assert_context_bytes
 jq -e '.accepted == true' "$state_dir/result.json" >/dev/null

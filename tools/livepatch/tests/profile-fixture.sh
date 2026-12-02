@@ -3,11 +3,25 @@
 profile_root="$work/profile-root"
 mkdir -p "$profile_root/tools/livepatch"
 ln -s "$validator" "$profile_root/tools/livepatch/validate-generic-result.sh"
+for dependency in qualification-context.sh qualification-context.jq; do
+  ln -s "$(dirname -- "$profile_runner")/$dependency" "$profile_root/tools/livepatch/$dependency"
+done
 
 printf '#!%s\n' "$BASH" >"$profile_root/tools/livepatch/verify.sh"
 cat >>"$profile_root/tools/livepatch/verify.sh" <<'EOF'
 set -euo pipefail
-printf '{"schemaVersion":1,"verified":true}\n'
+plan=
+capture=
+while (($#)); do
+  case "$1" in
+    --plan) plan=$2; shift 2 ;;
+    --capture) capture=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+jq -n --arg planSha256 "$(sha256sum "$plan" | cut -d' ' -f1)" \
+  --arg captureSha256 "$(sha256sum "$capture" | cut -d' ' -f1)" \
+  '{schemaVersion: 1, verified: true, planSha256: $planSha256, captureSha256: $captureSha256}'
 EOF
 chmod +x "$profile_root/tools/livepatch/verify.sh"
 
@@ -141,6 +155,11 @@ if [[ ${FAKE_RUNNER_CASE:-success} == inner-fatal ]]; then
 fi
 fi
 
+if [[ ${FAKE_RUNNER_CASE:-success} == changed-plan ]]; then
+  printf '\n' >>"$VPSADMINOS_LIVEPATCH_PLAN"
+elif [[ ${FAKE_RUNNER_CASE:-success} == changed-capture ]]; then
+  printf '\n' >>"$VPSADMINOS_LIVEPATCH_CAPTURE"
+fi
 printf '[2026-11-15 13:39:38 +0100] 1 tests successful\n'
 if [[ ${FAKE_RUNNER_CASE:-success} == marker-outer ]]; then
 printf '%s ' "$FAKE_MARKER_PREFIX"

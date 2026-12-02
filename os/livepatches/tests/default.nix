@@ -107,8 +107,26 @@ let
   planOneFile = pkgs.writeText "livepatch-plan-one.json" (builtins.toJSON planOne);
   planTwoFile = pkgs.writeText "livepatch-plan-two.json" (builtins.toJSON planTwo);
   resultVerifier = pkgs.writeShellScript "verify-livepatch-result" ''
-    exec ${pkgs.bash}/bin/bash ${(root + "/tools/livepatch/verify.sh")} "$@"
+    exec ${pkgs.bash}/bin/bash ${root}/tools/livepatch/verify.sh "$@"
   '';
+  genericValidator = pkgs.writeShellScript "validate-generic-livepatch-result" ''
+    exec ${pkgs.bash}/bin/bash ${root}/tools/livepatch/validate-generic-result.sh "$@"
+  '';
+  genericWorkloadModule = import (root + "/tests/suite/kernel/livepatch-set/workload.nix") {
+    inherit pkgs;
+  };
+  genericWorkload = builtins.head (builtins.head genericWorkloadModule.modules)
+    .environment.systemPackages;
+  genericProfileConfig = pkgs.writeText "generic-profile-fixture-config.json" (
+    builtins.toJSON {
+      name = "kernel-livepatch-set-generic-lifecycle-amd";
+      labels = {
+        "livepatch-profile" = "set/vendor-lifecycle";
+        "livepatch-set" = "6.12.113.1";
+      };
+      tags = [ "amd-livepatch" ];
+    }
+  );
   stackManagerUnit = import (root + "/os/modules/services/livepatches/tests/default.nix") {
     inherit pkgs;
   };
@@ -266,6 +284,9 @@ pkgs.runCommand "livepatch-qualification-check"
       pkgs.coreutils
       pkgs.gnugrep
       pkgs.jq
+      pkgs.nix
+      pkgs.python3
+      pkgs.ruby
     ];
   }
   ''
@@ -276,19 +297,32 @@ pkgs.runCommand "livepatch-qualification-check"
       ${planOneFile} >/dev/null
     jq -e '.selectedSets == 1 and .counts.plannedMembers == 2 and .counts.matrixRows == 12' \
       ${planTwoFile} >/dev/null
-    ${pkgs.bash}/bin/bash ${(root + "/tools/livepatch/tests/verify-capture.sh")} \
+    ${pkgs.bash}/bin/bash ${root}/tools/livepatch/tests/verify-capture.sh \
       ${pkgs.bash}/bin/bash \
       ${resultVerifier} \
-      ${(root + "/tools/livepatch/capture.sh")} \
-      ${(root + "/tools/livepatch/run-profile.sh")} \
-      ${(root + "/tools/livepatch/ci-workspace.sh")} \
-      ${(root + "/.github/workflows/livepatch.yml")} \
+      ${root}/tools/livepatch/capture.sh \
+      ${root}/tools/livepatch/run-profile.sh \
+      ${root}/tools/livepatch/ci-workspace.sh \
+      ${root}/.github/workflows/livepatch.yml \
       > verify-capture.log
 
-    ${pkgs.bash}/bin/bash ${(root + "/tools/livepatch/tests/ci-tool-closure.sh")} \
+    ${pkgs.bash}/bin/bash ${root}/tools/livepatch/tests/ci-tool-closure.sh \
       ${root} "$livepatchCiTools" > ci-tool-closure.log
 
+    ${pkgs.bash}/bin/bash ${root}/tools/livepatch/tests/generic-safety.sh \
+      ${genericValidator} \
+      ${resultVerifier} ${pkgs.ruby}/bin/ruby \
+      ${root}/tests/suite/kernel/livepatch-set.nix ${pkgs.python3}/bin/python3 \
+      ${root}/tests/suite/kernel/livepatch-set/workload.nix \
+      ${genericWorkload}/bin/livepatch-generic-workload \
+      ${root}/tools/livepatch/run-profile.sh ${genericProfileConfig} \
+      ${root}/tools/livepatch/tests/profile-fixture.sh \
+      ${root}/tools/livepatch/tests/reverse-fixture.sh \
+      ${root}/tests/lib/livepatch-context.nix \
+      ${root}/tools/livepatch/qualification-context.sh > generic-safety.log
+
     mkdir "$out"
+    cp generic-safety.log "$out/generic-safety.log"
     cp verify-capture.log "$out/verify-capture.log"
     cp ci-tool-closure.log "$out/ci-tool-closure.log"
   ''
