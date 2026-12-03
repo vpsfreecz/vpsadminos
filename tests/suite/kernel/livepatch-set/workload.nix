@@ -47,31 +47,50 @@ let
           os.replace(temporary, path)
 
 
+      def process_stat(pid):
+          raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+          prefix, tail = raw.rsplit(")", 1)
+          recorded_pid, _comm = prefix.split("(", 1)
+          fields = tail.split()
+          if len(fields) < 20 or fields[0] not in "RSDZTWtXxKWPIN" or len(fields[0]) != 1:
+              fail("malformed process stat")
+          return {
+              "pid": int(recorded_pid),
+              "state": fields[0],
+              "pgid": int(fields[2]),
+              "startTime": int(fields[19]),
+          }
+
+
       def process_start_time(pid):
-          fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
-          return int(fields[21])
+          return process_stat(pid)["startTime"]
 
 
       def process_state(dimension, entry):
           pid = entry["pid"]
-          proc = Path(f"/proc/{pid}")
-          if not proc.exists():
-              return "gone"
+
+          def matches(observed):
+              return (
+                  observed["pid"] == pid == entry["pgid"] == observed["pgid"]
+                  and observed["startTime"] == entry["startTime"]
+              )
+
           try:
-              command = (proc / "cmdline").read_bytes().split(b"\0")
-              start_time = process_start_time(pid)
-              pgid = os.getpgid(pid)
+              observed = process_stat(pid)
+              if not matches(observed):
+                  return "foreign"
+              if observed["state"] in ("Z", "X"):
+                  return "exited"
+              command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+              observed = process_stat(pid)
           except (FileNotFoundError, ProcessLookupError):
               return "gone"
-          expected = [b"worker", dimension.encode("ascii")]
-          if (
-              start_time != entry["startTime"]
-              or pgid != entry["pgid"]
-              or entry["pid"] != entry["pgid"]
-              or not all(token in command for token in expected)
-          ):
+          if not matches(observed):
               return "foreign"
-          return "owned"
+          if observed["state"] in ("Z", "X"):
+              return "exited"
+          expected = [b"worker", dimension.encode("ascii")]
+          return "owned" if all(token in command for token in expected) else "foreign"
 
 
       def require_owner():
