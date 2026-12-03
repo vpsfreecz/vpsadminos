@@ -1,6 +1,6 @@
 = live-patches(8)
 :doctype: manpage
-:docdate: 2026-12-01
+:docdate: 2026-12-03
 :manmanual: vpsAdminOS
 :mansource: vpsAdminOS
 
@@ -10,11 +10,11 @@ live-patches - manage the configured numbered kernel livepatch stack
 
 == Synopsis
 
-*live-patches load* [_ORDINAL_] [*--yes*]
+*live-patches load* [_ORDINAL_] [*--yes*] [*--batch-size* _N_]
 
-*live-patches unload* [_ORDINAL_] [*--yes*]
+*live-patches unload* [_ORDINAL_] [*--yes*] [*--batch-size* _N_]
 
-*live-patches cancel* _ORDINAL_ [*--yes*]
+*live-patches cancel* _ORDINAL_ [*--yes*] [*--batch-size* _N_]
 
 *live-patches blockers* _ORDINAL_ [*--json*]
 
@@ -33,7 +33,12 @@ the numbered-stack manager.
 
 _ORDINAL_ is a configured positive decimal integer without leading zeroes.
 For mutating commands, *--yes* may appear once after the verb, before or after
-_ORDINAL_. Other options, duplicate options and extra operands are refused.
+_ORDINAL_. *--batch-size* _N_ selects the maximum number of distinct processes
+per assistance batch, default *64*. It accepts a positive decimal integer,
+including values below 64, on *load*, *unload* and *cancel* only. It may appear
+before or after the ordinal and *--yes*. Missing values, duplicate options,
+nonpositive values and extra operands are refused before mutation. The selected
+size applies only to this invocation and is never silently reduced.
 *--yes* approves pausing and resuming refreshed persistent blocker processes for
 this invocation, including processes that arrive later and processes that need
 another pause. It bypasses no safety check.
@@ -91,32 +96,50 @@ invocation.
 It also covers later members of a requested sequential load/unload. It does not
 survive command exit or change cancellation direction.
 
-Overview descriptors are closed before confirmation. Every action round then
-uses two fresh discovery passes at least 15 seconds apart.
-Only matching live TGID/TID/start identities pending in both qualify. Forward
-transitions target patch_state 1 and are blocked by 0; reverse transitions target
-0 and are blocked by 1. New persistent identities may join later rounds. An
-unchanged persistent blocker remains eligible again, with its repeat count
-reported. Each round prints current process/thread counts, eligible processes,
-new/exited identities and action outcomes. There is no fixed round cap or
-global assistance timeout. Convergence, decline/interruption or a fail-closed
-collection/action error ends the loop.
+The overview is a bounded diagnostic preview; its process count is not a host
+census, and further blockers may exist. Its descriptors are closed before
+confirmation. After approval, discovery fills batches of up to the selected
+number of distinct TGIDs, retaining one blocking-thread witness per process.
+A process with many blocking threads consumes one slot. The manager waits at
+least 15 seconds after collecting a batch, then rechecks those same held
+TGID/TID/start identities. Forward blockers have patch_state 0; reverse blockers
+have patch_state 1. An expired witness can be replaced from that process's
+remaining threads, with its own fresh 15-second observation interval. At most
+one replacement interval is attempted per batch; recurring churn defers the
+process to a later sweep.
 
-Discovery is one finite pass over an initial process list and each visited
-process's initial thread list. Births and name reuse outside retained blockers
-do not invalidate the pass; later passes can observe them. There is no short
-global wall-clock deadline. Limits are 65,536 process identities, 262,144 thread
-observations, 32 pending records, 32 stack lines per record, 32 diagnostics and
-64 KiB structured output. A hard traversal/record/output limit refuses assistance
-with a partial diagnostic.
+Processes are handled sequentially and resumed before the next action. Discovery
+continues from its retained position after each batch, reaching the end of the
+sweep before revisiting earlier processes. For 150 stable eligible processes,
+the default batches are 64, 64 and 22, with three 15-second observation intervals
+unless convergence ends the operation earlier. These intervals are observation
+delays, not time spent stopped. New processes behind the traversal position are
+considered on a later sweep. Coverage assumes a finite or stabilizing population;
+endless churn or unsafe processes do not guarantee convergence. There is no
+fixed total blocker ceiling, round cap or global assistance timeout.
+
+Before assistance, the manager checks descriptor capacity for both the selected
+action batch and the bounded diagnostic preview, reserving the larger of the two
+plus working headroom. It may raise the soft file-descriptor limit within the existing
+hard limit. Insufficient capacity refuses assistance with the selected size and
+required capacity; *--yes* does not override this check. Local admission or
+persistence failures defer that process while later processes remain eligible.
+Global boot, variant or direction changes refuse the invocation. After STOP,
+uncertain cleanup remains a hard failure and no further action starts.
+
+Diagnostic discovery is separate from action admission. *blockers* and the
+consent preview retain limits of 65,536 visited processes, 262,144 thread
+observations, 32 pending-thread records, 32 stack lines per record, 32 diagnostics
+and 64 KiB structured output. A truncated preview reports partial collection;
+it does not cap subsequent assistance or authorize signals. The JSON schema and
+exit statuses remain unchanged.
 
 An exited candidate is dropped only after its original held proc descriptor
 proves exit, even if its numeric name has been reused. A missing field on a live task,
 permission error or malformed observation remains an error. Unrelated process
-errors make discovery partial without excluding independently inspected groups.
-Errors within a group exclude it from the fresh pair. Global identity failure
-prevents all assistance. A genuine selected-group admission error refuses the
-invocation; it is not silently treated as an exit or successful convergence.
+errors make diagnostic discovery partial without authorizing a signal.
+Global identity failure prevents all assistance. A selected-group failure before
+STOP is reported as a deferral; it is never treated as exit or convergence.
 
 The manager binds each process to an open proc identity and a pidfd. It rechecks
 the exact actual variant, direction, owned link, start identities and surviving
@@ -124,14 +147,15 @@ persistent blockers immediately before GO and again before STOP. A proved
 blocker exit is skipped, never replaced by its reused TID; at least one qualified
 persistent blocker must remain. Current siblings, including births, are read
 serially within a 262,144-observation local worklist. Host PID 1, kernel threads,
-the manager and its ancestors, ptraced groups and already stopped or traced groups
-are refused.
+the controller, its ancestors, live owned helpers and guardian, the signaling
+actor, ptraced groups and already stopped or traced groups are excluded. Admission
+has a one-second deadline and never permits a partial sibling observation.
 `SIGSTOP` affects all threads in a TGID, including siblings that do not block.
 Container init is not host PID 1, but pausing it can affect the whole container.
 No process-name selection, negative process-group signal or container-wide
 freezing is used.
 
-Groups are handled sequentially, at most once each per round. Convergence skips
+Groups are handled sequentially, at most once each per sweep. Convergence skips
 remaining groups. One guardian receives the controller's action commitment,
 revalidates the exact process/transition, and owns both `SIGSTOP` and mandatory
 `SIGCONT`. Before commitment, expiry, abort or controller exit disarms the

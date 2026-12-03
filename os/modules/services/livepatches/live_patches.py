@@ -10,9 +10,11 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import resource
 import select
 import signal
 import stat
@@ -27,6 +29,8 @@ DISCOVERY_PROCESS_LIMIT = 65536
 DISCOVERY_THREAD_LIMIT = 262144
 BLOCKER_LIMIT = 32
 LOCAL_THREAD_LIMIT = 262144
+DEFAULT_BATCH_SIZE = 64
+DISCOVERY_QUANTUM = 4096
 JSON_OUTPUT = False
 
 
@@ -34,6 +38,10 @@ class Refusal(Exception):
     def __init__(self, message, collection=False):
         super().__init__(message)
         self.collection = collection
+
+
+class AdmissionDeferred(Refusal):
+    """A local pre-STOP refusal permits the walk to advance safely."""
 
 
 class OperationInterrupted(KeyboardInterrupt):
@@ -162,6 +170,16 @@ class LifecycleEvents:
 def require(condition, message, collection=False):
     if not condition:
         raise Refusal(message, collection)
+
+
+def read_ready(fd, timeout=0):
+    """Poll one read endpoint without select's descriptor-number ceiling."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    events = poller.poll(max(0, math.ceil(timeout * 1000)))
+    for _, flags in events:
+        require(not flags & (select.POLLNVAL | select.POLLERR), "descriptor readiness failed")
+    return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in events)
 
 
 def present(path):
@@ -403,12 +421,25 @@ def proc_status(directory):
     return fields
 
 
+def native_start(pid):
+    directory = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        info = proc_stat(directory)
+        require(info["pid"] == pid, "execution process identity changed")
+        return info["start"]
+    finally:
+        os.close(directory)
+
+
 class TaskGroup:
     def __init__(self, pid, directory, stat):
         self.pid, self.fd, self.start = pid, directory, stat["start"]
         self.tasks, self.pidfd = {}, None
+        self.task_root = self.iterator = None
+        self.observations = 0
 
     def close(self):
+        self.close_iterator()
         for task in self.tasks.values():
             os.close(task["fd"])
         self.tasks.clear()
@@ -419,13 +450,21 @@ class TaskGroup:
             os.close(self.fd)
             self.fd = None
 
+    def close_iterator(self):
+        if self.iterator is not None:
+            self.iterator.close()
+            self.iterator = None
+        if self.task_root is not None:
+            os.close(self.task_root)
+            self.task_root = None
+
     def bind(self):
         require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "native pidfd support is required")
         self.pidfd = os.pidfd_open(self.pid, 0)
         return self.revalidate()
 
     def exited(self):
-        return bool(select.select([self.pidfd], [], [], 0)[0])
+        return read_ready(self.pidfd)
 
     def persistent(self, pending):
         live = False
@@ -450,7 +489,7 @@ class TaskGroup:
             return False
         if pending is not None and not self.persistent(pending):
             return False
-        self.siblings(admission=True)
+        self.siblings(deadline=time.monotonic() + 1, admission=True)
         return pending is None or self.persistent(pending)
 
     def siblings(self, deadline=None, admission=False):
@@ -464,7 +503,7 @@ class TaskGroup:
         root = os.open("task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=self.fd)
         observations, visited, first = {}, 0, True
         try:
-            pending = {name for name in os.listdir(root) if name.isdecimal()}
+            pending = bounded_names(root, LOCAL_THREAD_LIMIT)
             require(pending, "empty live thread group")
             while True:
                 for name in sorted(pending, key=int):
@@ -494,7 +533,7 @@ class TaskGroup:
                             require(current["TracerPid"] == 0 and current["State"][:1] not in ("T", "t")
                                     and not again["flags"] & 0x200000,
                                     "process has a stopped, traced, ptraced or kernel-thread sibling")
-                        observations[name] = current
+                        observations[name] = {key: current[key] for key in ("State", "TracerPid")}
                     except OSError as error:
                         if exit_error(error) and descriptor_exited(fd):
                             observations.pop(name, None)
@@ -503,7 +542,7 @@ class TaskGroup:
                     finally:
                         os.close(fd)
                     budget()
-                current_names = {name for name in os.listdir(root) if name.isdecimal()}
+                current_names = bounded_names(root, LOCAL_THREAD_LIMIT)
                 for name in set(observations) - current_names:
                     if proc_name_absent(root, name):
                         del observations[name]
@@ -560,6 +599,23 @@ def descriptor_exited(directory):
         return not os.listdir(directory)
 
 
+def proc_names(directory):
+    """Keep the directory stream open until its consumer closes or exhausts it."""
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.name.isdecimal():
+                yield entry.name
+
+
+def bounded_names(directory, limit):
+    names = set()
+    with contextlib.closing(proc_names(directory)) as entries:
+        for name in entries:
+            require(len(names) < limit, f"{limit}-thread local admission limit reached")
+            names.add(name)
+    return names
+
+
 def collect_tasks(manager, batch, target):
     sample = TaskSample(None, None, batch.ordinal)
     try:
@@ -568,15 +624,16 @@ def collect_tasks(manager, batch, target):
     except (OSError, ValueError, Refusal) as error:
         sample.incomplete(error)
         return sample
-    root_fd, traversed, exhausted = None, 0, False
+    root_fd, processes, traversed, exhausted = None, None, 0, False
     try:
         root_fd = os.open(manager.runtime["procRoot"], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         sample.root_valid = True
-        processes = sorted((name for name in os.listdir(root_fd) if name.isdecimal()), key=int)
-        if len(processes) > DISCOVERY_PROCESS_LIMIT:
-            sample.truncated = True
-            sample.incomplete(f"{DISCOVERY_PROCESS_LIMIT}-process discovery traversal limit reached")
-        for process in processes[:DISCOVERY_PROCESS_LIMIT]:
+        processes = proc_names(root_fd)
+        for process_index, process in enumerate(processes):
+            if process_index >= DISCOVERY_PROCESS_LIMIT:
+                sample.truncated = True
+                sample.incomplete(f"{DISCOVERY_PROCESS_LIMIT}-process preview traversal limit reached")
+                break
             group, fd, gone = None, None, False
             try:
                 try:
@@ -590,8 +647,8 @@ def collect_tasks(manager, batch, target):
                 require(process_stat["pid"] == int(process), "process identity changed", True)
                 group = TaskGroup(int(process), fd, process_stat)
                 task_root = os.open("task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=fd)
+                names = proc_names(task_root)
                 try:
-                    names = sorted((name for name in os.listdir(task_root) if name.isdecimal()), key=int)
                     for name in names:
                         if traversed >= DISCOVERY_THREAD_LIMIT:
                             sample.truncated = exhausted = True
@@ -654,6 +711,7 @@ def collect_tasks(manager, batch, target):
                     current = proc_stat(fd)
                     require(current["pid"] == group.pid and current["start"] == group.start, "process identity changed during observation", True)
                 finally:
+                    names.close()
                     os.close(task_root)
             except (OSError, ValueError, Refusal) as error:
                 if fd is not None and exit_error(error) and descriptor_exited(fd):
@@ -679,6 +737,8 @@ def collect_tasks(manager, batch, target):
         sample.close()
         raise
     finally:
+        if processes is not None:
+            processes.close()
         if root_fd is not None:
             os.close(root_fd)
     try:
@@ -695,18 +755,182 @@ def collect_tasks(manager, batch, target):
     return sample
 
 
+class TaskWalk:
+    """One live root iterator; pages retain at most one witness per process."""
+    def __init__(self, manager, batch, target):
+        self.manager, self.batch, self.target = manager, batch, target
+        self.root = self.iterator = None
+        self.finished, self.work = False, 0
+        try:
+            self.root = os.open(manager.runtime["procRoot"], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            self.iterator = os.scandir(self.root)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.iterator is not None:
+            self.iterator.close()
+            self.iterator = None
+        if self.root is not None:
+            os.close(self.root)
+            self.root = None
+
+    def checkpoint(self):
+        self.work += 1
+        if self.work % DISCOVERY_QUANTUM == 0:
+            return self.batch.converged(self.target)
+        return False
+
+    def witness(self, group):
+        """Continue this group's original thread stream, with bounded local work."""
+        while group.observations < LOCAL_THREAD_LIMIT:
+            entry = next(group.iterator, None)
+            if entry is None:
+                return False
+            if not entry.name.isdecimal():
+                continue
+            group.observations += 1
+            if self.checkpoint():
+                return False
+            thread = None
+            try:
+                try:
+                    thread = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                     dir_fd=group.task_root)
+                except OSError as error:
+                    if exit_error(error):
+                        continue
+                    raise
+                value = proc_read(thread, "patch_state")
+                require(value in ("-1", "0", "1"), "malformed task patch_state", True)
+                info, status = proc_stat(thread), proc_status(thread)
+                require(info["pid"] == status["Pid"] == int(entry.name) and status["Tgid"] == group.pid,
+                        "task membership changed", True)
+                if value != str(1 - self.target):
+                    continue
+                again = proc_stat(thread)
+                require((again["pid"], again["start"]) == (info["pid"], info["start"]), "candidate identity changed", True)
+                group.tasks[int(entry.name)] = {"fd": thread, "tid": int(entry.name), "start": info["start"],
+                                               "patchState": int(value), "comm": status["Name"], "state": status["State"],
+                                               "wchan": None, "cgroup": None, "namespacePids": status.get("NSpid"), "stack": []}
+                thread = None
+                return True
+            except OSError as error:
+                if thread is None or not exit_error(error) or not descriptor_exited(thread):
+                    raise
+            finally:
+                if thread is not None:
+                    os.close(thread)
+        raise Refusal(f"{LOCAL_THREAD_LIMIT}-thread local discovery limit reached")
+
+    def observe(self, page, before=False):
+        state = self.manager.global_state(self.batch.observation())
+        boot = self.manager.boot_id()
+        require(state[1:4] == (self.target, 1, 0), "transition changed during action discovery")
+        if before:
+            page.state, page.boot, page.root_valid = state, boot, True
+        else:
+            page.after = state
+            require(state == page.state and boot == page.boot, "global identity changed during action discovery")
+            page.global_valid = True
+
+    def page(self, capacity):
+        self.manager.execution_ready()
+        page = TaskSample(None, None, self.batch.ordinal)
+        try:
+            self.observe(page, before=True)
+            while len(page.groups) < capacity and not self.finished:
+                entry = next(self.iterator, None)
+                if entry is None:
+                    self.finished = True
+                    break
+                if not entry.name.isdecimal():
+                    continue
+                if self.checkpoint():
+                    break
+                fd = group = None
+                try:
+                    try:
+                        fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                     dir_fd=self.root)
+                    except OSError as error:
+                        if exit_error(error):
+                            continue
+                        raise
+                    info = proc_stat(fd)
+                    require(info["pid"] == int(entry.name), "process identity changed", True)
+                    group, fd = TaskGroup(int(entry.name), fd, info), None
+                    if self.manager.protected(group):
+                        continue
+                    group.task_root = os.open("task", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                              dir_fd=group.fd)
+                    group.iterator = os.scandir(group.task_root)
+                    if self.witness(group):
+                        current = proc_stat(group.fd)
+                        require((current["pid"], current["start"]) == (group.pid, group.start), "process identity changed", True)
+                        page.groups[group.pid], group = group, None
+                except (OSError, ValueError, Refusal) as error:
+                    page.incomplete(error)
+                    self.manager.log(f"TGID {entry.name} deferred during discovery: {error}")
+                finally:
+                    if group is not None:
+                        group.close()
+                    if fd is not None:
+                        os.close(fd)
+                if self.batch.converged(self.target):
+                    break
+            if not self.batch.converged(self.target):
+                self.observe(page)
+            return page
+        except BaseException:
+            page.close()
+            raise
+
+    def recheck(self, page, replacements=False):
+        """Recheck held identities; numeric replacements never inherit persistence."""
+        self.observe(page)
+        expired = []
+        for pid, group in list(page.groups.items()):
+            try:
+                if self.manager.protected(group):
+                    raise Refusal("protected execution process")
+                current = proc_stat(group.fd)
+                require((current["pid"], current["start"]) == (group.pid, group.start), "process identity changed")
+                if not group.persistent(1 - self.target):
+                    for task in group.tasks.values():
+                        os.close(task["fd"])
+                    group.tasks.clear()
+                    if replacements and self.witness(group):
+                        expired.append(group)
+                    else:
+                        page.groups.pop(pid).close()
+            except (OSError, ValueError, Refusal) as error:
+                self.manager.log(f"TGID {pid} deferred during persistence check: {error}")
+                page.groups.pop(pid).close()
+        return expired
+
+
 class PauseGuardian:
     """One fork orders GO -> STOP -> mandatory CONT -> terminal -> join."""
-    def __init__(self, group, bound=2, clock=time.monotonic, cleanup=lambda *_: None):
+    def __init__(self, group, bound=2, clock=time.monotonic, cleanup=lambda *_: None, manager=None):
         self.group, self.bound, self.clock = group, min(bound, 2), clock
         require(self.bound > 0, "per-action pause budget exhausted")
         self.cleanup, self.stop_sent, self.committed = cleanup, False, False
         self.pid = self.control = self.ack = None
         self.buffers, self.terminal, self.interruption = {}, None, None
+        self.controller, self.manager = os.getpid(), manager
 
     @staticmethod
     def send(fd, sig):
         signal.pidfd_send_signal(fd, sig, None, 0)
+
+    @staticmethod
+    def deferred(result):
+        return (set(result) == {"kind", "stopped", "acknowledged", "resumed", "outcome", "error"}
+                and result["kind"] == "terminal" and result["outcome"] == "DEFERRED"
+                and all(result[key] is False for key in ("stopped", "acknowledged", "resumed"))
+                and isinstance(result["error"], str) and 0 < len(result["error"]) <= 512)
 
     @staticmethod
     def write_frame(fd, message):
@@ -721,7 +945,7 @@ class PauseGuardian:
         buffer = self.buffers.get(fd, b"")
         while b"\n" not in buffer:
             require(len(buffer) <= 4096, "guardian IPC frame exceeds bound")
-            require(bool(select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]),
+            require(read_ready(fd, max(0, deadline - time.monotonic())),
                     "cleanup guardian acknowledgement timed out")
             data = os.read(fd, 4096)
             if not data:
@@ -759,12 +983,18 @@ class PauseGuardian:
                 return result
             if self.group.exited():
                 return result
-            if self.group.revalidate() is False:
-                return result
+            try:
+                if self.group.revalidate() is False:
+                    return result
+            except (OSError, ValueError, Refusal) as error:
+                raise AdmissionDeferred(str(error)) from error
             if not before_stop():
                 return result
-            if self.buffers.get(control) or select.select([control], [], [], 0)[0]:
+            if self.buffers.get(control) or read_ready(control):
                 return result  # Cleanup/EOF received before STOP: no action needed.
+            require(self.group.pid not in (os.getpid(), self.controller), "refusing to stop the signaling process or controller")
+            if self.manager is not None:
+                require(not self.manager.protected(self.group), "refusing to stop protected execution process")
             # No controller or independent timer can signal after this actor's
             # terminal result. The action budget starts at the actual action.
             deadline = time.monotonic() + self.bound
@@ -785,9 +1015,12 @@ class PauseGuardian:
                 if stopped:
                     result["acknowledged"] = True
                     break
-                if progressed() or select.select([control], [], [], 0)[0]:
+                if progressed() or read_ready(control):
                     break  # Controller cleanup/EOF shortens observation.
                 time.sleep(0.01)
+        except AdmissionDeferred as error:
+            result["outcome"] = "REFUSED" if attempted else "DEFERRED"
+            result["error"] = (str(error) or type(error).__name__)[:512]
         except BaseException as error:
             result["outcome"], result["error"] = "REFUSED", (str(error) or type(error).__name__)[:512]
         finally:
@@ -824,7 +1057,7 @@ class PauseGuardian:
                     signal.signal(sig, lambda *_: None)
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
                 result = self.guardian(command_read, ack_write, before_stop, progressed)
-                exit_status = 0 if not result["error"] else 1
+                exit_status = 0 if self.deferred(result) or result["outcome"] != "DEFERRED" and not result["error"] else 1
                 self.write_frame(ack_write, json.dumps(result).encode())
             except BaseException:
                 pass  # Never unwind a guardian into the controller's code.
@@ -841,6 +1074,8 @@ class PauseGuardian:
         os.close(command_read)
         os.close(ack_write)
         self.control, self.ack = command_write, ack_read
+        if self.manager is not None:
+            self.manager.register_child(self.pid)
         require(self.read_ack(1) == b"READY", "cleanup guardian did not arm")
 
     def read_ack(self, timeout):
@@ -852,9 +1087,10 @@ class PauseGuardian:
         result = json.loads(raw, object_pairs_hook=unique_object)
         require(isinstance(result, dict) and set(result) == {"kind", "stopped", "acknowledged", "resumed", "outcome", "error"}
                 and result["kind"] == "terminal" and all(type(result[key]) is bool for key in ("stopped", "acknowledged", "resumed"))
-                and result["outcome"] in ("SKIPPED", "REFUSED", "ERROR", "OK", "EXIT") and isinstance(result["error"], str)
+                and result["outcome"] in ("SKIPPED", "DEFERRED", "REFUSED", "ERROR", "OK", "EXIT") and isinstance(result["error"], str)
                 and (not result["acknowledged"] or result["stopped"])
                 and (result["outcome"] != "SKIPPED" or not result["stopped"] and not result["resumed"] and not result["error"])
+                and (result["outcome"] != "DEFERRED" or self.deferred(result))
                 and (result["outcome"] not in ("OK", "EXIT") or result["stopped"] and result["resumed"] and not result["error"])
                 and (result["outcome"] not in ("REFUSED", "ERROR") or bool(result["error"])), "invalid guardian terminal result")
         return result
@@ -879,8 +1115,11 @@ class PauseGuardian:
             finally:
                 # Never attempt fallback CONT while this actor could still STOP.
                 if self.pid is not None:
-                    _, status = os.waitpid(self.pid, 0)
+                    child = self.pid
+                    _, status = os.waitpid(child, 0)
                     self.pid = None
+                    if self.manager is not None:
+                        self.manager.owned_children.pop(child, None)
                 if self.ack is not None:
                     os.close(self.ack)
                     self.ack = None
@@ -898,7 +1137,7 @@ class PauseGuardian:
                     failure = Refusal(f"guardian result unavailable; fallback resume/exit confirmed ({outcome}); {failure}")
                 except (OSError, ValueError, Refusal) as error:
                     failure = Refusal(f"URGENT: original-pidfd cleanup unconfirmed: {error}")
-            if failure or status or self.terminal is None or self.terminal["error"]:
+            if failure or status or self.terminal is None or self.terminal["error"] and not self.deferred(self.terminal):
                 raise TaskActionFailure(f"guardian action refused for TGID {self.group.pid} start={self.group.start}: {failure or (self.terminal or {}).get('error') or 'child failed'}", cleanup_confirmed=confirmed)
             self.cleanup(self.terminal["outcome"], self.stop_sent)
             return self.terminal
@@ -928,6 +1167,8 @@ class PauseGuardian:
                         Manager.log(self.interruption)
                     raise
         result = self.terminal
+        if self.deferred(result):
+            return f"deferred: {result['error']}"
         if not result["stopped"]:
             return "skipped: original process group exited; SIGSTOP was not sent" if self.group.exited() else "skipped: no STOP issued"
         return f"stop-issued=true stop-acknowledged={str(result['acknowledged']).lower()} CONT/exit confirmed"
@@ -1503,6 +1744,11 @@ class Manager:
         self.operation_action = None
         self.count = len(config["batches"])
         self.names = {v["name"] for b in config["batches"] for v in b["variants"]}
+        self.batch_size = DEFAULT_BATCH_SIZE
+        self.controller = os.getpid()
+        self.controller_start = native_start(self.controller)
+        self.owned_children = {}
+        self.ancestors = set()
 
     @staticmethod
     def log(message):
@@ -1631,12 +1877,27 @@ class Manager:
             self.event("kernel_action", action, "started", syslog.LOG_NOTICE, batch,
                        target=self.current_target, kernel_before=before)
         try:
-            result = subprocess.run(self.config["commands"][name] + list(arguments), check=True,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with subprocess.Popen(self.config["commands"][name] + list(arguments),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                try:
+                    self.register_child(child.pid)
+                    output, errors = child.communicate()
+                    if child.returncode:
+                        raise subprocess.CalledProcessError(child.returncode, child.args, output, errors)
+                except BaseException:
+                    # Preserve subprocess.run's owning-child cleanup, including
+                    # failure before communicate() can drain its output pipes.
+                    with defer_interrupts():
+                        child.kill()
+                        child.wait()
+                    raise
+                finally:
+                    if child.returncode is not None:
+                        self.owned_children.pop(child.pid, None)
             if action:
                 self.event("kernel_action", action, "observed", syslog.LOG_NOTICE, batch,
                            target=self.current_target, subprocess_status=0)
-            return result.stdout.rstrip("\n")
+            return output.rstrip("\n")
         except (OSError, subprocess.SubprocessError) as error:
             if action:
                 self.event("kernel_action", action, "failed", syslog.LOG_ERR, batch,
@@ -2034,14 +2295,44 @@ class Manager:
             excluded.add(pid)
             fd = os.open(root / str(pid), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
-                pid = proc_stat(fd)["parent"]
+                info = proc_stat(fd)
+                require(info["pid"] == pid, "manager ancestry identity changed", True)
+                self.ancestors.add((pid, info["start"]))
+                pid = info["parent"]
             finally:
                 os.close(fd)
         return excluded
 
+    def register_child(self, pid):
+        self.owned_children[pid] = native_start(pid)
+
+    def protected(self, group):
+        # Actor/controller checks are unconditional, including in a forked guardian.
+        if group.pid in (1, self.controller, os.getpid()) or group.pid in self.excluded_pids():
+            return True
+        return ((group.pid, group.start) in self.ancestors
+                or self.owned_children.get(group.pid) == group.start)
+
+    def execution_ready(self):
+        guardian = self.active_guard.pid if self.active_guard is not None else None
+        require(not (self.owned_children.keys() - {guardian}), "assistance refuses while an owned helper is still live")
+
+    def descriptor_capacity(self):
+        with os.scandir("/proc/self/fd") as entries:
+            baseline = sum(1 for _ in entries)
+        needed = baseline + max(4 * self.batch_size, 2 * BLOCKER_LIMIT) + 32
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        require(needed <= sys.maxsize and (hard == resource.RLIM_INFINITY or needed <= hard),
+                f"batch size {self.batch_size} requires {needed} file descriptors; hard limit is {hard}")
+        if soft != resource.RLIM_INFINITY and soft < needed:
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+            except (OSError, ValueError) as error:
+                raise Refusal(f"batch size {self.batch_size} requires {needed} file descriptors; available {soft}: {error}") from error
+
     def consent(self, batch, target, count=0):
-        self.log(("1 process currently blocks" if count == 1 else f"{count} processes currently block")
-                 + " the transition. Approval also covers blockers found in later rounds.")
+        self.log(f"{count} blocking process{'es' if count != 1 else ''} shown in this preview; further blockers may exist. "
+                 "Approval also covers blockers found in later batches.")
         self.log("Pausing processes can affect application timeouts and leases.")
         if self.approved:
             self.audit("--yes approves pause/resume assistance for this invocation")
@@ -2062,6 +2353,7 @@ class Manager:
                 self.event("assistance_consent", "consent", "succeeded" if approved else "refused",
                            syslog.LOG_NOTICE if approved else syslog.LOG_WARNING, batch,
                            target=target, mode="tty", processes=count)
+                self.finish_prompt()
                 return approved
         self.finish_prompt()
         return False  # The caller checks convergence before treating this as decline.
@@ -2075,27 +2367,149 @@ class Manager:
             self.sleep(min(1, 15 - (self.clock() - start)))
         return batch.converged(target)
 
+    def act_page(self, batch, target, second, groups, round_number):
+        self.execution_ready()
+        repeats = {(group.pid, group.start): 0 for group in groups}
+        for index, group in enumerate(groups, 1):
+            try:
+                if batch.converged(target):
+                    return True
+                identity = (group.pid, group.start)
+                task_fields = {"tgid": group.pid, "start": group.start, "comm": ", ".join(sorted({task["comm"] for task in group.tasks.values()})),
+                               "tids": sorted(group.tasks), "round": round_number, "repeat": repeats[identity] + 1}
+                self.event("pause_action", "pause", "started", syslog.LOG_NOTICE, batch,
+                           target=target, **task_fields, admission="pending", stop_issued=False)
+                try:
+                    require(self.global_state(batch) == second.state and self.boot_id() == second.boot,
+                            "transition identity changed after approval")
+                    batch.identity()
+                    batch.verify_link()
+                    try:
+                        require(not self.protected(group), "protected execution process")
+                        if group.bind() is False or group.exited():
+                            self.log(f"TGID {group.pid} exited; skipped without signaling a replacement")
+                            self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                       target=target, **task_fields, reason="original_group_exited",
+                                       admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                            continue
+                        if group.revalidate(1 - target) is False:
+                            self.log(f"TGID {group.pid} has no surviving persistent blocker; skipped this round")
+                            self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                       target=target, **task_fields, reason="no_persistent_blocker",
+                                       admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                            continue
+                    except (OSError, ValueError, Refusal) as error:
+                        if isinstance(error, OSError) and group.pidfd is not None and group.exited():
+                            self.log(f"TGID {group.pid} exited; skipped")
+                            self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
+                                       target=target, **task_fields, reason="original_group_exited",
+                                       admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
+                            continue
+                        self.log(f"TGID {group.pid} deferred during admission: {error}")
+                        self.event("pause_action", "pause", "refused", syslog.LOG_WARNING, batch,
+                               target=target, **task_fields, reason="local_admission", admission="refused", stop_issued=False,
+                               cleanup="not_required", cleanup_confirmed=True, detail=str(error), error_class=type(error).__name__)
+                        continue
+                except (OSError, ValueError, Refusal) as error:
+                    self.event("pause_action", "pause", "refused", syslog.LOG_WARNING, batch,
+                               target=target, **task_fields, reason="admission_refused", admission="refused",
+                               stop_issued=False, cleanup="not_required", cleanup_confirmed=True,
+                               error_class=type(error).__name__, detail=str(error))
+                    raise
+                identity = (group.pid, group.start)
+                repeats[identity] += 1
+                self.audit(f"assistance round {round_number}: process tgid={group.pid}, start={group.start}, pause count={repeats[identity]}")
+                def before_stop():
+                    if batch.converged(target):
+                        return False
+                    selected = self.batch(batch.ordinal)
+                    require(selected.name == batch.name, "actual livepatch variant changed before STOP")
+                    require(self.global_state(selected) == second.state and self.boot_id() == second.boot,
+                            "transition changed immediately before STOP")
+                    selected.identity()
+                    selected.verify_link()
+                    selected.check_pending_release(target)
+                    self.execution_ready()
+                    try:
+                        require(not self.protected(group), "protected execution process")
+                        return group.revalidate(1 - target) is not False
+                    except (OSError, ValueError, Refusal) as error:
+                        raise AdmissionDeferred(str(error)) from error
+                command = escaped(", ".join(sorted({task["comm"] for task in group.tasks.values()})))
+                tids = ", ".join(map(str, sorted(group.tasks)))
+                label = f"process {index}/{len(groups)}"
+                process = f"{command} (TGID {group.pid})"
+                detail = f"{process}, blocking TID{'s' if len(group.tasks) != 1 else ''} {tids}"
+                self.progress(f"{label}: pausing {detail}")
+                self.audit(f"proposed pause: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, module={batch.name}, target={target}")
+                def cleaned(outcome, stopped):
+                    if stopped:
+                        self.confirmed_actions += 1
+                        self.progress(f"{label}: {'exited' if outcome == 'EXIT' else 'resumed'} {process}")
+                        self.audit(f"process resumed or exited: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, outcome={outcome}")
+                    self.cleanup_observation = True
+                    details = {"detail": self.active_guard.terminal["error"]} if outcome == "DEFERRED" else {}
+                    self.event("pause_action", "pause", "succeeded" if stopped else "skipped", syslog.LOG_NOTICE, batch,
+                               target=target, **task_fields, guardian_outcome=outcome,
+                               stop_issued=stopped, cleanup_confirmed=True, cleanup="exit" if outcome == "EXIT" else "resume" if stopped else "no_stop", **details)
+                    self.active_guard = None
+                try:
+                    self.active_guard = PauseGuardian(group, clock=self.clock, cleanup=cleaned, manager=self)
+                    outcome = self.active_guard.pause(progressed=lambda: batch.converged(target), before_stop=before_stop)
+                    self.active_guard = None
+                except AdmissionDeferred as error:
+                    self.active_guard = None
+                    self.log(f"TGID {group.pid} deferred before STOP: {error}")
+                    continue
+                except (InterruptedError, OperationInterrupted) as error:
+                    guard = self.active_guard
+                    terminal = guard.terminal if guard is not None else None
+                    fallback = isinstance(error.__cause__, TaskActionFailure) and error.__cause__.cleanup_confirmed
+                    confirmed = fallback or guard is None or bool(terminal and (not terminal["stopped"] or terminal["resumed"]))
+                    self.cleanup_observation = confirmed
+                    self.event("pause_action", "pause", "interrupted", syslog.LOG_WARNING if confirmed else syslog.LOG_CRIT,
+                               batch, target=target, **task_fields, cleanup_confirmed=confirmed,
+                               guardian_outcome=terminal["outcome"] if terminal else None,
+                               cleanup="fallback" if fallback else "guardian", protocol_failure=bool(error.__cause__))
+                    raise
+                except (OSError, Refusal) as error:
+                    confirmed = getattr(error, "cleanup_confirmed", False)
+                    self.cleanup_observation = confirmed
+                    self.event("pause_action", "pause", "failed", syslog.LOG_ERR if confirmed else syslog.LOG_CRIT,
+                               batch, target=target, **task_fields, cleanup_confirmed=confirmed,
+                               error_class=type(error).__name__, detail=str(error))
+                    raise TaskActionFailure(f"task-pause action failed for TGID {group.pid} start={group.start}; cleanup attempted: {error}") from error
+                self.audit(f"action-outcome={outcome}")
+                if self.interactive() and str(outcome).startswith(("skipped:", "deferred:")):
+                    self.progress(f"{label}: {outcome}")
+            finally:
+                group.close_iterator()
+                if group.pidfd is not None:
+                    os.close(group.pidfd)
+                    group.pidfd = None
+        return batch.converged(target)
+
     def assist(self, batch, target):
         def completed():
             self.progress("transition completed")
             return True
         if batch.converged(target):
             return completed()
-        overview, first, second = None, None, None
-        previous, repeats, round_number = set(), {}, 0
+        overview = page = walk = None
+        round_number = 0
         try:
+            self.descriptor_capacity()
             batch.check_pending_release(target)
             if not self.consent_granted:
                 overview = self.snapshot(batch, target, "overview")
                 if batch.converged(target):
                     return completed()
-                require(overview.global_valid and overview.root_valid and not overview.truncated and overview.state[1:4] == (target, 1, 0), "blocker overview has invalid global state or exceeded a hard discovery limit")
-                if not overview.complete:
-                    self.log("Discovery is partial; each candidate group requires independent action checks.")
+                require(overview.global_valid and overview.root_valid and overview.state[1:4] == (target, 1, 0),
+                        "blocker overview has invalid global state")
                 self.log(overview.render(stream=sys.stderr))
-                boot = overview.boot
-                count = len(overview.groups)
-                overview.close()  # No overview descriptor survives a slow prompt.
+                self.log("The overview is a bounded preview; further blocking processes may exist.")
+                boot, count = overview.boot, len(overview.groups)
+                overview.close()
                 approved = self.consent(batch, target, count)
                 if batch.converged(target):
                     return completed()
@@ -2104,175 +2518,54 @@ class Manager:
             while not batch.converged(target):
                 require(self.boot_id() == self.consent_boot, "boot identity changed after approval")
                 batch.check_pending_release(target)
-                first = self.snapshot(batch, target, "sample 1")
+                if walk is None:
+                    walk = TaskWalk(self, batch, target)
+                page = walk.page(self.batch_size)
                 if batch.converged(target):
                     return completed()
-                require(first.global_valid and first.root_valid and not first.truncated and first.boot == self.consent_boot and first.state[1:4] == (target, 1, 0),
-                        "first blocker sample has invalid global state or exceeded a hard discovery limit")
-                if self.space_samples(batch, target):
-                    return completed()
-                second = self.snapshot(batch, target, "sample 2")
-                if batch.converged(target):
-                    return completed()
-                require(second.global_valid and second.root_valid and not second.truncated and first.state == second.state and first.boot == second.boot,
-                        "second blocker sample has invalid global state or exceeded a hard discovery limit")
-                groups, excluded = [], self.excluded_pids()
-                current = {(group.pid, group.start) for group in second.groups.values()}
-                thread_count = sum(len(group.tasks) for group in second.groups.values())
-                current_display = second.render(stream=sys.stderr)
-                for pid, group in second.groups.items():
-                    other = first.groups.get(pid)
-                    if pid in first.ineligible or pid in second.ineligible:
-                        self.log(f"TGID {pid} has an uninspectable observation; excluded from this action round")
-                        continue
-                    if other is None or group.start != other.start:
-                        continue
-                    retained = {tid: task for tid, task in group.tasks.items()
-                                if tid in other.tasks and task["start"] == other.tasks[tid]["start"]}
-                    for tid in set(group.tasks) - set(retained):
-                        os.close(group.tasks[tid]["fd"])
-                    group.tasks = retained
-                    if not retained:
-                        continue
-                    try:
-                        require(pid not in excluded, f"TGID {pid} is a critical process")
-                        if group.bind() is False:
-                            continue
-                    except (OSError, ValueError, Refusal) as error:
-                        if isinstance(error, ProcessLookupError) and descriptor_exited(group.fd):
-                            continue
-                        raise TaskActionFailure(f"action admission refused for TGID {pid} start={group.start}: {error}",
-                                                cleanup_confirmed=True) from error
-                    groups.append(group)
-                require(groups or not (first.ineligible | second.ineligible),
-                        f"no inspectable persistent group; uninspectable TGIDs: {sorted(first.ineligible | second.ineligible)}")
-                round_number += 1
-                self.progress(f"Round {round_number}: {len(groups)} process{'es' if len(groups) != 1 else ''} to pause, {thread_count} blocking thread{'s' if thread_count != 1 else ''}")
-                self.audit(f"assistance round {round_number}: current processes={len(current)}, current threads={thread_count}, eligible processes={len(groups)}, new processes={len(current - previous)}, exited processes={len(previous - current)}")
-                self.event("assistance_round", "sample", "observed", batch=batch, target=target,
-                           round=round_number, processes=len(current), threads=thread_count,
-                           eligible_processes=len(groups), ineligible_processes=len(first.ineligible | second.ineligible),
-                           new_processes=len(current - previous), exited_processes=len(previous - current),
-                           discovery_complete=first.complete and second.complete)
-                if not self.interactive():
-                    self.log(current_display)
-                # History is bounded to this round's live identities; it never
-                # retains descriptors or suppresses repeat actions.
-                repeats = {identity: repeats.get(identity, 0) for identity in current}
-                for index, group in enumerate(groups, 1):
-                    if batch.converged(target):
+                require(page.global_valid and page.root_valid and page.boot == self.consent_boot,
+                        "action page has invalid global state")
+                if page.groups:
+                    round_number += 1
+                    count = len(page.groups)
+                    self.progress(f"Round {round_number}: {count} process{'es' if count != 1 else ''} in this batch (maximum {self.batch_size})")
+                    self.event("assistance_round", "sample", "observed", batch=batch, target=target,
+                               round=round_number, processes=len(page.groups), threads=len(page.groups),
+                               discovery_complete=walk.finished)
+                    if self.space_samples(batch, target):
                         return completed()
-                    identity = (group.pid, group.start)
-                    task_fields = {"tgid": group.pid, "start": group.start, "comm": ", ".join(sorted({task["comm"] for task in group.tasks.values()})),
-                                   "tids": sorted(group.tasks), "round": round_number, "repeat": repeats[identity] + 1}
-                    self.event("pause_action", "pause", "started", syslog.LOG_NOTICE, batch,
-                               target=target, **task_fields, admission="pending", stop_issued=False)
-                    try:
-                        require(self.global_state(batch) == second.state and self.boot_id() == second.boot,
-                                "transition identity changed after approval")
-                        batch.identity()
-                        batch.verify_link()
-                        try:
-                            if group.exited():
-                                self.log(f"TGID {group.pid} exited; skipped without signaling a replacement")
-                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
-                                           target=target, **task_fields, reason="original_group_exited",
-                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
-                                continue
-                            if group.revalidate(1 - target) is False:
-                                self.log(f"TGID {group.pid} has no surviving persistent blocker; skipped this round")
-                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
-                                           target=target, **task_fields, reason="no_persistent_blocker",
-                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
-                                continue
-                        except (OSError, ValueError, Refusal) as error:
-                            if isinstance(error, OSError) and group.exited():
-                                self.log(f"TGID {group.pid} exited; skipped")
-                                self.event("pause_action", "pause", "skipped", syslog.LOG_NOTICE, batch,
-                                           target=target, **task_fields, reason="original_group_exited",
-                                           admission="skipped", stop_issued=False, cleanup="not_required", cleanup_confirmed=True)
-                                continue
-                            raise TaskActionFailure(f"action admission refused for TGID {group.pid} start={group.start}: {error}",
-                                                    cleanup_confirmed=True) from error
-                    except (OSError, ValueError, Refusal) as error:
-                        self.event("pause_action", "pause", "refused", syslog.LOG_WARNING, batch,
-                                   target=target, **task_fields, reason="admission_refused", admission="refused",
-                                   stop_issued=False, cleanup="not_required", cleanup_confirmed=True,
-                                   error_class=type(error).__name__, detail=str(error))
-                        raise
-                    identity = (group.pid, group.start)
-                    repeats[identity] += 1
-                    self.audit(f"assistance round {round_number}: process tgid={group.pid}, start={group.start}, pause count={repeats[identity]}")
-                    def before_stop():
-                        if batch.converged(target):
-                            return False
-                        selected = self.batch(batch.ordinal)
-                        require(selected.name == batch.name, "actual livepatch variant changed before STOP")
-                        require(self.global_state(selected) == second.state and self.boot_id() == second.boot,
-                                "transition changed immediately before STOP")
-                        selected.identity()
-                        selected.verify_link()
-                        selected.check_pending_release(target)
-                        return group.revalidate(1 - target) is not False
-                    command = escaped(", ".join(sorted({task["comm"] for task in group.tasks.values()})))
-                    tids = ", ".join(map(str, sorted(group.tasks)))
-                    label = f"process {index}/{len(groups)}"
-                    process = f"{command} (TGID {group.pid})"
-                    detail = f"{process}, blocking TID{'s' if len(group.tasks) != 1 else ''} {tids}"
-                    self.progress(f"{label}: pausing {detail}")
-                    self.audit(f"proposed pause: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, module={batch.name}, target={target}")
-                    def cleaned(outcome, stopped):
-                        if stopped:
-                            self.confirmed_actions += 1
-                            self.progress(f"{label}: {'exited' if outcome == 'EXIT' else 'resumed'} {process}")
-                            self.audit(f"process resumed or exited: utc={datetime.datetime.now(datetime.timezone.utc).isoformat()}, monotonic={self.clock()}, tgid={group.pid}, start={group.start}, tids={','.join(map(str, sorted(group.tasks)))}, outcome={outcome}")
-                        self.cleanup_observation = True
-                        self.event("pause_action", "pause", "succeeded" if stopped else "skipped", syslog.LOG_NOTICE, batch,
-                                   target=target, **task_fields, guardian_outcome=outcome,
-                                   stop_issued=stopped, cleanup_confirmed=True, cleanup="exit" if outcome == "EXIT" else "resume" if stopped else "no_stop")
-                        self.active_guard = None
-                    try:
-                        self.active_guard = PauseGuardian(group, clock=self.clock, cleanup=cleaned)
-                        outcome = self.active_guard.pause(progressed=lambda: batch.converged(target), before_stop=before_stop)
-                        self.active_guard = None
-                    except (InterruptedError, OperationInterrupted) as error:
-                        guard = self.active_guard
-                        terminal = guard.terminal if guard is not None else None
-                        fallback = isinstance(error.__cause__, TaskActionFailure) and error.__cause__.cleanup_confirmed
-                        confirmed = fallback or guard is None or bool(terminal and (not terminal["stopped"] or terminal["resumed"]))
-                        self.cleanup_observation = confirmed
-                        self.event("pause_action", "pause", "interrupted", syslog.LOG_WARNING if confirmed else syslog.LOG_CRIT,
-                                   batch, target=target, **task_fields, cleanup_confirmed=confirmed,
-                                   guardian_outcome=terminal["outcome"] if terminal else None,
-                                   cleanup="fallback" if fallback else "guardian", protocol_failure=bool(error.__cause__))
-                        raise
-                    except (OSError, Refusal) as error:
-                        confirmed = getattr(error, "cleanup_confirmed", False)
-                        self.cleanup_observation = confirmed
-                        self.event("pause_action", "pause", "failed", syslog.LOG_ERR if confirmed else syslog.LOG_CRIT,
-                                   batch, target=target, **task_fields, cleanup_confirmed=confirmed,
-                                   error_class=type(error).__name__, detail=str(error))
-                        raise TaskActionFailure(f"task-pause action failed for TGID {group.pid} start={group.start}; cleanup attempted: {error}") from error
-                    self.audit(f"action-outcome={outcome}")
-                    if self.interactive() and str(outcome).startswith("skipped:"):
-                        self.progress(f"{label}: {outcome}")
-                previous = current
-                first.close()
-                second.close()
-                first = second = None
-                if not batch.converged(target):
+                    replacements = walk.recheck(page, replacements=True)
+                    groups = [group for group in page.groups.values() if group not in replacements]
+                    if self.act_page(batch, target, page, groups, round_number):
+                        return completed()
+                    for group in groups:
+                        page.groups.pop(group.pid).close()
+                    if replacements:
+                        self.progress("waiting for replacement blocking threads to remain pending")
+                        if self.space_samples(batch, target):
+                            return completed()
+                        walk.recheck(page)
+                        if self.act_page(batch, target, page, list(page.groups.values()), round_number):
+                            return completed()
+                elif walk.finished:
+                    # A pending transition with no eligible witnesses must not
+                    # spin on empty/unsafe populations between sweeps.
+                    if self.space_samples(batch, target):
+                        return completed()
+                page.close()
+                page = None
+                if walk.finished:
+                    walk.close()
+                    walk = None
                     self.progress("transition pending; rescanning")
             return completed()
         except (InterruptedError, TaskActionFailure):
             raise
         except (OSError, ValueError, Refusal) as failure:
             self.log(f"task-pause assistance refused: {failure}")
-            for sample in (first, second):
-                if sample is not None and not self.interactive():
-                    self.log(sample.render(stream=sys.stderr))
             return False
         finally:
-            for sample in (overview, first, second):
+            for sample in (overview, page, walk):
                 if sample is not None:
                     sample.close()
 
@@ -2285,15 +2578,25 @@ class Manager:
 
     @staticmethod
     def parse(arguments, count):
-        usage = "usage: live-patches load [ORDINAL] [--yes]|unload [ORDINAL] [--yes]|cancel ORDINAL [--yes]|blockers ORDINAL [--json]|list [--json]|status [--json]|--help"
+        usage = "usage: live-patches load [ORDINAL] [--yes] [--batch-size N]|unload [ORDINAL] [--yes] [--batch-size N]|cancel ORDINAL [--yes] [--batch-size N]|blockers ORDINAL [--json]|list [--json]|status [--json]|--help"
         require(bool(arguments), usage)
         verb = arguments[0]
         if verb == "--help":
             require(len(arguments) == 1, usage)
-            return verb, None, False, False
+            return verb, None, False, False, DEFAULT_BATCH_SIZE
         require(verb in ("load", "unload", "cancel", "blockers", "list", "status"), usage)
         tokens = arguments[1:]
         mutating = verb in ("load", "unload", "cancel")
+        batch_size = DEFAULT_BATCH_SIZE
+        require(tokens.count("--batch-size") <= 1 and (mutating or "--batch-size" not in tokens), usage)
+        if "--batch-size" in tokens:
+            index = tokens.index("--batch-size")
+            require(index + 1 < len(tokens) and re.fullmatch(r"[1-9][0-9]*", tokens[index + 1]), usage)
+            try:
+                batch_size = int(tokens[index + 1])
+            except ValueError:
+                raise Refusal(usage) from None
+            tokens = tokens[:index] + tokens[index + 2:]
         require(tokens.count("--yes") <= 1 and (mutating or "--yes" not in tokens), usage)
         require(tokens.count("--json") <= 1 and (not mutating or "--json" not in tokens), usage)
         approved, json_output = "--yes" in tokens, "--json" in tokens
@@ -2304,7 +2607,7 @@ class Manager:
         if operands:
             require(re.fullmatch(r"[1-9][0-9]*", operands[0]) and int(operands[0]) <= count, usage)
             ordinal = int(operands[0])
-        return verb, ordinal, approved, json_output
+        return verb, ordinal, approved, json_output, batch_size
 
     def run(self, arguments):
         mutation = bool(arguments) and arguments[0] in ("load", "unload", "cancel")
@@ -2313,7 +2616,7 @@ class Manager:
             return self.run_command(arguments)
         verb, ordinal = arguments[0], None
         try:
-            _, ordinal, _, _ = self.parse(arguments, self.count)
+            _, ordinal, _, _, _ = self.parse(arguments, self.count)
         except Refusal:
             pass  # The ordinary parser below remains the refusal authority.
         try:
@@ -2347,9 +2650,9 @@ class Manager:
     def run_command(self, arguments):
         global JSON_OUTPUT
         JSON_OUTPUT = "--json" in arguments
-        verb, ordinal, self.approved, json_output = self.parse(arguments, self.count)
+        verb, ordinal, self.approved, json_output, self.batch_size = self.parse(arguments, self.count)
         if verb == "--help":
-            print("live-patches load [ORDINAL] [--yes]\nlive-patches unload [ORDINAL] [--yes]\nlive-patches cancel ORDINAL [--yes]\nlive-patches blockers ORDINAL [--json]\nlive-patches list|status [--json]\nlive-patches --help\nSee live-patches(8). --yes approves pause/resume assistance for this invocation. Assistance continues until convergence or Ctrl-C; each pause is bounded. --yes bypasses no safety check.")
+            print("live-patches load [ORDINAL] [--yes] [--batch-size N]\nlive-patches unload [ORDINAL] [--yes] [--batch-size N]\nlive-patches cancel ORDINAL [--yes] [--batch-size N]\nlive-patches blockers ORDINAL [--json]\nlive-patches list|status [--json]\nlive-patches --help\n--batch-size N selects a positive number of processes per assistance batch (default 64).\nSee live-patches(8). --yes approves pause/resume assistance for this invocation. Assistance continues until convergence or Ctrl-C; each pause is bounded. --yes bypasses no safety check.")
             return 0
         if verb in ("list", "status"):
             return self.inventory(json_output)

@@ -255,6 +255,33 @@ class StackManagerTest(unittest.TestCase):
     def operation(self, ordinal):
         return self.marker(ordinal).with_name(self.module_name(ordinal) + ".operation.json")
 
+    def test_batch_size_cli_default_custom_permutations_and_usage_refusals(self):
+        for verb in ("load", "unload", "cancel"):
+            args = [verb, "1"]
+            self.assertEqual(64, cli.Manager.parse(args, 3)[4])
+            for size in (1, 32, 64, 128):
+                for tokens in (("--batch-size", str(size), "--yes", "1"),
+                               ("1", "--yes", "--batch-size", str(size)),
+                               ("--yes", "--batch-size", str(size), "1")):
+                    result = cli.Manager.parse([verb, *tokens], 3)
+                    self.assertEqual((verb, 1, True, False, size), result)
+            for tokens in (("--batch-size",), ("--batch-size", "0"), ("--batch-size", "-1"),
+                           ("--batch-size", "1.5"), ("--batch-size", "no"),
+                           ("--batch-size", "1", "--batch-size", "2")):
+                with self.assertRaises(cli.Refusal):
+                    cli.Manager.parse([verb, *tokens], 3)
+        for verb in ("blockers", "list", "status", "--help"):
+            args = [verb, "1"] if verb == "blockers" else [verb]
+            with self.assertRaises(cli.Refusal):
+                cli.Manager.parse([*args, "--batch-size", "64"], 3)
+        for args in (("load", "--batch-size", "0"), ("cancel", "1", "--batch-size"),
+                     ("status", "--batch-size", "64")):
+            self.run_manager(*args, expected=1)
+            self.assertFalse((TEST_ROOT / "run/vpsadminos/livepatches").exists())
+        help_text = self.run_manager("--help").stdout
+        self.assertIn("--batch-size N", help_text)
+        self.assertIn("default 64", help_text)
+
     def test_feature_cli_option_placement_and_refusals(self):
         for arguments in (("load", "--yes", "--yes"), ("status", "--yes"), ("blockers",),
                           ("blockers", "1", "--yes"), ("cancel",), ("cancel", "01"), ("--yes", "load"),
