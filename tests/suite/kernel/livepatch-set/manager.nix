@@ -417,7 +417,6 @@ let
       mkLivepatchModule batch targetBuild;
     runtime = {
       appliedDir = "/run/vpsadminos/livepatches";
-      bootedKernel = "/run/booted-system/kernel";
       date = "${nixpkgs.coreutils}/bin/date";
       disable = nixpkgs.writeShellScript "livepatch-stack-disable" ''
         printf '0\n' > "$1"
@@ -431,7 +430,6 @@ let
       pollAttempts = 180;
       pollInterval = "1";
       rmmod = "${nixpkgs.kmod}/bin/rmmod";
-      runningNotes = "/sys/kernel/notes";
       sysModuleRoot = "/sys/module";
       uname = "${nixpkgs.coreutils}/bin/uname";
     };
@@ -454,9 +452,9 @@ let
     { pkgs }:
     let
       fixtureInputs = pkgs.vpsadminosTestFrameworkInputs or { };
-      switchedSystem =
+      switchedEvaluation =
         selectedLivepatchTest: module:
-        (import ../../../../os {
+        import ../../../../os {
           importedPkgs = pkgs;
           system = pkgs.system;
           extraArgs = fixtureInputs // {
@@ -471,35 +469,50 @@ let
             }
             module
           ];
+        };
+      fullEvaluation = switchedEvaluation livepatchTest {
+        services.live-patches = {
+          enable = true;
+          loadOnBoot = false;
+          loadOnSwitch = false;
+        };
+      };
+      fullSystem = fullEvaluation.config.system.build.toplevel;
+      managerConfigGuard =
+        nixpkgs.runCommand "livepatch-stack-manager-config"
+          {
+            nativeBuildInputs = [ nixpkgs.python3 ];
+          }
+          ''
+            python ${../../../../os/modules/services/livepatches/tests/test_config.py} \
+              ${../../../../os/modules/services/livepatches/live_patches.py} \
+              ${fullEvaluation.config.system.build.livePatchManagerConfig}
+            touch "$out"
+          '';
+      rootOnlySystem =
+        (switchedEvaluation rootOnlyLivepatchTest {
+          services.live-patches = {
+            enable = true;
+            loadOnBoot = false;
+            loadOnSwitch = false;
+          };
         }).config.system.build.toplevel;
-      fullSystem = switchedSystem livepatchTest {
-        services.live-patches = {
-          enable = true;
-          loadOnBoot = false;
-          loadOnSwitch = false;
-        };
-      };
-      rootOnlySystem = switchedSystem rootOnlyLivepatchTest {
-        services.live-patches = {
-          enable = true;
-          loadOnBoot = false;
-          loadOnSwitch = false;
-        };
-      };
-      switchSystem = switchedSystem livepatchTest {
-        services.live-patches = {
-          enable = true;
-          loadOnBoot = false;
-          loadOnSwitch = true;
-        };
-      };
-      switchOffSystem = switchedSystem switchOffLivepatchTest {
-        services.live-patches = {
-          enable = true;
-          loadOnBoot = false;
-          loadOnSwitch = false;
-        };
-      };
+      switchSystem =
+        (switchedEvaluation livepatchTest {
+          services.live-patches = {
+            enable = true;
+            loadOnBoot = false;
+            loadOnSwitch = true;
+          };
+        }).config.system.build.toplevel;
+      switchOffSystem =
+        (switchedEvaluation switchOffLivepatchTest {
+          services.live-patches = {
+            enable = true;
+            loadOnBoot = false;
+            loadOnSwitch = false;
+          };
+        }).config.system.build.toplevel;
       machineConfig =
         policy:
         {
@@ -521,11 +534,13 @@ let
             nixpkgs.kmod
           ];
           system.extraDependencies = [
+            managerConfigGuard
             fullSystem
             rootOnlySystem
             switchOffSystem
             switchSystem
           ];
+          system.systemBuilderArgs.passthru.managerConfigGuard = managerConfigGuard;
           system.vpsadminos.enableUnstable = lib.mkForce false;
         };
     in
@@ -828,5 +843,10 @@ let
 in
 {
   instance = row.rowId;
-  inherit (rendered) config json;
+  inherit (rendered) config;
+  json = rendered.json.overrideAttrs (old: {
+    passthru = (old.passthru or { }) // {
+      managerConfigGuard = rendered.config.machines.machine.toplevel.managerConfigGuard;
+    };
+  });
 }
