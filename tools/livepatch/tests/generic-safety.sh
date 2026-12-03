@@ -710,6 +710,205 @@ outcome = invoke(["start"], "start", control_flow_call)
 if outcome != ("raised", control_flow, "", "") or control_flow_call.calls != [()]:
     raise AssertionError(f"BaseException propagation mismatch: {outcome!r}")
 
+# Exercise the generated classifier and cleanup, including the exit/reap boundary.
+import json
+import os
+import select
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+
+process_state = namespace["process_state"]
+process_stat = namespace["process_stat"]
+process_start_time = namespace["process_start_time"]
+cleanup = namespace["cleanup"]
+start = namespace["start"]
+snapshot_values = namespace["snapshot_values"]
+entry = {"pid": 42, "pgid": 42, "startTime": 100}
+
+
+def stat_text(state="S", pid=42, pgid=42, ticks=100):
+    fields = [state] + ["0"] * 19
+    fields[2], fields[19] = str(pgid), str(ticks)
+    return f"{pid} (worker ) with spaces) " + " ".join(fields)
+
+
+def classify_case(label, expected, stats, command=b"python\0worker\0cpu\0", recorded=entry):
+    with patch.object(Path, "read_text", side_effect=stats), patch.object(
+        Path, "read_bytes", side_effect=[command]
+    ):
+        if isinstance(expected, type) and issubclass(expected, Exception):
+            try:
+                process_state("cpu", recorded)
+            except expected:
+                return
+            raise AssertionError(f"classifier accepted unreadable/malformed input: {label}")
+        actual = process_state("cpu", recorded)
+        if actual != expected:
+            raise AssertionError(f"classifier {label}: {actual} != {expected}")
+
+
+classify_case("live and parenthesized comm", "owned", [stat_text(), stat_text()])
+for terminal in ("Z", "X"):
+    classify_case(f"terminal {terminal}", "exited", [stat_text(terminal)])
+    classify_case(f"exit during cmdline {terminal}", "exited", [stat_text(), stat_text(terminal)], b"")
+    classify_case(f"terminal reused {terminal}", "foreign", [stat_text(terminal, ticks=101)])
+    classify_case(f"terminal wrong group {terminal}", "foreign", [stat_text(terminal, pgid=43)])
+classify_case("wrong pid", "foreign", [stat_text(pid=43)])
+classify_case("wrong start", "foreign", [stat_text(ticks=101)])
+classify_case("wrong group", "foreign", [stat_text(pgid=43)])
+classify_case("nonleader record", "foreign", [stat_text()], recorded=dict(entry, pgid=43))
+classify_case("reused after cmdline", "foreign", [stat_text(), stat_text("Z", ticks=101)], b"")
+classify_case("regrouped after cmdline", "foreign", [stat_text(), stat_text(pgid=43)])
+classify_case("empty live argv", "foreign", [stat_text(), stat_text()], b"")
+classify_case("wrong live dimension", "foreign", [stat_text(), stat_text()], b"worker\0cpu-other\0")
+classify_case("missing live worker token", "foreign", [stat_text(), stat_text()], b"python\0cpu\0")
+classify_case("missing first stat", "gone", [FileNotFoundError()])
+classify_case("missing second stat", "gone", [stat_text(), FileNotFoundError()])
+classify_case("missing cmdline", "gone", [stat_text()], ProcessLookupError())
+classify_case("stat permission", PermissionError, [PermissionError()])
+classify_case("second stat permission", PermissionError, [stat_text(), PermissionError()])
+classify_case("cmdline permission", PermissionError, [stat_text()], PermissionError())
+classify_case("short stat", RuntimeError, ["42 (worker) S 1 42"])
+classify_case("missing comm boundary", ValueError, ["42 malformed"])
+classify_case("invalid start ticks", ValueError, [stat_text(ticks="invalid")])
+
+# One real owned child, no signals and no real workload/cgroup operations.
+child = subprocess.Popen(
+    [sys.executable, "-c", 'import sys; print("ready", flush=True); sys.stdin.buffer.read(1)', "worker", "cpu"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+try:
+    if not select.select([child.stdout], [], [], 2)[0] or child.stdout.readline() != b"ready\n":
+        raise AssertionError("owned classifier test child did not become ready")
+    live = {"pid": child.pid, "pgid": os.getpgid(child.pid), "startTime": process_start_time(child.pid)}
+    assert live["pid"] == live["pgid"]
+    assert process_state("cpu", live) == "owned"
+    child.stdin.close()  # EOF requests only this test child's natural exit.
+    deadline = time.monotonic() + 2
+    while process_stat(child.pid)["state"] != "Z":
+        if time.monotonic() >= deadline:
+            raise AssertionError("owned test child did not exit naturally")
+        time.sleep(0.001)
+    observed = process_stat(child.pid)
+    assert observed["pid"] == live["pid"] and observed["pgid"] == live["pgid"]
+    assert observed["startTime"] == live["startTime"]
+    assert Path(f"/proc/{child.pid}/cmdline").read_bytes() == b""
+    assert process_state("cpu", live) == "exited"
+finally:
+    if not child.stdin.closed:
+        child.stdin.close()
+    status = child.wait(timeout=3)
+    child.stdout.close()
+    stderr = child.stderr.read()
+    child.stderr.close()
+assert status == 0 and stderr == b""
+assert process_state("cpu", live) == "gone"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def workload_paths(root):
+    parents = [root / name for name in ("run", "tmp", "cgroup")]
+    for parent in parents:
+        parent.mkdir()
+    (parents[2] / "cgroup.controllers").write_text("cpu\n")
+    return dict(zip(("STATE", "TREE", "CGROUP"), (parent / "workload" for parent in parents)))
+
+
+for scenario in ("exited then gone", "exited deadline", "foreign", "late foreign", "owned fallback"):
+    with tempfile.TemporaryDirectory() as directory:
+        paths = workload_paths(Path(directory))
+        clock, signaled = Clock(), set()
+        records = {dimension: dict(entry, pid=42+i, pgid=42+i) for i, dimension in enumerate(namespace["DIMENSIONS"])}
+        def observe_worker(_dimension, identity):
+            assert paths["STATE"].exists() and paths["TREE"].exists() and paths["CGROUP"].exists()
+            if scenario == "exited then gone":
+                return "exited" if clock.now == 0 else "gone"
+            if scenario == "exited deadline":
+                return "exited"
+            if scenario == "foreign" or (scenario == "late foreign" and clock.now >= 20):
+                return "foreign"
+            return "gone" if identity["pgid"] in signaled else "owned"
+        def record_signal(pgid, sig):
+            assert sig == namespace["signal"].SIGTERM
+            signaled.add(pgid)
+        signal_mock = Mock(side_effect=record_signal)
+        with patch.dict(namespace, paths | {"time": clock, "process_state": observe_worker}), patch.object(namespace["os"], "killpg", signal_mock):
+            namespace["create_start_paths"]()
+            (paths["STATE"] / "owner.json").write_text(json.dumps({"schemaVersion": 1, "token": "test"}))
+            (paths["STATE"] / "pids.json").write_text(json.dumps(records))
+            output = io.StringIO()
+            if scenario in ("exited deadline", "foreign", "late foreign"):
+                try:
+                    with contextlib.redirect_stdout(output):
+                        cleanup()
+                except RuntimeError as error:
+                    expected = {"exited deadline": "owned workers did not terminate", "foreign": "worker identity changed during cleanup"}
+                    if scenario == "late foreign":
+                        assert str(error).startswith("refusing foreign process during cleanup:")
+                    else:
+                        assert str(error) == expected[scenario]
+                else:
+                    raise AssertionError(f"cleanup accepted {scenario}")
+                assert output.getvalue() == ""
+                assert all(path.exists() for path in paths.values())
+                assert (paths["STATE"] / "stop").exists()
+                signal_mock.assert_not_called()
+                if scenario == "exited deadline":
+                    assert 25 <= clock.now < 25.1
+            else:
+                with contextlib.redirect_stdout(output):
+                    cleanup()
+                assert json.loads(output.getvalue()) == {"cleanupComplete": True}
+                assert all(not path.exists() for path in paths.values())
+                if scenario == "exited then gone":
+                    assert clock.sleeps == [0.05]
+                    signal_mock.assert_not_called()
+                else:
+                    assert 20 <= clock.now < 20.1
+                    assert signal_mock.call_args_list == [call(identity["pgid"], namespace["signal"].SIGTERM) for identity in records.values()]
+            assert all(seconds == 0.05 for seconds in clock.sleeps)
+
+# Nonlive workers remain ineligible at actual startup/readiness and snapshot.
+with tempfile.TemporaryDirectory() as directory:
+    paths = workload_paths(Path(directory))
+    clock, partial_cleanup = Clock(), Mock()
+    pids = iter(range(42, 48))
+    fake_subprocess = SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=lambda *args, **kwargs: SimpleNamespace(pid=next(pids)))
+    with patch.dict(namespace, paths | {"time": clock, "subprocess": fake_subprocess,
+            "process_start_time": lambda pid: 100, "process_state": lambda *args: "exited", "cleanup": partial_cleanup}), patch.object(os, "getpgid", side_effect=lambda pid: pid):
+        try:
+            start()
+        except RuntimeError as error:
+            assert str(error).startswith("worker exited before readiness:")
+        else:
+            raise AssertionError("startup admitted exited worker")
+        partial_cleanup.assert_called_once_with(allow_partial=True)
+        for dimension in namespace["DIMENSIONS"]:
+            (paths["STATE"] / "counters" / dimension).write_text("1\n")
+        try:
+            snapshot_values()
+        except RuntimeError as error:
+            assert str(error).startswith("worker is not alive and owned:")
+        else:
+            raise AssertionError("snapshot admitted exited worker")
+print("generic workload identity and terminal cleanup matrix passed")
+
 print("generic workload CLI exit matrix passed")
 PYTHON
 
