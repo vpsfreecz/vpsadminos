@@ -120,6 +120,14 @@ let
     pkgs.writeScriptBin "build-vpsadminos-repository-${repoName}" ''
       #!${pkgs.bash}/bin/bash
 
+      mkdir -p "${stateDir repoName}" || exit $?
+      # Keep the lock inode stable and let children inherit the descriptor.
+      exec 9>"${stateDir repoName}/build.lock" || exit $?
+      if ! ${pkgs.util-linux}/bin/flock -n 9; then
+        echo "Cannot lock image repository builder ${repoName}; another build may be running." >&2
+        exit 1
+      fi
+
       mkdir -p ${repoCfg.cacheDirectory} \
                ${repoCfg.logDirectory} \
                ${repoCfg.repositoryDirectory}
@@ -128,7 +136,12 @@ let
       buildRc=$?
 
       ${repoCfg.postRunCommands}
-      exit $buildRc
+      postRunRc=$?
+
+      if [ "$buildRc" -ne 0 ]; then
+        exit "$buildRc"
+      fi
+      exit "$postRunRc"
     '';
 
   buildService =

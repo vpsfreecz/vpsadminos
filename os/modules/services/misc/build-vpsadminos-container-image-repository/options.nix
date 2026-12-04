@@ -158,8 +158,11 @@ let
           type = types.lines;
           default = "";
           description = ''
-            Bash commands run after the build VM has exited. It is also run
-            when the built has failed.
+            Bash commands run after the build VM exits, even if the build fails.
+            The build command exit status is available in <literal>buildRc</literal>.
+            If the build fails, the wrapper returns that status. Otherwise, it
+            returns the status of the last post-run command, or success if this
+            option is empty.
           '';
         };
       };
