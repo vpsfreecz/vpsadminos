@@ -5,8 +5,9 @@ This document describes how to move vpsAdminOS between NixOS/nixpkgs releases.
 The main rule is to keep the port reviewable. Compatibility changes, release
 version changes, and generated gem metadata belong in separate commits.
 
-vpsAdminOS supports only the current stable NixOS/nixpkgs release. A port
-replaces support for the previous release. Use the current release's APIs
+The main development branch of vpsAdminOS supports only the current stable
+NixOS/nixpkgs release. A port replaces support for the previous release on
+that branch. Use the current release's APIs
 directly and remove version checks, option probes and fallback implementations
 that exist only to support older releases.
 
@@ -19,15 +20,22 @@ kernel and runtime ABI contracts.
 1. Read the target NixOS and nixpkgs release notes, and the release announcement if
    available. Follow linked migration guidance that applies to the packages and
    services used by the port.
-2. Create a feature branch and worktree.
-3. Confirm the current base branch and recent generated gem commit.
-4. Enter the development shell before running repository tools:
+2. Confirm the current base branch and recent generated gem commit.
+3. Before changing nixpkgs or applying porting changes, create and publish a
+   branch named `vpsadminos-<outgoing-release>` from the last commit of the
+   original release on the base branch. For example, when porting from 26.05
+   to 26.11, preserve the 26.05 tip as `vpsadminos-26.05`. Use this branch for
+   fixes and changes that need to be backported to the older release. If the
+   branch already exists, preserve its history instead of recreating or
+   resetting it.
+4. Create a feature branch and worktree.
+5. Enter the development shell before running repository tools:
 
 ```shell
 nix develop
 ```
 
-5. Install or sign hooks before committing:
+6. Install or sign hooks before committing:
 
 ```shell
 overcommit --sign
@@ -75,6 +83,28 @@ Use evaluation failures to update:
 
 Prefer source-level package fixes over weakening compiler or linker checks
 globally.
+
+## Preserve the Deployed Kernel and Livepatch Chain
+
+The deployed `staging` build is the compatibility baseline for a userspace
+port. Keep its immutable kernel construction, public livepatch producers and
+module identities. Future fixes extend that target's existing contiguous
+release chain. Do not introduce a build revision merely to preserve a feature
+branch; a genuinely different kernel construction needs independent
+qualification.
+
+Verify the actual rolling path before rollout: boot matching staging userspace
+and its kernel, load the existing stack, then switch to the port with
+`services.live-patches.loadOnSwitch = false`. Confirm that the boot and loaded
+modules are unchanged and recognized by the new manager. Explicitly load the
+next patch, check convergence and workload health, then reverse only that patch
+and verify the predecessor stack. Keep the generation that manages the loaded
+stack for recovery. Do not force admission or unload an older patch below an
+active successor. A fresh candidate boot does not prove this transition.
+
+Use the [older-boot qualification procedure](docs/os/livepatches/process.md#verify-an-older-boot-with-newer-userspace).
+Historical boot contracts remain separate and require their declared inputs;
+one tested boot does not establish compatibility with every older build.
 
 ## Container Templates
 

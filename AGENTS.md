@@ -47,6 +47,20 @@
   full commit/hash pin. Numbered livepatch releases use `manage-livepatch` and
   its release process.
 
+## Userspace Ports and Running Kernels
+
+- Treat the deployed `staging` kernel construction and public livepatch chain as
+  the compatibility baseline for a userspace port. Preserve their kernel,
+  producer and module identities; do not freeze a feature branch as a separate
+  kernel lineage. A new build revision is for a genuinely different immutable
+  kernel construction and needs its own qualification.
+- Verify the rolling path on that staging boot: retain its loaded stack, switch
+  userspace with automatic loading disabled, load the next contiguous patch
+  through the production manager, then reverse only that patch and check the
+  predecessor stack. A fresh boot into the candidate is not this proof. Follow
+  [the older-boot procedure](docs/os/livepatches/process.md#verify-an-older-boot-with-newer-userspace)
+  and keep the original generation available for recovery.
+
 ## Testing Guidelines
 - Before adding or changing a numbered kernel livepatch, read the
   [canonical release process](docs/os/livepatches/process.md), start target
