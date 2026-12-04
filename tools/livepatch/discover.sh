@@ -232,7 +232,9 @@ if [[ -n "$changed_paths" ]]; then
   version_pattern='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
   while IFS= read -r -d "$path_delimiter" path || [[ -n "$path" ]]; do
     [[ -n "$path" ]] || continue
-    if [[ "$path" == os/livepatches/batches/default.nix ]]; then
+    if [[ "$path" == nix/flake/containers.nix ]]; then
+      echo "livepatch discovery: guest-only container exports changed" >&2
+    elif [[ "$path" == os/livepatches/batches/default.nix ]]; then
       shared=true
     elif [[ "$path" =~ ^os/livepatches/batches/($version_pattern)/([1-9][0-9]*)/(.+)$ ]]; then
       kernel_version=${BASH_REMATCH[1]}

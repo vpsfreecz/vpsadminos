@@ -305,7 +305,7 @@ extract_step() {
 grep -Fq '          EVENT_DELETED: ${{ github.event.deleted }}' "$workflow"
 extract_step 'Resolve the affected push range' "$work/range-step"
 extract_step 'Discover one canonical plan and its affected view' "$work/plan-step"
-mkdir -p "$work/repo/tools/livepatch" "$work/repo/os/packages/linux/catalog" \
+mkdir -p "$work/repo/tools/livepatch" "$work/repo/nix/flake" "$work/repo/os/packages/linux/catalog" \
   "$work/repo/os/livepatches/batches/6.12.113/"{1,2} \
   "$work/repo/os/livepatches/batches/6.12.114/1" "$work/fake-bin"
 { printf '#!%s\n' "$bash_path"; tail -n +2 "$discover"; } >"$work/repo/tools/livepatch/discover.sh"
@@ -319,7 +319,8 @@ cat >"$work/repo/os/packages/linux/available-kernels.nix" <<'EOF'
 EOF
 for file in os/packages/linux/catalog/{6.12.113,6.12.114}.nix \
   os/livepatches/batches/6.12.113/{1,2}/default.nix \
-  os/livepatches/batches/6.12.114/1/default.nix os/packages/linux/default.nix README.md; do
+  os/livepatches/batches/6.12.114/1/default.nix os/packages/linux/default.nix \
+  nix/flake/containers.nix README.md; do
   printf 'fixture\n' >"$work/repo/$file"
 done
 printf '#!%s\n' "$bash_path" >"$work/fake-bin/nix"
@@ -423,6 +424,22 @@ for path in os/packages/linux/default.nix os/packages/zfs/new-dependency.nix \
   commit_fixture
   run_workflow "$name-mixed" "$initial" 2 1
 done
+# Only the isolated guest implementation is exempt; shared files stay shared.
+start_case
+printf changed >>nix/flake/containers.nix
+commit_fixture
+run_workflow guest-implementation "$initial" 0 0
+printf changed >>os/packages/linux/catalog/6.12.113.nix
+commit_fixture
+run_workflow guest-specific "$initial" 1 1
+for shared_path in flake.nix flake.lock nix/flake/outputs.nix nix/flake/packages.nix; do
+  start_case
+  printf changed >>nix/flake/containers.nix
+  printf changed >>"$shared_path"
+  commit_fixture
+  run_workflow "guest-mixed-${shared_path//\//-}" "$initial" 2 0
+done
+
 # A newline in a path cannot hide the old shared path during a move.
 start_case
 git mv os/packages/linux/default.nix $'moved\nshared.nix'

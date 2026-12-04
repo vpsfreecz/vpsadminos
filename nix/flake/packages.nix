@@ -1,23 +1,14 @@
 {
   ciKernelOutputName,
-  containerStableNixpkgsNode,
+  containerTemplates,
   forAllSystems,
-  flakeLock,
-  impermanence,
-  impermanenceNode,
   kernelCacheToplevelModule,
   kernelVersions,
   livepatchCiTools,
   mkLivepatchContext,
   nixpkgs,
-  nixpkgsContainerStable,
-  nixpkgsUnstable,
   osOverlays,
   root,
-  stableNixpkgsNode,
-  testFramework,
-  unstableNixpkgsNode,
-  vpsadminosGithubRev,
   vpsadminosSystem,
 }:
 {
@@ -72,57 +63,11 @@
         ];
       };
 
-      mkNixosTemplate =
-        {
-          module,
-          nixpkgsInput,
-          nixpkgsNode,
-        }:
-        nixpkgsInput.lib.nixosSystem {
-          inherit system;
-          pkgs = nixpkgsInput.legacyPackages.${system};
-          modules = [ module ];
-          specialArgs = {
-            inherit
-              impermanenceNode
-              flakeLock
-              impermanence
-              nixpkgsNode
-              vpsadminosGithubRev
-              ;
-          };
-        };
-
-      templateStableSystem = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/stable/minimal.nix");
-        nixpkgsInput = nixpkgs;
-        nixpkgsNode = stableNixpkgsNode;
-      };
-      templateStableImpermanenceSystem = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/stable/impermanence.nix");
-        nixpkgsInput = nixpkgs;
-        nixpkgsNode = stableNixpkgsNode;
-      };
-      template2611System = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/stable/minimal.nix");
-        nixpkgsInput = nixpkgsContainerStable;
-        nixpkgsNode = containerStableNixpkgsNode;
-      };
-      template2611ImpermanenceSystem = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/stable/impermanence.nix");
-        nixpkgsInput = nixpkgsContainerStable;
-        nixpkgsNode = containerStableNixpkgsNode;
-      };
-      templateUnstableSystem = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/unstable/minimal.nix");
-        nixpkgsInput = nixpkgsUnstable;
-        nixpkgsNode = unstableNixpkgsNode;
-      };
-      templateUnstableImpermanenceSystem = mkNixosTemplate {
-        module = (root + "/os/lib/nixos-container/unstable/impermanence.nix");
-        nixpkgsInput = nixpkgsUnstable;
-        nixpkgsNode = unstableNixpkgsNode;
-      };
+      templates = containerTemplates system;
+      templatePackages = nixpkgs.lib.mapAttrs' (name: value: {
+        name = "template-${name}";
+        inherit value;
+      }) templates;
     in
     (
       {
@@ -136,22 +81,14 @@
         os-rebuild = qemuSystem.config.system.build.os-rebuild;
         iso = isoSystem.config.system.build.isoImage;
         iso-local = isoLocalSystem.config.system.build.runvm;
-        template = templateStableSystem.config.system.build.tarball;
-        template-stable = templateStableSystem.config.system.build.tarball;
-        template-26_11 = template2611System.config.system.build.tarball;
-        template-impermanence-26_11 =
-          template2611ImpermanenceSystem.config.system.build.impermanenceTarball;
-        template-unstable = templateUnstableSystem.config.system.build.tarball;
-        template-impermanence = templateStableImpermanenceSystem.config.system.build.impermanenceTarball;
-        template-impermanence-stable =
-          templateStableImpermanenceSystem.config.system.build.impermanenceTarball;
-        template-impermanence-unstable =
-          templateUnstableImpermanenceSystem.config.system.build.impermanenceTarball;
+        template = templates.stable;
+        template-impermanence = templates.impermanence-stable;
         ctptywrapper = pkgsWithOverlays.ctptywrapper;
         test-runner = import (root + "/test-runner/nix/package.nix") {
           pkgs = pkgsWithOverlays;
         };
       }
+      // templatePackages
       // ciKernelToplevelPackages
       // (mkLivepatchContext system).packages
     )

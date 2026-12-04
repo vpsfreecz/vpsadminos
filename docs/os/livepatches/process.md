@@ -456,6 +456,19 @@ A change confined to the literal stable and/or unstable selector values also
 selects none; discovery compares both Git sources and preserves all other
 content when proving that exemption.
 
+Changes confined to `nix/flake/containers.nix` select no livepatch qualification
+sets. That file supplies guest module exports and template packages. Shared
+bindings expose them under the fixed `container_` and `template-` names and the
+existing generic template aliases. Guest checks and image tests keep their normal
+selection.
+
+Every change to `flake.nix`, `flake.lock` or shared flake bindings selects the
+full retained campaign, including guest-only input additions and updates.
+Discovery makes no exceptions based on the contents of these files.
+
+Selection does not transfer previous qualification receipts. Selected and manual
+campaigns still bind the entire current lock hash and source revision.
+
 Shared kernel, ZFS, livepatch, builder and test inputs select the full retained
 qualification campaign. This takes precedence when a push also changes specific
 targets, while extra ordinary-test rows remain limited to those specific

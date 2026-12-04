@@ -16,11 +16,6 @@ let
     kernelVersion:
     "ci-toplevel-kernel-" + nixpkgs.lib.replaceStrings [ "." "-" ] [ "_" "_" ] kernelVersion;
   impermanence = inputs.impermanence;
-  flakeLock = builtins.fromJSON (builtins.readFile (root + "/flake.lock"));
-  stableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgs};
-  containerStableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsContainerStable};
-  unstableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsUnstable};
-  impermanenceNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.impermanence};
   osOverlays = import (root + "/os/overlays") {
     inherit (inputs) netlinkrb ruby-lxc;
   };
@@ -56,36 +51,25 @@ let
   nixpkgsRevisionFor =
     pkgs: if toString pkgs.path == toString nixpkgs.outPath then nixpkgsRevision else null;
   sourceVersionModule = import (root + "/os/lib/source-version.nix") { source = self; };
-  containerStableModule = import (root + "/os/lib/nixos-container/stable/vpsadminos.nix");
-  containerReleaseModules = {
-    "22.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-22.11.nix");
-    "23.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-23.05.nix");
-    "23.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-23.11.nix");
-    "24.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-24.05.nix");
-    "24.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-24.11.nix");
-    "25.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-25.05.nix");
-    "25.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-25.11.nix");
-    "26.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-26.05.nix");
-    "26.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-26.11.nix");
+  containerOutputs = import (root + "/nix/flake/containers.nix") {
+    inherit
+      inputs
+      nixpkgs
+      nixpkgsUnstable
+      root
+      vpsadminosGithubRev
+      ;
   };
+  inherit (containerOutputs)
+    containerStableModule
+    containerReleaseModules
+    containerStableSelector
+    containerUnstableModule
+    ;
   containerReleaseAliases = nixpkgs.lib.mapAttrs' (release: module: {
     name = "container_${nixpkgs.lib.replaceStrings [ "." ] [ "_" ] release}";
     value = module;
   }) containerReleaseModules;
-  containerStableSelector =
-    { lib, ... }:
-    {
-      # Imports must use the guest evaluator's lib, before config is available.
-      imports = [
-        (containerReleaseModules.${lib.trivial.release} or (throw (
-          "vpsAdminOS: unsupported stable NixOS release '${lib.trivial.release}'. "
-          + "Known stable releases: ${nixpkgs.lib.concatStringsSep ", " (builtins.attrNames containerReleaseModules)}. "
-          + "Update the vpsadminos input, or explicitly select nixosModules.containerUnstable when using unstable."
-        ))
-        )
-      ];
-    };
-  containerUnstableModule = import (root + "/os/lib/nixos-container/unstable/vpsadminos.nix");
   testFramework =
     let
       framework = rec {
@@ -359,26 +343,17 @@ let
   packagesOutputs = import (root + "/nix/flake/packages.nix") {
     inherit
       ciKernelOutputName
-      containerStableNixpkgsNode
       forAllSystems
-      flakeLock
-      impermanence
-      impermanenceNode
       kernelCacheToplevelModule
       kernelVersions
       livepatchCiTools
       mkLivepatchContext
       nixpkgs
-      nixpkgsUnstable
       osOverlays
       root
-      stableNixpkgsNode
-      testFramework
-      unstableNixpkgsNode
-      vpsadminosGithubRev
       vpsadminosSystem
       ;
-    nixpkgsContainerStable = inputs.nixpkgsContainerStable;
+    containerTemplates = containerOutputs.templates;
   };
   devShellOutputs = import (root + "/nix/flake/dev-shells.nix") {
     inherit
