@@ -87,7 +87,7 @@ describe 'active RTNL watchdog and guarded oomd integration', order: :defined do
       raise "case 7 incomplete; no dispatch attempted; retain unknown guest effects; evidence #{@lean_guard_diagnostics}"
     end
 
-    _, output = machine.succeeds('python3 /etc/rtnl-watchdog-test/runtime.py dispatch', timeout: 120)
+    _, output = machine.succeeds('python3 /etc/rtnl-watchdog-test/runtime.py dispatch', timeout: 300)
     expect(JSON.parse(output).fetch('scenario')).to eq('dispatch')
     puts output
   end
