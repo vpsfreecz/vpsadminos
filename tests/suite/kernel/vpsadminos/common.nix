@@ -67,15 +67,24 @@ let
     cat ${pkgs.sysinfo-to-json}/bin/sysinfo-to-json >> $out
   '';
 
-  compatSysinfo = pkgs.pkgsi686Linux.pkgsStatic.stdenv.mkDerivation {
+  # The native Go compiler emits a static i386 probe without a musl cross compiler.
+  compatSysinfo = pkgs.stdenvNoCC.mkDerivation {
     pname = "sysinfo-compat-to-json";
     version = "1";
     dontUnpack = true;
     strictDeps = true;
 
+    nativeBuildInputs = [ pkgs.go ];
+    CGO_ENABLED = "0";
+    GOOS = "linux";
+    GOARCH = "386";
+    GO111MODULE = "off";
+    GOTOOLCHAIN = "local";
+
     buildPhase = ''
-      $CC -std=c11 -O2 -Wall -Wextra -Werror -static \
-        ${./sysinfo-compat-to-json.c} -o sysinfo-compat-to-json
+      export GOCACHE="$TMPDIR/go-cache"
+      go build -p "$NIX_BUILD_CORES" -trimpath -ldflags=-linkmode=internal \
+        -o sysinfo-compat-to-json ${./sysinfo-compat-to-json.go}
     '';
 
     installPhase = ''
