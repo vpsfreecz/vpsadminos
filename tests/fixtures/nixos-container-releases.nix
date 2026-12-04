@@ -28,5 +28,6 @@ in
     narHash = "sha256-twXPFqFsrrY5r28Zh7Homgcp2gUMBgQ6WDS98Q/3xFI=";
   };
   "26.05" = vpsadminos.inputs.nixpkgs;
+  "26.11" = vpsadminos.inputs.nixpkgsContainerStable;
   unstable = vpsadminos.inputs.nixpkgsUnstable;
 }

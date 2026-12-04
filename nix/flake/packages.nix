@@ -1,15 +1,16 @@
 {
   ciKernelOutputName,
+  containerStableNixpkgsNode,
   forAllSystems,
-  homeManagerNode,
+  flakeLock,
   impermanence,
-  impermanenceNixpkgsNode,
   impermanenceNode,
   kernelCacheToplevelModule,
   kernelVersions,
   livepatchCiTools,
   mkLivepatchContext,
   nixpkgs,
+  nixpkgsContainerStable,
   nixpkgsUnstable,
   osOverlays,
   root,
@@ -84,12 +85,9 @@
           specialArgs = {
             inherit
               impermanenceNode
-              impermanenceNixpkgsNode
-              homeManagerNode
+              flakeLock
               impermanence
               nixpkgsNode
-              stableNixpkgsNode
-              unstableNixpkgsNode
               vpsadminosGithubRev
               ;
           };
@@ -104,6 +102,16 @@
         module = (root + "/os/lib/nixos-container/stable/impermanence.nix");
         nixpkgsInput = nixpkgs;
         nixpkgsNode = stableNixpkgsNode;
+      };
+      template2611System = mkNixosTemplate {
+        module = (root + "/os/lib/nixos-container/stable/minimal.nix");
+        nixpkgsInput = nixpkgsContainerStable;
+        nixpkgsNode = containerStableNixpkgsNode;
+      };
+      template2611ImpermanenceSystem = mkNixosTemplate {
+        module = (root + "/os/lib/nixos-container/stable/impermanence.nix");
+        nixpkgsInput = nixpkgsContainerStable;
+        nixpkgsNode = containerStableNixpkgsNode;
       };
       templateUnstableSystem = mkNixosTemplate {
         module = (root + "/os/lib/nixos-container/unstable/minimal.nix");
@@ -130,6 +138,9 @@
         iso-local = isoLocalSystem.config.system.build.runvm;
         template = templateStableSystem.config.system.build.tarball;
         template-stable = templateStableSystem.config.system.build.tarball;
+        template-26_11 = template2611System.config.system.build.tarball;
+        template-impermanence-26_11 =
+          template2611ImpermanenceSystem.config.system.build.impermanenceTarball;
         template-unstable = templateUnstableSystem.config.system.build.tarball;
         template-impermanence = templateStableImpermanenceSystem.config.system.build.impermanenceTarball;
         template-impermanence-stable =

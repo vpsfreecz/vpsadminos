@@ -1,7 +1,18 @@
+function nixos-template-channel {
+	case "$1" in
+		nixos-26.11) printf '%s\n' 26_11 ;;
+		nixos-unstable) printf '%s\n' unstable ;;
+		*) printf '%s\n' stable ;;
+	esac
+}
+
 function build-nixos {
 	local vpsadminos=
 	local vpsadminos_rev=
 	local nix_config=
+	local template_channel=
+
+	template_channel="$(nixos-template-channel "$CHANNEL")"
 
 	[ -n "${OSCTL_IMAGE_VPSADMINOS_DIR-}" ] \
 		|| fail "path to vpsadminos sources not provided"
@@ -35,12 +46,6 @@ function build-nixos {
 			result_dir=template
 	esac
 
-	if [ "$CHANNEL" == "nixos-unstable" ] ; then
-		TEMPLATE_CHANNEL=unstable
-	else
-		TEMPLATE_CHANNEL=stable
-	fi
-
 	if [ -n "${NIX_CONFIG-}" ] ; then
 		nix_config="$NIX_CONFIG
 experimental-features = nix-command flakes"
@@ -49,7 +54,7 @@ experimental-features = nix-command flakes"
 	fi
 
 	NIX_CONFIG="$nix_config" \
-		$build_command TEMPLATE_CHANNEL=$TEMPLATE_CHANNEL || fail "failed to build the template"
+		$build_command TEMPLATE_CHANNEL="$template_channel" || fail "failed to build the template"
 
 	tar -xzf result/$result_dir/tarball/*.tar.gz -C "$INSTALL"
 	mv "$INSTALL/nix-path-registration" "$INSTALL/nix/nix-path-registration"

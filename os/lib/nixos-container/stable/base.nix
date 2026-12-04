@@ -7,7 +7,8 @@
 {
   imports = [
     "${modulesPath}/virtualisation/container-config.nix"
-    ./vpsadminos.nix
+    # Build with the same release module selected by the generated guest flake.
+    (./. + "/vpsadminos-${lib.trivial.release}.nix")
   ];
 
   environment.systemPackages = with pkgs; [ vim ];

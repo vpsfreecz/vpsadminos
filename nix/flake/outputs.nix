@@ -18,10 +18,9 @@ let
   impermanence = inputs.impermanence;
   flakeLock = builtins.fromJSON (builtins.readFile (root + "/flake.lock"));
   stableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgs};
+  containerStableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsContainerStable};
   unstableNixpkgsNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.nixpkgsUnstable};
   impermanenceNode = flakeLock.nodes.${flakeLock.nodes.root.inputs.impermanence};
-  impermanenceNixpkgsNode = flakeLock.nodes.${impermanenceNode.inputs.nixpkgs};
-  homeManagerNode = flakeLock.nodes.${impermanenceNode.inputs."home-manager"};
   osOverlays = import (root + "/os/overlays") {
     inherit (inputs) netlinkrb ruby-lxc;
   };
@@ -67,6 +66,7 @@ let
     "25.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-25.05.nix");
     "25.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-25.11.nix");
     "26.05" = import (root + "/os/lib/nixos-container/stable/vpsadminos-26.05.nix");
+    "26.11" = import (root + "/os/lib/nixos-container/stable/vpsadminos-26.11.nix");
   };
   containerReleaseAliases = nixpkgs.lib.mapAttrs' (release: module: {
     name = "container_${nixpkgs.lib.replaceStrings [ "." ] [ "_" ] release}";
@@ -359,10 +359,10 @@ let
   packagesOutputs = import (root + "/nix/flake/packages.nix") {
     inherit
       ciKernelOutputName
+      containerStableNixpkgsNode
       forAllSystems
-      homeManagerNode
+      flakeLock
       impermanence
-      impermanenceNixpkgsNode
       impermanenceNode
       kernelCacheToplevelModule
       kernelVersions
@@ -378,6 +378,7 @@ let
       vpsadminosGithubRev
       vpsadminosSystem
       ;
+    nixpkgsContainerStable = inputs.nixpkgsContainerStable;
   };
   devShellOutputs = import (root + "/nix/flake/dev-shells.nix") {
     inherit

@@ -11,7 +11,7 @@ Use `vpsadminos.nixosModules.containerStable` in the guest's module list:
 ```nix
 {
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     vpsadminos.url = "github:vpsfreecz/vpsadminos";
   };
 
@@ -36,12 +36,12 @@ does not require changing stateVersion. The vpsAdminOS flake's own nixpkgs input
 also does not determine which guest module is selected.
 
 The release map contains `22.11`, `23.05`, `23.11`, `24.05`,
-`24.11`, `25.05`, `25.11` and `26.05`. These modules remain available for
+`24.11`, `25.05`, `25.11`, `26.05` and `26.11`. These modules remain available for
 compatibility; their availability does not imply upstream security support.
 You can select a release explicitly with a literal key:
 
 ```nix
-vpsadminos.nixosModules.containers."26.05"
+vpsadminos.nixosModules.containers."26.11"
 ```
 
 Or use the guest nixpkgs input's release without converting dots to underscores:
@@ -72,7 +72,7 @@ reliably identify unstable.
 Existing underscore exports such as `nixosModules.container_24_11` continue to
 import the named release module. The legacy exports
 `nixosConfigurations.container` and `nixosConfigurations.containerStable` keep
-using the raw latest-stable module, independently of the guest release.
+using the unversioned stable module, independently of the guest release.
 `nixosConfigurations.containerUnstable` remains the explicit unstable module.
 These legacy values are modules, rather than evaluated NixOS systems.
 
@@ -81,6 +81,23 @@ templates generate `nixosModules.containerUnstable`. The ordinary and
 impermanence variants use the same choice. First boot copies configuration files
 only when they are absent, so an image update does not rewrite an existing
 guest configuration.
+
+The numbered `template-26_11` and `template-impermanence-26_11` outputs build
+NixOS 26.11 from the separate `nixpkgsContainerStable` input (`nixos-26.11`).
+The generic `template` and `template-stable` outputs select 26.05, as do
+`template-impermanence` and `template-impermanence-stable`. Unstable templates
+use their own input. The vpsAdminOS host uses a separate nixpkgs input;
+selecting a 26.11 guest template does not upgrade the host.
+
+Generated guest lockfiles record the selected guest nixpkgs separately from the
+complete vpsAdminOS input graph, including non-flake inputs and `follows` paths.
+Keep the generated lockfile to reproduce that combination. Existing guests
+retain their configuration, lockfile and stateVersion.
+
+The image scripts provide `nixos-26.11` and `nixos-26.11-impermanence` recipes.
+Their repository entries have no `latest` or `stable` tags. Existing image
+entries and tags remain in use. Image publication and tag promotion are
+separate operations.
 
 The grouped exports and release-aware selectors require a vpsAdminOS revision
 that provides this interface. Earlier revisions accept `containerStable` but
@@ -94,11 +111,11 @@ matching the guest's release, for example:
 
 ```sh
 curl -o /etc/nixos/vpsadminos.nix \
-  https://raw.githubusercontent.com/vpsfreecz/vpsadminos/staging/os/lib/nixos-container/stable/vpsadminos-26.05.nix
+  https://raw.githubusercontent.com/vpsfreecz/vpsadminos/staging/os/lib/nixos-container/stable/vpsadminos-26.11.nix
 ```
 
 Import `./vpsadminos.nix` from the guest configuration. The raw versioned files,
-`stable/vpsadminos.nix` (latest stable), and `unstable/vpsadminos.nix` are each
+`stable/vpsadminos.nix` (unversioned stable), and `unstable/vpsadminos.nix` are each
 self-contained; no companion files are required. A downloaded file cannot
 automatically select another release. The root
 `os/lib/nixos-container/vpsadminos.nix` is a guard and is not the download target.
@@ -120,8 +137,8 @@ NixOS release upgrade retains that release's normal rollback constraints.
 
 ## Persistent allocation state
 
-The 25.11, 26.05, latest stable and unstable compatibility modules establish
-early mounts covering `/var/lib/nixos` or `/var/log` before legacy user
+The 25.11, 26.05, 26.11, unversioned stable and unstable compatibility modules
+establish early mounts covering `/var/lib/nixos` or `/var/log` before legacy user
 allocation. This includes persistence of `/var` or `/var/lib` and mounts
 declared through `fileSystems`, as well as impermanence directory binds. The
 effective `boot.specialFileSystems` declarations determine which mounts run.
