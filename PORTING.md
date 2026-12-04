@@ -5,8 +5,9 @@ This document describes how to move vpsAdminOS between NixOS/nixpkgs releases.
 The main rule is to keep the port reviewable. Compatibility changes, release
 version changes, and generated gem metadata belong in separate commits.
 
-vpsAdminOS supports only the current stable NixOS/nixpkgs release. A port
-replaces support for the previous release. Use the current release's APIs
+The main development branch of vpsAdminOS supports only the current stable
+NixOS/nixpkgs release. A port replaces support for the previous release on
+that branch. Use the current release's APIs
 directly and remove version checks, option probes and fallback implementations
 that exist only to support older releases.
 
@@ -19,15 +20,22 @@ kernel and runtime ABI contracts.
 1. Read the target NixOS and nixpkgs release notes, and the release announcement if
    available. Follow linked migration guidance that applies to the packages and
    services used by the port.
-2. Create a feature branch and worktree.
-3. Confirm the current base branch and recent generated gem commit.
-4. Enter the development shell before running repository tools:
+2. Confirm the current base branch and recent generated gem commit.
+3. Before changing nixpkgs or applying porting changes, create and publish a
+   branch named `vpsadminos-<outgoing-release>` from the last commit of the
+   original release on the base branch. For example, when porting from 26.05
+   to 26.11, preserve the 26.05 tip as `vpsadminos-26.05`. Use this branch for
+   fixes and changes that need to be backported to the older release. If the
+   branch already exists, preserve its history instead of recreating or
+   resetting it.
+4. Create a feature branch and worktree.
+5. Enter the development shell before running repository tools:
 
 ```shell
 nix develop
 ```
 
-5. Install or sign hooks before committing:
+6. Install or sign hooks before committing:
 
 ```shell
 overcommit --sign
