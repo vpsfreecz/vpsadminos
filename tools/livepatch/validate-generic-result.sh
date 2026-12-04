@@ -149,11 +149,16 @@ success_summary_pattern='^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2
 if grep -F 'tests should have succeeded' "$runner_log" >/dev/null; then
   fail "runner log contains a failure summary"
 fi
-noise='BUG:|kernel BUG at|WARNING:|Oops:|general protection fault|[Kk]ernel panic|Invalid relocation target|disagrees about version|Unknown symbol|blocked for more than|soft lockup|hard LOCKUP|([Rr][Cc][Uu]).*stall|livepatch.*(error|failed)|watchdog.*(timeout|lockup)|hung task'
-if grep -E "$noise" "$runner_log" >/dev/null; then
+fatal_noise='BUG:|kernel BUG at|Oops:|general protection fault|[Kk]ernel panic|Invalid relocation target|disagrees about version|Unknown symbol|blocked for more than|soft lockup|hard LOCKUP|([Rr][Cc][Uu]).*stall|livepatch.*(error|failed)|watchdog.*(timeout|lockup)|hung task'
+# The controller log also contains scheduler/application warnings. Keep bare
+# WARNING fatal in guest-owned semantic evidence, while recognizing only the
+# kernel-shaped warning forms when they are relayed through the controller.
+runner_noise="$fatal_noise|WARNING: (CPU:|at )"
+semantic_noise="$fatal_noise|WARNING:"
+if grep -E "$runner_noise" "$runner_log" >/dev/null; then
   fail "runner log contains fatal kernel noise"
 fi
-if grep -E "$noise" "$semantic_log" >/dev/null; then
+if grep -E "$semantic_noise" "$semantic_log" >/dev/null; then
   fail "semantic log contains fatal kernel noise"
 fi
 

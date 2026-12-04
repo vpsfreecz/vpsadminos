@@ -1255,7 +1255,8 @@ expect_accept() {
   local marker=$3
   local summary=${4-$summary_positive}
   local plan=${5-$work/plan.json}
-  run_validator "$label" "$row_id" "$marker" 0 "$summary" '' 1 1 '' "$plan"
+  local runner_extra=${6-}
+  run_validator "$label" "$row_id" "$marker" 0 "$summary" "$runner_extra" 1 1 '' "$plan"
   jq -e --arg rowId "$row_id" '
     .schemaVersion == 1
     and .rowId == $rowId
@@ -1295,6 +1296,12 @@ expect_accept failure generic-failure-amd "$work/failure.json" "$summary_positiv
 expect_accept aged generic-aged-amd "$work/aged.json" "$summary_negative"
 expect_accept aged-release generic-aged-amd "$work/aged-release.json" \
   "$summary_positive" "$work/plan-release.json"
+expect_accept scheduler-warning generic-lifecycle-amd "$work/lifecycle.json" \
+  "$summary_positive" "$work/plan.json" \
+  '[2026-12-04 11:28:59 +0100] WARNING: Test kernel/livepatch-set@6.12.48.1--set-vendor-busy-transition--amd requests resources beyond the scheduler limits (requested: machines=1, memory=8.0 GiB, shm=8.0 GiB, cpus=8; available: memory=0 MiB/28.1 GiB, shm=0 MiB/1.3 GiB, cpus=0/96, running=0); running it alone may exhaust the host'
+expect_accept application-warning generic-lifecycle-amd "$work/lifecycle.json" \
+  "$summary_positive" "$work/plan.json" \
+  'WARNING: application cache is cold'
 expect_aged_plan_refuse aged-release-with-development-plan \
   "$work/plan.json" "$work/aged-release.json"
 expect_aged_plan_refuse aged-development-with-release-plan \
@@ -1345,6 +1352,23 @@ expect_refuse fatal-noise generic-lifecycle-amd "$work/lifecycle.json" 0 \
   "$summary_positive" 'kernel BUG at synthetic.c:1'
 expect_refuse child-fatal-noise generic-lifecycle-amd "$work/lifecycle.json" 0 \
   "$summary_positive" '' 1 1 'kernel BUG at synthetic.c:1'
+expect_refuse runner-kernel-warning-cpu generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" '[2026-12-04 11:11:30 +0100] kernel: WARNING: CPU: 3 PID: 42 at synthetic.c:1'
+expect_refuse runner-kernel-warning-at generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" 'relay prefix: WARNING: at synthetic.c:2 synthetic_function+0x1/0x2'
+expect_refuse semantic-kernel-warning generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" '' 1 1 'WARNING: synthetic guest warning'
+expect_refuse runner-rss-failure generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" 'BUG: Bad rss-counter state mm:0000000000000001 type:MM_FILEPAGES val:11'
+expect_refuse semantic-rss-failure generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" '' 1 1 \
+  'BUG: Bad rss-counter state mm:0000000000000001 type:MM_FILEPAGES val:11'
+expect_refuse runner-panic generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" 'Kernel panic - not syncing: synthetic panic'
+expect_refuse semantic-panic generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" '' 1 1 'Kernel panic - not syncing: synthetic panic'
+expect_refuse mixed-benign-warning-and-fatal generic-lifecycle-amd "$work/lifecycle.json" 0 \
+  "$summary_positive" 'WARNING: application cache is cold; kernel BUG at synthetic.c:3'
 expect_refuse aged-under-duration generic-aged-amd "$work/aged-under-duration.json" 0 "$summary_positive"
 expect_refuse aged-stalled generic-aged-amd "$work/aged-stalled.json" 0 "$summary_positive"
 expect_refuse aged-nonmonotonic generic-aged-amd "$work/aged-nonmonotonic.json" 0 "$summary_positive"
