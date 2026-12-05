@@ -11,6 +11,105 @@ Keep exact revisions, generated inventories, conflict decisions and check result
 in the existing Markdown release or session tracker. Derive the patch inventory
 from the selected source range on every run.
 
+## Immutable build revisions
+
+Each `catalog/<version>.nix` records the version's original `dateAdded`, optional
+`keepUntil` and numbered `builds`. Build `"1"` is required. Each build records the
+Linux `rev` and archive `sha256`, paired `zfs` source and patches, immutable
+`nixpkgs = { rev; narHash; }` pin, `recipe` selection, configuration and features.
+Declare applicable kernel patches in `kernelPatches` and `postConfigPatches`.
+These inputs belong to the build and must not change through a shared lookup.
+
+`boot.kernelVersion` selects the version and `boot.kernelBuildRevision` selects
+the complete build, defaulting to 1. Adding build 2 does not change build 1 or
+its default. `lib.kernelVersions` still lists versions; `lib.kernelBuilds` lists
+all `{ kernelVersion; kernelBuildRevision; }` pairs without fetching their pins.
+Build revisions do not change `modDirVersion`, uname or the numbered livepatch
+release format. They are not independent compiler or livepatch-target options.
+
+Acquire a public nixpkgs commit's unpacked source-tree hash when authoring its
+build pin. For example, with an authoritative full commit in `nixpkgs_rev`:
+
+```sh
+nix store prefetch-file --unpack --json \
+  "https://github.com/NixOS/nixpkgs/archive/$nixpkgs_rev.tar.gz"
+```
+
+Use the returned tree hash as `nixpkgs.narHash`; Linux's `fetchurl` hash below
+continues to identify archive bytes, without `--unpack`. The resolver imports
+the selected fixed tree for the supported native platform with empty
+configuration and overlays. An unavailable pin or required package API is a
+blocker;
+never substitute current pkgs or a moving channel. Current OS overlays do not
+become implicit kernel build inputs.
+
+The existing Linux/configuration helpers, local patches and kernel-side ZFS
+recipe form recipe v1. Keep their referenced content and existing build entries
+immutable. If later changes need different build behavior, preserve v1 and add
+a deliberate recipe/build revision. The offline entry checker rejects an
+in-place repin, changed configuration or changed referenced recipe/patch blob
+for surviving builds; whole-version retirement and restoration remain supported.
+
+Kernel, configuration, kernel-side ZFS, external modules and livepatch build
+tools use the selected package set. OS module evaluation, runtime services,
+inspection and ZFS userspace use current OS pkgs; ZFS userspace keeps the selected
+paired ZFS source revision. eBPF kernel-facing generation/compilation uses the
+selected set while its userspace loader remains current. Explicit development
+source overrides carry the selected environment without claiming qualification.
+Unsupported custom kernel bindings must fail instead of mixing package sets.
+
+### Initial pinned baseline
+
+The new pinned definitions for 6.12.117, 6.12.118, 6.12.119 and
+6.18.49 use the OS lock's root nixpkgs input
+`root.inputs.nixpkgs -> nixpkgs_2`: commit
+`64ac961a07ffd23b52f06ae9f6e6fc84dad7906e`, tree hash
+`sha256-ZFSdGT2a6iMRkmZY7tVc6Tuxuh2+udijk/COzwU+9Uo=`. Their introduction dates,
+Linux/ZFS pins, configuration values and existing patch contents/order are
+preserved. The former kernel-specific lookup has no payload directory in this
+baseline, so these builds declare `kernelPatches = [ ];`.
+
+The original complete build inputs are unproven for these entries. Each is a
+new pinned baseline that requires qualification. Its pin
+does not establish reproduction of an older deployed artifact. The isolated
+package set excludes mutable OS overlays, including the minify util-linux policy
+used by kernel-side ZFS. Built-in mode supplies plain
+`baseFeatures // { zfsBuiltin = true; }` rather than the old 6.12 module-merge
+marker. Qualify the resulting configuration and derivation changes in both ZFS
+modes. Existing published release and tested older
+OS/kernel-pair facts remain applicable only to those exact recorded builds.
+
+Preserve actual old boot generations and the generation that manages any loaded
+livepatch stack. Qualify new bootstrap/revision kernels against current userspace,
+external modules, built-in/external ZFS, relevant ABI/configuration and the intended
+older-boot/new-configuration path before rollout. Successful evaluation or
+compilation alone does not establish those runtime results.
+
+### Historical 6.12.48 build 1
+
+Build 1 for 6.12.48 uses nixpkgs
+`d2ed99647a4b195f0bcc440f76edfa10aeb3b743` and recipe `historical-9e13`,
+whose immutable source is vpsAdminOS
+`9e13be53e3dafd8dfa8ff251919b432bbd04608e`. The adapter preserves that recipe's
+configuration requests, source preparation, compiler flags and development
+output. Only its selected nixpkgs configuration-module lookup and guarded
+current target metadata are adapted locally. The selected package set retains
+the original minified util-linux policy used by ZFS mount/umount helpers.
+The cache's existing build-input links also retain the historical recipe source.
+
+For this recipe, `boot.zfsBuiltin = true` selects the original source integration
+with **loadable in-tree ZFS**, CONFIG_ZFS=m, in the kernel output. It does not
+select the CONFIG_ZFS=y mode of recipe v1 or a separate external provider.
+System and enabled initrd module requests still include ZFS. The selected helper
+closure is retained even when module compression hides its absolute paths.
+`boot.zfsBuiltin = false` remains the separate external-module route.
+
+The original and adapted constructor metadata must agree on kernel, configuration,
+source, tool and helper identities. A matching evaluated output does not establish
+available development bytes, generated configuration/image equality, producer
+qualification or runtime kernel admission. Numbered livepatch artifacts remain
+bound to their exact produced target; earlier qualification cannot be reassigned.
+
 ## Establish the source and target
 
 Record the requested upstream version, stable/unstable role, and whether the
@@ -206,14 +305,16 @@ a new archive hash; keep a single final pin rather than intermediate repins.
 Add a regular `os/packages/linux/catalog/<version>.nix` file. Use the exact
 `X.Y.Z` version as the filename stem and return an attribute set from the
 `{ lib }:` function. Carry forward the predecessor's compatible configuration,
-features, package patches and ZFS revision, hash and patches. Check the
-version-conditional patches and all builder paths; a field that worked on the
+features, package patches and ZFS revision, hash and patches in its new
+`builds."1"` entry, together with the verified nixpkgs tree pin and recipe. Check
+the version-conditional patches and all builder paths; a field that worked on the
 predecessor may not apply to the new release.
 
 For a new version, set `dateAdded` to the UTC date it first enters the OS
 catalog (`YYYY-MM-DD`), not the upstream release date or the predecessor's
-catalog date. Keep the original date when you repin a source or move a
-selector. When reintroducing a retired version, check the previous catalog
+catalog date. Keep the original date when you add a build revision or move a
+selector. Never repin a retained build entry in place. When reintroducing a
+retired version, check the previous catalog
 record in Git and restore its original `dateAdded`. The checker cannot verify
 that date automatically if the version is absent from the base tree.
 
@@ -240,7 +341,11 @@ python3 tools/kernel-entry-check.py check --as-of "$(date -u +%F)" \
 
 The check evaluates the Nix catalog without building packages or querying the
 fleet. It rejects missing or unknown fields, invalid dates, dangling selectors,
-and changes to `dateAdded` for versions present in the base and candidate.
+and changes to `dateAdded` for versions present in the base and candidate. It
+also requires positive revision keys including build 1, fixed nixpkgs pins and
+known recipes, and rejects changes to surviving build definitions or their
+referenced source blobs/modes. A newly added build is not permission to change
+an older sibling.
 
 ### Check kernel entries in GitHub Actions
 
@@ -264,11 +369,27 @@ The **Weekly kernel retention** workflow runs on `staging`. It uses the
 vpsFree.cz public node status API and reports eligible kernels without changing
 `staging` unless `KERNEL_RETENTION_WRITE` is `true`. It keeps the selected stable
 and unstable versions, kernels reported in use, and entries within their
-retention period. Each retired version gets a commit titled `os: retire kernel <version>`.
-That commit also removes the version's registered tests and private livepatch
-and packaging files. If several versions share a payload, the commit that
-retires its last supported target removes it. The workflow verifies every
-commit and updates `staging` once, with a fast-forward of the whole series.
+retention period. The fleet feed identifies a version (optionally with its
+livepatch ordinal), so every retained version keeps every build revision and
+both ZFS modes. Retirement does not select or remove individual old revisions.
+Each retired version gets a commit titled `os: retire kernel <version>`.
+
+When writes are enabled, preparation resolves the unique fixed nixpkgs pins
+from the exact base catalogue before starting the transaction. This source-only
+step has a ten-minute total limit within the existing workflow deadline. It
+forces only the resolver's source paths, with import-from-derivation disabled,
+substitution disabled, no remote builders and no lockfile writes. A source,
+hash or timeout failure stops before mutation. The candidate contains a subset
+of those pins; full snapshots remain offline and do not acquire them again.
+Read-only retention planning remains data-only.
+
+Each retirement commit also removes the version's registered tests and private
+livepatch and packaging files. It removes a shared payload only when that
+payload's last supported target retires. A dedicated recipe directory is
+removed only when no surviving catalog version or build revision uses it.
+Shared source files referenced by the recipe's policy remain in place. The
+workflow verifies every commit and updates `staging` once, with a fast-forward
+of the whole series.
 
 Before enabling writes:
 
@@ -304,11 +425,17 @@ publisher that already started. Confirm no publisher can still push, then
 check the current `staging` tip before proceeding.
 
 To restore one version, start by reverting its retirement commit. If a later
-commit removed a shared payload that version needs, restore the payload too.
-Revert the affected commits newest first, including the commit that removed
-that payload, or restore the required files from the original base in a
-reviewed recovery commit. To undo the whole series, revert every retirement
-commit from newest to oldest.
+commit removed a shared payload or dedicated recipe that version needs, restore
+those files too. Revert the affected commits newest first, including any commit
+that removed a required payload or recipe, or restore the required files from
+the original base in a reviewed recovery commit. To undo the whole series,
+revert every retirement commit from newest to oldest.
+
+Restore all numbered builds/pins and any shared recipe/patch inputs that the
+restored version used, as well as its owned payloads. Inline pin metadata leaves
+with its owning version; a shared recipe or source stays while another retained
+build uses it. No transaction removes deployed generations or rollback cache
+roots. Preserve these independently for old boots and active livepatch management.
 
 Verify the restored catalog entries and original `dateAdded` values, tests,
 livepatch target matches, and documentation navigation. Resolve any navigation
@@ -319,7 +446,7 @@ cache availability.
 ## Verify the selected product
 
 Enter the repository's `nix develop` environment. Enumerate the catalog with
-`nix eval --json .#lib.kernelVersions`. Evaluate both role defaults and the actual
+`nix eval --json .#lib.kernelBuilds`. Evaluate both role defaults and the actual
 package sources; this example uses the normal QEMU configuration:
 
 ```sh
@@ -336,6 +463,8 @@ nix eval --json --impure --expr '
         }).config;
       in {
         selected = c.boot.kernelVersion;
+        buildRevision = c.boot.kernelBuildRevision;
+        nixpkgsPin = c.boot.kernelBuild.definition.nixpkgs;
         linuxVersion = c.boot.kernelPackage.version;
         linuxSource = toString c.boot.kernelPackage.src;
         linuxDrv = c.boot.kernelPackage.drvPath;
@@ -349,8 +478,9 @@ nix eval --json --impure --expr '
 Compare the selected entry's revision/hash with the evaluated source derivation
 and its URL/hash inputs. Check the requested role resolves to the target and the
 other role and retained entries remain unchanged. For add-only or explicit-pin
-checks, add `{ boot.kernelVersion = "TARGET"; }` to the evaluated modules with
-the actual target substituted. Evaluate built-in and external ZFS paths where
+checks, add `{ boot.kernelVersion = "TARGET"; boot.kernelBuildRevision = 1; }` to
+the evaluated modules with the actual version/revision substituted. Evaluate
+built-in and external ZFS paths where
 affected, and inspect their actual package patches and source identities.
 
 Realize only `c.boot.kernelPackage.src` from the same system expression with
@@ -365,19 +495,46 @@ OS diff under the active independent-review rules before long product checks.
 Include package-layer decisions, documentation placement, exact source pins and
 history/migration provenance in that review.
 
-The kernel workflow derives its matrix from all catalog keys. Its triggers are
-specified in `.github/workflows/kernels.yml`; an ordinary feature-branch push
-does not itself trigger the kernel build. Evaluate the generated target output,
-then build the exact pinned closure using the existing entry point:
+The kernel workflow derives its matrix from every `lib.kernelBuilds` entry and
+both built-in/external ZFS modes. Pushes to any branch trigger it when the changed
+paths match the filters in `.github/workflows/kernels.yml`. Each job builds and
+uploads a separate toplevel for its selected kernel build and ZFS mode. Evaluate
+the generated target output, then build the exact pinned closure using the
+existing entry point:
 
 ```sh
 kernel_output_version=$(printf '%s' "$target_version" | tr '.-' '__')
-nix eval --raw ".#ci-toplevel-kernel-$kernel_output_version.drvPath"
-make OUTPUT="ci-toplevel-kernel-$kernel_output_version" toplevel
+kernel_build_revision=1
+kernel_output="ci-toplevel-kernel-$kernel_output_version-r$kernel_build_revision"
+nix eval --raw ".#$kernel_output.drvPath"
+make OUTPUT="$kernel_output" toplevel
+# External ZFS uses the same selected revision:
+make OUTPUT="$kernel_output-external-zfs" toplevel
 ```
 
-This closure includes the kernel dev and builtins-config dev outputs needed by
-subsequent consumers. Use the binary cache and diagnose a miss before accepting
+The version-only `ci-toplevel-kernel-X_Y_Z` name remains a build-1 built-in alias.
+Canonical cache profiles include version, build revision and ZFS mode; this change
+does not delete older unqualified profile generations.
+
+The cache toplevel keeps its existing kernel-dev and builtins-config-dev links,
+plus a finite `kernel-build-inputs/` set of native references: selected nixpkgs
+tree, kernel/config/dev/source and paired ZFS builders/sources, actual stdenv and
+compiler/binutils, direct native/build/module dependencies and local patches.
+When livepatching is enabled in that selected configuration, it also roots the
+selected kpatch builder, source and direct inputs. Ordinary closure copying then
+carries those references through the existing signed cache/profile mechanism.
+
+Each CI toplevel retains the build inputs for its selected kernel and ZFS mode.
+Per-kernel CI systems disable the livepatch service, so caching these inputs does
+not require livepatch modules to build successfully.
+
+Inspect the exact root list and native plan/closure and verify required inputs
+are available under normal signature/content rules. These finite direct roots
+do not promise a full bootstrap rebuild or indefinite upstream URL availability;
+cache publication/durability and selected rebuild plans still need release
+verification. Retain required roots while their kernel version remains supported
+and preserve old-boot/rollback roots independently of source retirement. Use
+the binary cache and diagnose a miss before accepting
 an unexpected local kernel build. Local compilation is expected when intentionally
 changing kernel sources/configuration or when the responsible runner has not
 published that derivation; record the reason. Monitor long checks under the

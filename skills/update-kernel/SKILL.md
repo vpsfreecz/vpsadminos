@@ -14,9 +14,18 @@ description: Update a vpsAdminOS stable or unstable kernel selection, or add a s
    without a product subject prefix and patches applied by the package builders.
 3. Follow the process through semantic conflict resolution, complete old-to-new
    correspondence, final source publication, archive-byte hashing and catalog
-   registration. When replacing a role, update its selector and verify the
+   registration. Each numbered build owns its immutable nixpkgs tree pin and
+   recipe, Linux/config/patch inputs and paired ZFS source. Keep build 1 as the
+   default; add a new build revision instead of editing a retained build. When
+   replacing a role, update its selector and verify the selected revision and
    resolved Linux/ZFS identity; retain existing version entries.
-4. Keep this run's exact refs, generated patch inventory, resolutions and results
+4. Use the selected kernel's package set for kernel/module/livepatch build
+   inputs, leaving OS runtime and ZFS userspace on current pkgs. A new pin,
+   recipe or build revision needs the process's ABI, both-ZFS-mode and older-boot
+   qualification; an existing unknown build pin must not be relabeled as
+   reproduced by a newly pinned bootstrap definition. Retain old boot and
+   livepatch-managing generations and their required cache inputs for recovery.
+5. Keep this run's exact refs, generated patch inventory, resolutions and results
    in its existing Markdown tracker. Use native Git/Nix/build/test interfaces;
    do not add a fixed patch inventory or a separate tracking/helper framework.
 

@@ -13,12 +13,23 @@ on:
       - staging
   push:
     branches:
-     - staging
+      - '**'
     paths:
       - .github/workflows/kernels.yml
       - flake.nix
       - flake.lock
       - os/packages/linux/**
+      - os/packages/zfs/**
+      - os/packages/kpatch-build/**
+      - os/packages/livepatch-module/**
+      - os/packages/ebpf-livepatch/**
+      - os/livepatches/**
+      - os/modules/config/kernel.nix
+      - os/modules/services/livepatches/**
+      - os/modules/services/ebpf-livepatch/**
+      - os/configs/qemu.nix
+      - nix/flake/outputs.nix
+      - nix/flake/packages.nix
   pull_request:
     branches:
      - staging
@@ -27,6 +38,17 @@ on:
       - flake.nix
       - flake.lock
       - os/packages/linux/**
+      - os/packages/zfs/**
+      - os/packages/kpatch-build/**
+      - os/packages/livepatch-module/**
+      - os/packages/ebpf-livepatch/**
+      - os/livepatches/**
+      - os/modules/config/kernel.nix
+      - os/modules/services/livepatches/**
+      - os/modules/services/ebpf-livepatch/**
+      - os/configs/qemu.nix
+      - nix/flake/outputs.nix
+      - nix/flake/packages.nix
 
 jobs:
   detect:
@@ -39,36 +61,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      kernelVersions: ${{ steps.set.outputs.kernelVersions }}
+      kernelBuilds: ${{ steps.set.outputs.kernelBuilds }}
       sourceRev: ${{ steps.set.outputs.sourceRev }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           # The updater's head_sha predates its input update commit.
           ref: ${{ github.event_name == 'workflow_run' && 'refs/heads/staging' || github.sha }}
 
-      - uses: cachix/install-nix-action@v31.11.3
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - id: set
         shell: bash
         run: |
-          kernelVersions=$(nix eval --json .#lib.kernelVersions)
-          echo "Detected available kernels: $kernelVersions"
-          echo "kernelVersions=$kernelVersions" >> "$GITHUB_OUTPUT"
+          kernelBuilds=$(nix eval --json .#lib.kernelBuilds)
+          echo "Detected kernel build definitions: $kernelBuilds"
+          echo "kernelBuilds=$kernelBuilds" >> "$GITHUB_OUTPUT"
           echo "sourceRev=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Kernel ${{ matrix.kernel }}
+    name: Kernel ${{ matrix.build.kernelVersion }} r${{ matrix.build.kernelBuildRevision }} (${{ matrix.mode }})
     needs: detect
     runs-on: self-hosted
     strategy:
       matrix:
-        kernel: ${{ fromJson(needs.detect.outputs.kernelVersions) }}
+        build: ${{ fromJson(needs.detect.outputs.kernelBuilds) }}
+        mode: [builtin-zfs, external-zfs]
     timeout-minutes: 480
 
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.detect.outputs.sourceRev }}
 
@@ -77,23 +100,25 @@ jobs:
         run: |
           echo "branch=${GITHUB_HEAD_REF:-${GITHUB_REF#refs/heads/}}" >> $GITHUB_OUTPUT
 
-      - name: Build toplevel closure with kernel ${{ matrix.kernel }}
+      - name: Build selected kernel/revision/ZFS closure
         run: |
-          KERNEL_OUTPUT_VERSION="${{ matrix.kernel }}"
+          KERNEL_OUTPUT_VERSION="${{ matrix.build.kernelVersion }}"
           KERNEL_OUTPUT_VERSION="${KERNEL_OUTPUT_VERSION//[.-]/_}"
-          make OUTPUT="ci-toplevel-kernel-$KERNEL_OUTPUT_VERSION" toplevel
+          output="ci-toplevel-kernel-$KERNEL_OUTPUT_VERSION-r${{ matrix.build.kernelBuildRevision }}"
+          if [[ '${{ matrix.mode }}' == external-zfs ]]; then output+=-external-zfs; fi
+          make OUTPUT="$output" toplevel
           echo "BUILD_OUT=$(readlink -f os/result/toplevel)" >> $GITHUB_ENV
 
-      - name: Copy toplevel closure with kernel ${{ matrix.kernel }} to binary cache
+      - name: Copy selected closure and build inputs to binary cache
         env:
           VPSADMINOS_CACHE_SSH_KEY: ${{ secrets.VPSADMINOS_CACHE_SSH_KEY }}
         run: |
           install -m 600 -D <(echo "$VPSADMINOS_CACHE_SSH_KEY") .ssh/cache_id
           NIX_SSHOPTS="-i .ssh/cache_id -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" nix-copy-closure --to push@cache.int.vpsadminos.org "$BUILD_OUT"
 
-      - name: Add new profile generation for kernel ${{ matrix.kernel }}
+      - name: Add selected build/mode profile generation
         env:
-          BRANCH: ${{ steps.vars.outputs.branch }}-kernel-${{ matrix.kernel }}
+          BRANCH: ${{ steps.vars.outputs.branch }}-kernel-${{ matrix.build.kernelVersion }}-r${{ matrix.build.kernelBuildRevision }}-${{ matrix.mode }}
         run: |
           ssh -i .ssh/cache_id \
               -o StrictHostKeyChecking=no \

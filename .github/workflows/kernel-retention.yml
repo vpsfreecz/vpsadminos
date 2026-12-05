@@ -35,6 +35,22 @@ jobs:
         run: |
           nix flake archive --no-write-lock-file
           if [[ "$KERNEL_RETENTION_WRITE" == true ]]; then
+            # Inline kernel pins are not flake inputs. Acquire only their exact
+            # source trees on B before any mutation; resolver.pkgs remains lazy.
+            export KERNEL_RETENTION_BASE="$(git rev-parse HEAD)"
+            timeout 10m nix eval --impure --no-write-lock-file --json \
+              --option allow-import-from-derivation false --option substitute false --builders '' \
+              --expr '
+                let
+                  f = builtins.getFlake ("git+file://" + toString ./. + "?rev=" +
+                    builtins.getEnv "KERNEL_RETENTION_BASE");
+                  lib = f.inputs.nixpkgs.lib;
+                  builds = lib.concatMap (entry: builtins.attrValues entry.builds)
+                    (builtins.attrValues f.lib.availableKernels.kernels);
+                  pins = lib.unique (map (build: build.nixpkgs) builds);
+                  resolve = import (f.outPath + "/os/packages/linux/nixpkgs.nix");
+                in map (pin: toString (resolve pin).source) pins
+              '
             nix shell --inputs-from . nixpkgs#mkdocs --command true
           fi
       - name: Plan and, only when enabled, verify one local candidate

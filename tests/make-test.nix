@@ -251,8 +251,10 @@ let
       _livepatchRegression = {
         directVpsadminos = true;
         vpsadminos = true;
-        sentinel =
-          livepatchRegressionEnabled && vpsadminos.config.environment.etc ? "livepatch-regression/sentinel";
+        sentinel = (import ./lib/livepatch-regression-sentinel.nix) {
+          enabled = livepatchRegressionEnabled;
+          inherit vpsadminos;
+        };
       };
       spin = "vpsadminos";
       qemu = toString qemuPackage;
