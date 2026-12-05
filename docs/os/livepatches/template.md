@@ -101,7 +101,14 @@ qualification for deployment across kernel builds.
   `not yet established`; this is not a universal direct-reproducer gate>
 - **Supported mixed versions:** <native, numbered releases and native-fixed
   combinations that may coexist>
-- **Maximum qualified stack depth:** <tested depth for this kernel epoch>
+- **Current configured numbered depth:** <numbered batches selected by the
+  current configuration>
+- **Current complete-stack qualified numbered depth:** <exact tested depth, or
+  `not yet established`>
+- **Projected tip ordinal and total numbered depth:** <planning values for the
+  proposed release set; do not present them as qualification>
+- **Maximum qualified stack depth:** <maximum exact complete-stack depth
+  accepted for this kernel epoch; never substitute the projected depth>
 - **Boot loading:** `services.live-patches.loadOnBoot`, default `true`
 - **Live deployment loading:** `services.live-patches.loadOnSwitch`, default
   `false`
@@ -109,6 +116,27 @@ qualification for deployment across kernel builds.
 Do not activate a preventive livepatch on a boot that has already hit the
 target failure, has an unexplained Oops, or is otherwise unreliable. Follow the
 recovery section instead.
+
+## Stack-depth and consolidation plan
+
+- **Proposed new batches and modules:** <count and planned ordinals>
+- **Native-fixed reboot epoch:** <whether an approved native-fixed reboot
+  starts a new epoch instead of extending this stack>
+- **Evidence that will settle maximum qualified depth:** <complete root-to-tip
+  load, tip-to-root reversal and full-cumulative-workload transition evidence>
+- **Cumulative cost assessment:** <resident module code/data and manager/sysfs
+  inventory; serialized load/reversal; full-stack transition latency;
+  declared-successor coupling; generation retention/recovery; and per-batch
+  producer, inspection, focused-oracle, cumulative-smoke and rollback burden>
+- **Consolidation rationale:** <compatibility of linkage domains, correction
+  order, state/transition models, rollback boundaries and shared qualification
+  envelopes; grouped blast radius and rollback coupling; reasons for deliberate
+  separation>
+
+There is no universal module-count or stack-depth limit. Do not combine fixes
+only to reduce the module count. Use measured cost values when available, and
+do not invent numeric memory or latency estimates. Record an unavailable
+measurement and the later evidence that will obtain it.
 
 ## Addressed issue coverage
 
@@ -206,11 +234,18 @@ and new oracle.
   configuration, unchanged state with automatic loading disabled, explicit
   load/convergence/operation, reverse and cleanup status; do not substitute a
   fresh-kernel boot result>
-- **Whole-stack forward/reverse:** <status/evidence>
+- **Exact complete-stack depth qualified:** <numbered depth and exact tip>
+- **Whole-stack forward/reverse:** <root-to-tip and tip-to-root status/evidence
+  for that exact depth>
+- **Measured full-stack transitions:** <forward/reverse results under the full
+  cumulative workload, including comparable latency evidence when claimed>
 - **Fatal kernel-noise and workload-health gate:** <status/evidence>
 - **Unsupported or blocked rows:** <reason/evidence, or `none`>
 
-State measured transition results if available. Do not claim that an additive
+Readiness requires the exact complete-stack depth actually qualified and the
+measured transition results for that stack. A successful build, producer
+inspection or isolated module load is not sufficient. Keep the projected depth
+separate from the measured and qualified maximum. Do not claim that an additive
 module is faster or safer without a comparable measurement under the same
 representative load.
 
@@ -274,6 +309,18 @@ preventive and is not recovery for a boot that already hit the failure.
 - Provenance and function/patch/oracle IDs agree with the descriptors and
   `series.nix`.
 - Same-function overlap has an explicit semantic-union successor.
+- The page distinguishes current configured and qualified depth, proposed
+  additions, projected tip and total depth, the native-fixed epoch decision,
+  and the evidence that will settle the maximum qualified depth.
+- The cumulative cost assessment covers resident module/code/data and
+  manager/sysfs inventory, serialized load and reversal, full-stack transition
+  latency, successor coupling, generation retention/recovery, and every
+  per-batch verification and rollback burden. Numeric memory and latency values
+  come from measurement rather than estimation.
+- Consolidation is justified by compatible linkage, correction order,
+  state/transition, rollback and qualification boundaries, not module count;
+  grouped blast radius and rollback coupling and deliberate separation are
+  explicit.
 - Backport provenance, source review, target applicability and expected emitted
   closure are separate from livepatch-safety qualification.
 - Livepatch safety covers the four generic profiles on AMD and Intel/KVM,
@@ -288,6 +335,9 @@ preventive and is not recovery for a boot that already hit the failure.
 - The producer uses the final configuration's kernel package. Qualification
   covers loading its livepatch on the intended older running build, followed
   by operation checks and reversal without a reboot.
+- Readiness records the exact complete-stack depth actually qualified and
+  measured full-stack transition results; a successful build alone is not
+  sufficient.
 - Operator steps preserve module integrity, kernel compatibility and state
   checks and never use force.
 - Boot and live deployment loading have independent options, with defaults
