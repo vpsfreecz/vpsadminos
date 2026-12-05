@@ -24,17 +24,19 @@ let
     else
       lib.removePrefix " " (lib.removePrefix "${name} =" line);
   snapshotKernelVersion = "${linuxMakeVariable "VERSION"}.${linuxMakeVariable "PATCHLEVEL"}.${linuxMakeVariable "SUBLEVEL"}${linuxMakeVariable "EXTRAVERSION"}";
-  snapshotKernelBranch = lib.concatStringsSep "." (
-    lib.take 2 (lib.splitString "." snapshotKernelVersion)
-  );
   kernelVersion =
-    if builtins.hasAttr snapshotKernelVersion kernelPackages.kernels then
+    if linuxSnapshot == "" then
+      kernelPackages.defaultVersion
+    else if builtins.hasAttr snapshotKernelVersion kernelPackages.kernels then
       snapshotKernelVersion
-    else if builtins.hasAttr snapshotKernelBranch kernelPackages.kernels then
-      snapshotKernelBranch
     else
-      kernelPackages.defaultVersion;
-  kernelDef = kernelPackages.kernels.${kernelVersion};
+      throw "Local Linux snapshot ${snapshotKernelVersion} has no exact catalogue build; selecting another version's build environment is unsupported";
+  kernelBuild = kernelPackages.getKernelBuild {
+    inherit kernelVersion;
+    inherit (config.boot) kernelBuildRevision;
+  };
+  kernelPkgs = kernelBuild.pkgs;
+  kernelDef = kernelBuild.definition;
   structuredExtraConfig = kernelDef.structuredExtraConfig or { };
   kernelFeatures = kernelDef.features or { };
 
@@ -42,14 +44,17 @@ let
     if linuxSnapshot == "" then
       null
     else
-      pkgs.callPackage ../packages/linux/generic.nix (rec {
+      kernelPkgs.callPackage ../packages/linux/generic.nix (rec {
+        inherit kernelBuild;
         version = snapshotKernelVersion;
         modDirVersion = version;
         extraMeta.branch = lib.concatStringsSep "." (lib.take 2 (lib.splitString "." version));
         src = linuxSource;
-        kernelPatches = [ pkgs.kernelPatches.bridge_stp_helper ];
+        kernelPatches = [ kernelPkgs.kernelPatches.bridge_stp_helper ] ++ (kernelDef.kernelPatches or [ ]);
+        postConfigPatches = kernelDef.postConfigPatches or [ ];
         inherit structuredExtraConfig;
         features = kernelFeatures;
+        enableBuildId = (kernelFeatures.livepatch or null) != null;
         zfsBuiltinPkg = null;
       });
 in

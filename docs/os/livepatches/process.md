@@ -314,6 +314,16 @@ it; follow the [configuration rollback procedure](#status-and-configuration-roll
 Numbered release links continue to use the actual booted generation's module
 tree.
 
+A published compatibility variant applies only to its recorded canonical target
+ID. The catalogue validates every declaration before selecting matching targets,
+so malformed declarations fail even when they name a different target. Matching
+targets retain exact checks of canonical module, input and manifest identities
+and retained artifacts. A different configured target gets its own canonical
+module without inheriting the older pair's equivalence claim. Keep the old
+generation to manage modules already loaded from it. The new manager reports and
+refuses an unknown identity without adopting it or changing its state. Evaluating
+a new target does not qualify its artifacts or its transition from an older boot.
+
 ## Prepare a candidate
 
 1. Select the supported kernel version and build revision through the final

@@ -30,13 +30,24 @@ pkgs.stdenv.mkDerivation rec {
     substituteInPlace ./kpatch-build/kpatch-build --replace 'CPUS="$(getconf _NPROCESSORS_ONLN)"' 'CPUS="''${NIX_BUILD_CORES:-$(getconf _NPROCESSORS_ONLN)}"'
     grep -Fq 'CPUS="''${NIX_BUILD_CORES:-$(getconf _NPROCESSORS_ONLN)}"' ./kpatch-build/kpatch-build
     substituteInPlace ./kpatch-build/kpatch-build --replace "../patch/tmp_output.o" "\$TEMPDIR/patch/tmp_output.o"
+    # Upstream resets these variables instead of honoring CC/LD from the
+    # producer environment. Bind the native checks and MAKEVARS explicitly.
+    substituteInPlace ./kpatch-build/kpatch-build \
+      --replace-fail 'GCC="''${CROSS_COMPILE:-}gcc"' 'GCC="${pkgs.stdenv.cc}/bin/${pkgs.stdenv.cc.targetPrefix}gcc"' \
+      --replace-fail 'LD="''${CROSS_COMPILE:-}ld"' 'LD="${pkgs.stdenv.cc.bintools}/bin/${pkgs.stdenv.cc.bintools.targetPrefix}ld"' \
+      --replace-fail 'READELF="''${CROSS_COMPILE:-}readelf"' 'READELF="${pkgs.binutils}/bin/readelf"' \
+      --replace-fail 'OBJCOPY="''${CROSS_COMPILE:-}objcopy"' 'OBJCOPY="${pkgs.binutils}/bin/objcopy"' \
+      --replace-fail 'MAKEVARS+=("CC=''${KPATCH_CC_PREFIX}''${GCC}")' \
+        'MAKEVARS+=("CC=''${KPATCH_CC_PREFIX}''${GCC}" "HOSTCC=${pkgs.buildPackages.stdenv.cc}/bin/${pkgs.buildPackages.stdenv.cc.targetPrefix}cc")' \
+      --replace-fail 'MAKEVARS+=("LD=''${KPATCH_CC_PREFIX}''${LD}")' \
+        'MAKEVARS+=("LD=''${KPATCH_CC_PREFIX}''${LD}" "HOSTLD=${pkgs.buildPackages.stdenv.cc.bintools}/bin/${pkgs.buildPackages.stdenv.cc.bintools.targetPrefix}ld")'
   '';
   buildInputs = with pkgs; [
     gnumake
     elfutils
   ];
   buildPhase = ''
-    make -j$NIX_BUILD_CORES
+    make -j$NIX_BUILD_CORES CC=${pkgs.stdenv.cc}/bin/${pkgs.stdenv.cc.targetPrefix}cc
   '';
   installPhase = ''
     mkdir -p $out/${name}

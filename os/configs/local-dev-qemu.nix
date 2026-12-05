@@ -5,45 +5,17 @@
   ...
 }:
 let
-  kernelPackages = import ../packages/linux/packages.nix {
-    inherit config lib pkgs;
-  };
   devLib = ../lib/dev;
 
   localKernelStage = builtins.getEnv "VPSADMINOS_LOCAL_KERNEL_STAGE";
   localZfsStage = builtins.getEnv "VPSADMINOS_LOCAL_ZFS_STAGE";
-  localKernelStagePath = if localKernelStage == "" then null else /. + localKernelStage;
   localZfsStagePath = if localZfsStage == "" then null else /. + localZfsStage;
-  kernelVersionEnv = builtins.getEnv "VPSADMINOS_LOCAL_KERNEL_VERSION";
-  stageMeta =
-    if localKernelStagePath == null || !(builtins.pathExists (localKernelStagePath + "/meta.nix")) then
-      null
-    else
-      import (localKernelStagePath + "/meta.nix");
-
-  kernelVersion =
-    if kernelVersionEnv != "" then
-      kernelVersionEnv
-    else if stageMeta != null then
-      stageMeta.version
-    else
-      kernelPackages.defaultVersion;
-  kernelDef =
-    if builtins.hasAttr kernelVersion kernelPackages.kernels then
-      kernelPackages.kernels.${kernelVersion}
-    else
-      { };
-  kernelFeatures = if builtins.hasAttr "features" kernelDef then kernelDef.features else { };
 
   stagedKernel =
     if localKernelStage == "" then
       null
     else
-      import (devLib + "/local-kernel-package.nix") {
-        inherit pkgs lib;
-        stage = localKernelStage;
-        features = kernelFeatures;
-      };
+      throw "VPSADMINOS_LOCAL_KERNEL_STAGE imports a prebuilt image without its original kernel build binding; livepatch/module combinations are unsupported. Build an exact catalogue-version source snapshot with its selected package set instead.";
 
   stagedZfsKernel =
     if localZfsStage == "" then

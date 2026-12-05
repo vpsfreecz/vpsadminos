@@ -3,7 +3,10 @@
   lib,
   stdenv,
   kernel,
-  bpftool ? pkgs.bpftools,
+  kernelBuildPkgs ?
+    kernel.kernelBuild.pkgs
+      or (throw "eBPF compilation requires the selected kernel build package set"),
+  bpftool ? kernelBuildPkgs.bpftools,
   libbpf ? pkgs.libbpf,
   elfutils ? pkgs.elfutils,
   zlib ? pkgs.zlib,
@@ -25,7 +28,9 @@
 }:
 
 let
-  inherit (pkgs) clang;
+  kernelStdenv = kernelBuildPkgs.stdenv;
+  kernelLibbpf = kernelBuildPkgs.libbpf;
+  clang = kernelBuildPkgs.clang;
 
   progNames = builtins.attrNames programs;
   programConfigs = lib.mapAttrs (
@@ -37,19 +42,19 @@ let
   ) programs;
 
   # Generate vmlinux.h from kernel BTF
-  vmlinux_h = stdenv.mkDerivation {
+  vmlinux_h = kernelStdenv.mkDerivation {
     name = "ebpf-vmlinux-h-${kernel.modDirVersion}";
     nativeBuildInputs = [ bpftool ];
     buildCommand = ''
       mkdir -p $out/include
-      bpftool btf dump file ${kernel.dev}/vmlinux format c > $out/include/vmlinux.h
+      ${bpftool}/bin/bpftool btf dump file ${kernel.dev}/vmlinux format c > $out/include/vmlinux.h
     '';
   };
 
   # Compile a single BPF program to .bpf.o
   compileBpf =
     name:
-    stdenv.mkDerivation {
+    kernelStdenv.mkDerivation {
       name = "ebpf-${name}-bpf-o-${kernel.modDirVersion}";
       source = import ../../livepatches/ebpf/source.nix name;
       dontUnpack = true;
@@ -61,10 +66,10 @@ let
         mkdir -p out
         cp "$source" ${name}.bpf.c
 
-        clang -g -O2 -target bpf \
+        ${clang}/bin/clang -g -O2 -target bpf \
           -D__TARGET_ARCH_x86 \
           -I${vmlinux_h}/include \
-          -I${libbpf}/include \
+          -I${lib.getDev kernelLibbpf}/include \
           -I${kernel.dev}/include \
           -I${kernel.dev}/arch/x86/include \
           -I${kernel.dev}/arch/x86/include/generated \
@@ -84,12 +89,12 @@ let
   # Generate skeleton header from .bpf.o
   genSkel =
     name: bpfObj:
-    stdenv.mkDerivation {
+    kernelStdenv.mkDerivation {
       name = "ebpf-${name}-skel-${kernel.modDirVersion}";
       nativeBuildInputs = [ bpftool ];
       buildCommand = ''
         mkdir -p $out
-        bpftool gen skeleton ${bpfObj}/${name}.bpf.o > $out/${name}.skel.h
+        ${bpftool}/bin/bpftool gen skeleton ${bpfObj}/${name}.bpf.o > $out/${name}.skel.h
       '';
     };
 
@@ -197,12 +202,12 @@ let
         PROGRAMS_TABLE
 
         # Compile the loader
-        gcc -g -O2 -Wall \
-          -I${libbpf}/include \
+        ${stdenv.cc}/bin/${stdenv.cc.targetPrefix}cc -g -O2 -Wall \
+          -I${lib.getDev libbpf}/include \
           -c loader.c \
           -o loader.o
 
-        gcc loader.o \
+        ${stdenv.cc}/bin/${stdenv.cc.targetPrefix}cc loader.o \
           -L${libbpf}/lib \
           -lbpf -lelf -lz \
           -o ebpf-loader

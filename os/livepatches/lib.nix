@@ -1294,7 +1294,10 @@ let
         ) [ ] sortedDescriptors
       );
 
-  normalizeCompatibility =
+  # Catalog applicability validates every declaration before selecting targets.
+  # Only the two comparisons requiring the current batch can be deferred.
+  normalizeCompatibilityFor =
+    requireCurrent:
     { batch, declaration }:
     let
       context = "${batch.release} compatibility";
@@ -1386,6 +1389,9 @@ let
           (require context (builtins.isAttrs entry) "entry must be an attribute set")
           (onlyAttrs context [ "canonical" "artifact" "equivalence" "acceptedBoots" ] entry)
           (require context (builtins.isList acceptedBoots) "acceptedBoots must be a list")
+          # A singleton uniqueness check need not evaluate its element. Force
+          # boot validation even when catalog applicability omits this entry.
+          (builtins.deepSeq normalizedBoots true)
           (require context (uniqueList (
             map (boot: boot.kernelImage) normalizedBoots
           )) "duplicate or conflicting accepted boot image")
@@ -1410,11 +1416,20 @@ let
             "closureSha256"
             "buildIdSha256"
           ]) "invalid artifact digest")
+          (require context (validId canonical.targetId) "invalid canonical target ID")
           (require context (
-            canonical.moduleName == batch.moduleName
-            && canonical.inputDigest == batch.inputDigest
-            && canonical.targetId == batch.kernelTarget.id
-            && canonical.manifestSha256 == builtins.hashString "sha256" (builtins.toJSON batch.manifest)
+            canonical.moduleName == "lp_${
+              replaceStrings [ "." ] [ "" ] batch.kernelTarget.kernelVersion
+            }_${toString batch.releaseOrdinal}_${builtins.substring 0 12 canonical.inputDigest}"
+          ) "canonical module name does not bind its exact release and digest")
+          (require context (
+            !requireCurrent
+            || (
+              canonical.moduleName == batch.moduleName
+              && canonical.inputDigest == batch.inputDigest
+              && canonical.targetId == batch.kernelTarget.id
+              && canonical.manifestSha256 == builtins.hashString "sha256" (builtins.toJSON batch.manifest)
+            )
           ) "canonical identity does not match the exact configured batch")
           (require context (
             all storePath [
@@ -1451,7 +1466,8 @@ let
             ]
           ) "invalid build-ID note")
           (require context (
-            builtins.hashString "sha256" (builtins.toJSON retainedManifest) == artifact.manifestSha256
+            !requireCurrent
+            || (builtins.hashString "sha256" (builtins.toJSON retainedManifest) == artifact.manifestSha256)
           ) "retained manifest differs beyond the declared builder identity")
           (require context (
             builtins.isAttrs equivalence
@@ -1468,7 +1484,7 @@ let
             && isNonEmptyString equivalence.reference
             && sha equivalence.elfSectionComparisonSha256
           ) "unsupported equivalence scope")
-        ] normalizedEntry
+        ] (if requireCurrent then normalizedEntry else entry)
       ) variants;
     in
     checked [
@@ -1483,6 +1499,8 @@ let
         map (entry: entry.artifact.producer) normalized
       )) "duplicate compatibility artifact")
     ] normalized;
+
+  normalizeCompatibility = normalizeCompatibilityFor true;
 
   normalizeCatalog =
     {
@@ -1501,17 +1519,21 @@ let
       index: unit:
       let
         batch = builtins.elemAt normalized index;
+        declaration =
+          unit.compatibility or {
+            schemaVersion = 1;
+            variants = [ ];
+          };
+        validated = normalizeCompatibilityFor false { inherit batch declaration; };
       in
       {
         inherit batch;
         inherit (unit) documentation qualification;
         compatibility = normalizeCompatibility {
           inherit batch;
-          declaration =
-            unit.compatibility or {
-              schemaVersion = 1;
-              variants = [ ];
-            };
+          declaration = declaration // {
+            variants = filter (entry: entry.canonical.targetId == batch.kernelTarget.id) validated;
+          };
         };
       }
     ) selectedUnits;

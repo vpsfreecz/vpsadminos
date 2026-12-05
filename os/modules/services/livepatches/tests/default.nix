@@ -80,6 +80,7 @@ let
     overrides:
     pkgs.callPackage ../../../../packages/linux/generic.nix (
       {
+        kernelBuild = stableKernel.kernelBuild;
         src = stableKernel.src;
         # Evaluation-only exercise of the provider's known metadata shape.
         version = "6.12.0";
@@ -461,6 +462,149 @@ let
     !(builtins.tryEval (
       builtins.deepSeq (livepatchLib.normalizeCompatibility { inherit batch declaration; }) true
     )).success;
+  otherConfiguredTarget = livepatchLib.mkConfiguredTarget {
+    kernel = mkKernel fixtureKernelVersion "different-target";
+    kernelVersion = fixtureKernelVersion;
+    toolchain = "/nix/store/synthetic-other-toolchain";
+    zfsBuiltinPkg = null;
+  };
+  scopeCompatibility =
+    target: declaration:
+    (builtins.head (
+      livepatchLib.normalizeCatalog {
+        inherit builder target;
+        catalog = [ (catalogUnit // { compatibility = declaration; }) ];
+      }
+    )).compatibility;
+  invalidScopedCompatibility =
+    target: declaration:
+    !(builtins.tryEval (builtins.deepSeq (scopeCompatibility target declaration) true)).success;
+  offTargetMutations = [
+    { extra = true; }
+    { canonical = { }; }
+    { artifact = { }; }
+    { acceptedBoots = false; }
+    {
+      canonical = legacyCompatibility.canonical // {
+        targetId = "Invalid_target";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        targetId = null;
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        moduleName = "wrong";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        buildIdHex = "zz";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        buildIdHex = "zz";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        producer = "/tmp/mutable";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        deriver = legacyCompatibility.artifact.producer;
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        kpatchBuild = "/tmp/mutable";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        narUrl = "https://untrusted.invalid/fixture.nar";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        narSize = 0;
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        moduleName = "wrong";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        installPath = "../wrong";
+      };
+    }
+    {
+      equivalence = legacyCompatibility.equivalence // {
+        extra = true;
+      };
+    }
+    {
+      equivalence = legacyCompatibility.equivalence // {
+        scope = "same-version";
+      };
+    }
+    {
+      acceptedBoots = [
+        ((builtins.head legacyCompatibility.acceptedBoots) // { kernelNotesSha256 = "bad"; })
+      ];
+    }
+  ]
+  ++
+    map
+      (field: {
+        canonical = legacyCompatibility.canonical // {
+          ${field} = "bad";
+        };
+      })
+      [
+        "inputDigest"
+        "manifestSha256"
+        "moduleSha256"
+      ]
+  ++
+    map
+      (field: {
+        artifact = legacyCompatibility.artifact // {
+          ${field} = "bad";
+        };
+      })
+      [
+        "narSha256"
+        "inputDigest"
+        "producerDigest"
+        "moduleSha256"
+        "manifestSha256"
+        "inspectionSha256"
+        "closureSha256"
+        "buildIdSha256"
+      ];
+  offTargetBootMutations =
+    map
+      (mutation: {
+        acceptedBoots = [ ((builtins.head legacyCompatibility.acceptedBoots) // mutation) ];
+      })
+      [
+        { extra = true; }
+        { kernelImage = "/tmp/mutable"; }
+        { kernelImageSha256 = "bad"; }
+        { sourceRevision = "bad"; }
+        { nixpkgsRevision = "bad"; }
+      ]
+    ++ [
+      { acceptedBoots = [ { } ]; }
+      { acceptedBoots = legacyCompatibility.acceptedBoots ++ legacyCompatibility.acceptedBoots; }
+    ];
   mutateLegacyPackage =
     name: mutation:
     pkgs.runCommand name { nativeBuildInputs = [ pkgs.jq ]; } ''
@@ -1023,6 +1167,7 @@ let
           options = {
             boot.kernelPackage = lib.mkOption { type = lib.types.attrs; };
             boot.kernelVersion = lib.mkOption { type = lib.types.str; };
+            boot.kernelBuild = lib.mkOption { type = lib.types.raw; };
             boot.postBootCommands = lib.mkOption {
               type = lib.types.lines;
               default = "";
@@ -1053,6 +1198,7 @@ let
             boot = {
               inherit kernelPackage;
               inherit kernelVersion;
+              kernelBuild.pkgs = pkgs;
               zfsBuiltin = false;
             };
             services.live-patches = {
@@ -1382,6 +1528,116 @@ assert
 assert
   stableProductionConfig.system.build.livePatchModules.${stableRelease}.targetIdentity
   == stableConfiguredTarget.targetBuild.identity;
+assert otherConfiguredTarget.kernelTarget.id != batch.kernelTarget.id;
+assert scopeCompatibility otherConfiguredTarget.kernelTarget compatibilityDeclaration == [ ];
+assert
+  builtins.length (scopeCompatibility configuredTarget.kernelTarget compatibilityDeclaration) == 1;
+assert
+  !(builtins.tryEval (
+    builtins.deepSeq (livepatchLib.normalizeCompatibility {
+      batch = batch // {
+        kernelTarget = otherConfiguredTarget.kernelTarget;
+      };
+      declaration = compatibilityDeclaration;
+    }) true
+  )).success;
+assert builtins.all (
+  mutation:
+  if
+    invalidScopedCompatibility otherConfiguredTarget.kernelTarget {
+      schemaVersion = 1;
+      variants = [ (legacyCompatibility // mutation) ];
+    }
+  then
+    true
+  else
+    throw "off-target mutation was accepted: ${builtins.toJSON mutation}"
+) (offTargetMutations ++ offTargetBootMutations);
+assert builtins.all
+  (declaration: invalidScopedCompatibility otherConfiguredTarget.kernelTarget declaration)
+  [
+    (compatibilityDeclaration // { schemaVersion = 2; })
+    (compatibilityDeclaration // { extra = true; })
+    {
+      schemaVersion = 1;
+      variants = false;
+    }
+    {
+      schemaVersion = 1;
+      variants = [ false ];
+    }
+    {
+      schemaVersion = 1;
+      variants = [
+        legacyCompatibility
+        legacyCompatibility
+      ];
+    }
+    {
+      schemaVersion = 1;
+      variants = [
+        legacyCompatibility
+        (
+          legacyCompatibility
+          // {
+            artifact = legacyCompatibility.artifact // {
+              producer = "/nix/store/cccccccccccccccccccccccccccccccc-another-producer";
+            };
+          }
+        )
+      ];
+    }
+    {
+      schemaVersion = 1;
+      variants = [
+        legacyCompatibility
+        (
+          legacyCompatibility
+          // {
+            artifact = legacyCompatibility.artifact // {
+              inputDigest = builtins.hashString "sha256" "different artifact";
+              moduleName = "lp_612113_1_${
+                builtins.substring 0 12 (builtins.hashString "sha256" "different artifact")
+              }";
+              installPath = "lib/modules/6.12.113/extra/lp_612113_1_${
+                builtins.substring 0 12 (builtins.hashString "sha256" "different artifact")
+              }.ko";
+            };
+          }
+        )
+      ];
+    }
+  ];
+assert builtins.all
+  (
+    mutation:
+    invalidScopedCompatibility configuredTarget.kernelTarget {
+      schemaVersion = 1;
+      variants = [ (legacyCompatibility // mutation) ];
+    }
+  )
+  [
+    {
+      canonical = legacyCompatibility.canonical // {
+        moduleName = "wrong";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        inputDigest = builtins.hashString "sha256" "different";
+      };
+    }
+    {
+      canonical = legacyCompatibility.canonical // {
+        manifestSha256 = builtins.hashString "sha256" "different";
+      };
+    }
+    {
+      artifact = legacyCompatibility.artifact // {
+        manifestSha256 = builtins.hashString "sha256" "different";
+      };
+    }
+  ];
 assert compatibilityConfig.boot.postBootCommands == "";
 assert !(compatibilityConfig.system.activationScripts ? livePatches);
 assert compatibilityMetadata.schemaVersion == 3;

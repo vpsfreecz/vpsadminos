@@ -26,7 +26,8 @@ let
   buildEnable = (patchVersion > 0) && cfg.enable;
 
   kernel = config.boot.kernelPackage;
-  kpatch-build = pkgs.callPackage (import ../../../packages/kpatch-build/default.nix) { };
+  kernelPkgs = config.boot.kernelBuild.pkgs;
+  kpatch-build = kernelPkgs.callPackage (import ../../../packages/kpatch-build/default.nix) { };
 
   livepatchLib = import ../../../livepatches/lib.nix { inherit lib; };
   registeredCatalog =
@@ -69,7 +70,7 @@ let
       };
   livepatchModule =
     if livepatchTest == null then
-      pkgs.callPackage ../../../packages/livepatch-module/default.nix { }
+      kernelPkgs.callPackage ../../../packages/livepatch-module/default.nix { }
     else
       livepatchTest.livepatchModule;
   genericDeployments = imap0 (
@@ -200,19 +201,16 @@ let
       # Stripping can therefore renumber .symtab without updating the symbol
       # indices stored in those sections, corrupting the module at load time.
       dontStrip = true;
-      depsBuildBuild = [ pkgs.stdenv.cc ];
+      depsBuildBuild = [ kernelPkgs.buildPackages.stdenv.cc ];
 
       buildPhase = ''
         # Retain kpatch's object-pair temp tree and build.log until installPhase
         # copies the existing evidence set.  DEBUG=0 deletes both on success.
         export DEBUG=1
 
-        # Boot-line toolchain lock (agent0 :324/:328/:340): kpatch-build resolves
-        # gcc/ld/readelf/objcopy via PATH, so the kpatch-build invocation below is run
-        # with the boot-line gcc-wrapper-15.2.0 prefixed to PATH. The override is scoped
-        # to that command only: a buildPhase-wide PATH/CC override broke the ZFS builtin
-        # prep's kernel test compile (build #4), while this scope keeps the compiler
-        # check and the kernel compile kpatch-build drives on the boot-line toolchain.
+        export CC=${kernelPkgs.stdenv.cc}/bin/${kernelPkgs.stdenv.cc.targetPrefix}cc
+        export HOSTCC=${kernelPkgs.buildPackages.stdenv.cc}/bin/${kernelPkgs.buildPackages.stdenv.cc.targetPrefix}cc
+        export LD=${kernelPkgs.stdenv.cc.bintools}/bin/${kernelPkgs.stdenv.cc.bintools.targetPrefix}ld
 
         # prepare kpatch-build and its environment
         export CCACHE_UMASK=007
@@ -322,7 +320,7 @@ let
       '';
     };
 
-  patches = pkgs.callPackage buildLivePatch {
+  patches = kernelPkgs.callPackage buildLivePatch {
     inherit availablePatchesList availablePatchTargets;
     availablePatchSources = availablePatches.patchSources;
   };
