@@ -1,6 +1,8 @@
 import ../../make-test.nix (
   { pkgs }:
   let
+    perf = pkgs.perf;
+
     tracework = pkgs.stdenv.mkDerivation {
       pname = "vpsadminos-tracework";
       version = "1";
@@ -3514,6 +3516,8 @@ import ../../make-test.nix (
               set -eu
               echo marker >/tmp/vpsadminos-tracing-marker
               rm -f /tmp/perf.data /tmp/perf.script /tmp/perf.folded /tmp/perf.svg /tmp/perf.err /tmp/perf.list
+              rm -rf /tmp/perf.firstfault.source
+              rm -f /tmp/perf.firstfault.gdb.commands /tmp/perf.firstfault.gdb.log
               rm -f /tmp/perf.record.*.strace
               perf list --raw-dump >/tmp/perf.list 2>/tmp/perf.list.err || true
               printf 'perf_event_paranoid_inside_ct=%s\n' "$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo unavailable)"
@@ -3624,7 +3628,122 @@ import ../../make-test.nix (
                 fi
               }
 
+              # Temporary status-139 first-fault evidence; fold this into the fix.
+              record_perf_firstfault() {
+                event=$1
+                perf_wrapper=$(readlink -f "$(command -v perf)")
+                perf_binary=$(readlink -f "$(dirname "$perf_wrapper")/.perf-wrapped")
+                perf_shell=$(sed -n '1{s/^#![[:space:]]*//;s/[[:space:]].*$//;p}' "$perf_wrapper")
+                tracework_binary=$(readlink -f "$(command -v tracework)")
+                gdb=${pkgs.gdb}/bin/gdb
+                readelf=${pkgs.binutils-unwrapped}/bin/readelf
+                source_root=/tmp/perf.firstfault.source
+                commands=/tmp/perf.firstfault.gdb.commands
+                log=/tmp/perf.firstfault.gdb.log
+
+                printf 'perf_gdb_prerequisite=status139 event=%s\n' "$event"
+                printf 'perf_gdb_prerequisite=perf_wrapper path=%s\n' "$perf_wrapper"
+                printf 'perf_gdb_prerequisite=perf_binary path=%s\n' "$perf_binary"
+                printf 'perf_gdb_prerequisite=tracework path=%s\n' "$tracework_binary"
+                test "$perf_wrapper" = ${perf}/bin/perf
+                test "$perf_binary" = ${perf}/bin/.perf-wrapped
+                test "$tracework_binary" = ${tracework}/bin/tracework
+                test -x "$perf_shell"
+                test -x "$gdb"
+                test -f ${perf.src}
+
+                perf_sha256=$(sha256sum "$perf_binary" | awk '{print $1}')
+                build_id=$("$readelf" -n "$perf_binary" \
+                  | awk '/Build ID:/ { print $3; exit }')
+                test -n "$build_id"
+                debug_prefix=$(printf '%s' "$build_id" | cut -c1-2)
+                debug_tail=$(printf '%s' "$build_id" | cut -c3-)
+                debug_file=${perf.debug}/lib/debug/.build-id/$debug_prefix/$debug_tail.debug
+                test -f "$debug_file"
+                printf 'perf_gdb_binary path=%s sha256=%s build_id=%s\n' \
+                  "$perf_binary" "$perf_sha256" "$build_id"
+                printf 'perf_gdb_inputs gdb=%s debug=%s source=%s\n' \
+                  "$gdb" "$debug_file" ${perf.src}
+
+                rm -rf "$source_root"
+                mkdir -p "$source_root"
+                tar -xJf ${perf.src} -C "$source_root" --strip-components=1 \
+                  linux-${perf.version}/tools/perf
+
+                cat >"$commands" <<GDB
+              set pagination off
+              set confirm off
+              set auto-load off
+              set debuginfod enabled off
+              set disable-randomization off
+              set follow-exec-mode same
+              set follow-fork-mode parent
+              set detach-on-fork on
+              set print thread-events off
+              handle SIGSEGV stop print nopass
+              unset environment LD_LIBRARY_PATH
+              set debug-file-directory ${perf.debug}/lib/debug
+              set substitute-path /build/linux-${perf.version} $source_root
+              directory $source_root/tools/perf
+              file $perf_shell
+              set args $perf_wrapper record -q -B -N --no-bpf-event --no-buildid-mmap --all-user --user-callchains --synth mmap -e $event -F 99 -g --call-graph fp -o /tmp/perf.data -- $tracework_binary 3
+              catch exec
+              run
+              printf "PERF_GDB_EXEC_BOUND\\n"
+              info proc exe
+              continue
+              printf "PERF_FIRSTFAULT_BEGIN\\n"
+              p \\$_siginfo
+              p/x \\$pc
+              info inferior
+              info threads
+              thread apply all bt
+              info registers
+              info proc mappings
+              info symbol \\$pc
+              info line *\\$pc
+              frame
+              x/16i \\$pc-32
+              printf "PERF_FIRSTFAULT_END\\n"
+              kill
+              quit
+              GDB
+
+                set +e
+                timeout --signal=INT --kill-after=10s 180s \
+                  "$gdb" --batch -x "$commands" >"$log" 2>&1
+                gdb_status=$?
+                set -e
+
+                pids=$(
+                  {
+                    pgrep -x '[.]perf-wrapped'
+                    pgrep -x perf
+                    pgrep -x tracework
+                  } 2>/dev/null | sort -u || true
+                )
+                if [ -n "$pids" ]; then
+                  kill $pids 2>/dev/null || true
+                  sleep 1
+                  kill -KILL $pids 2>/dev/null || true
+                fi
+
+                printf 'perf_gdb_status=%s diagnostic_pids=%s\n' \
+                  "$gdb_status" "$pids"
+                cat "$log" >&2
+                if grep -Eq 'received signal SIGSEGV' "$log" \
+                    && grep -Fq 'PERF_FIRSTFAULT_BEGIN' "$log" \
+                    && grep -Fq 'PERF_FIRSTFAULT_END' "$log"; then
+                  printf 'perf_gdb_firstfault=1 status=%s event=%s\n' \
+                    "$gdb_status" "$event"
+                else
+                  printf 'GDB_NONREPRO status=%s event=%s\n' \
+                    "$gdb_status" "$event"
+                fi
+              }
+
               perf_ok=0
+              status139_event=
               for event in cpu-clock:u task-clock:u cycles:u instructions:u cpu-cycles:u; do
                 rm -f /tmp/perf.data /tmp/perf.err
                 safe_event=$(printf '%s' "$event" | tr -c 'A-Za-z0-9_.-' '_')
@@ -3636,6 +3755,11 @@ import ../../make-test.nix (
                   break
                 else
                   status=$?
+                fi
+
+                if [ "$status" -eq 139 ] && [ -z "$status139_event" ]; then
+                  status139_event=$event
+                  printf 'perf_record_first_status139=139 event=%s\n' "$event"
                 fi
 
                 echo "--- stock perf record failed for $event with status $status" >&2
@@ -3654,6 +3778,44 @@ import ../../make-test.nix (
                   echo "--- missing perf record strace for $event" >&2
                 fi
               done
+              if [ "$perf_ok" = 0 ] && [ -n "$status139_event" ]; then
+                set +e
+                (
+                  set -eu
+                  cleanup_perf_firstfault() {
+                    rc=$?
+                    trap - EXIT HUP INT TERM
+                    set +e
+                    pids=$(
+                      {
+                        pgrep -x '[.]perf-wrapped'
+                        pgrep -x perf
+                        pgrep -x tracework
+                      } 2>/dev/null | sort -u || true
+                    )
+                    if [ -n "$pids" ]; then
+                      kill $pids 2>/dev/null || true
+                      sleep 1
+                      kill -KILL $pids 2>/dev/null || true
+                    fi
+                    rm -rf /tmp/perf.firstfault.source
+                    rm -f /tmp/perf.firstfault.gdb.commands /tmp/perf.data
+                    exit "$rc"
+                  }
+                  trap cleanup_perf_firstfault EXIT
+                  trap 'exit 130' HUP INT TERM
+                  record_perf_firstfault "$status139_event"
+                )
+                firstfault_status=$?
+                set -e
+                if [ "$firstfault_status" -ne 0 ]; then
+                  printf 'GDB_NONREPRO status=diagnostic-%s event=%s\n' \
+                    "$firstfault_status" "$status139_event"
+                  if [ -f /tmp/perf.firstfault.gdb.log ]; then
+                    cat /tmp/perf.firstfault.gdb.log >&2
+                  fi
+                fi
+              fi
               test "$perf_ok" = 1
               printf 'perf_record_event=%s\n' "$(cat /tmp/perf.event)"
               printf 'perf_record_stock_unwrapped=1\n'
