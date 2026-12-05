@@ -13,6 +13,10 @@ let
   modprobeAction = if moduleAutoload.enable then "load" else "deny";
 
   kernelPackages = import ../../packages/linux/packages.nix { inherit config pkgs lib; };
+  selection = {
+    inherit (config.boot) kernelVersion kernelBuildRevision;
+  };
+  kernelBuild = config.boot.kernelBuild;
 
   modprobeWrapper = pkgs.writeScript "kernel-modprobe-wrapper" ''
     #!${pkgs.runtimeShell}
@@ -34,19 +38,18 @@ let
   overrideKernelModprobe = moduleAutoload.log || !moduleAutoload.enable;
 
   # we also need to override zfs/spl via linuxPackagesFor
-  myLinuxPackages = (pkgs.linuxPackagesFor origKernel).extend (
+  myLinuxPackages = (kernelBuild.pkgs.linuxPackagesFor origKernel).extend (
     self: super: {
       zfs =
         if (!zfsBuiltin) then
           (super.callPackage ../../packages/zfs {
             configFile = "kernel";
             kernel = origKernel;
-            rev = kernelPackages.kernels.${config.boot.kernelVersion}.zfs.rev;
-            sha256 = kernelPackages.kernels.${config.boot.kernelVersion}.zfs.sha256;
+            inherit (kernelBuild.definition.zfs) rev sha256;
           }).zfsStable
             {
               enableDebug = config.system.vpsadminos.zfsDebug;
-              extraPatches = kernelPackages.kernels.${config.boot.kernelVersion}.zfs.patches or [ ];
+              extraPatches = kernelBuild.definition.zfs.patches or [ ];
             }
         else
           (super.stdenv.mkDerivation {
@@ -112,6 +115,32 @@ in
       description = "Linux kernel version from available-kernels.nix to use";
     };
 
+    boot.kernelBuildRevision = mkOption {
+      type = types.ints.positive;
+      default = 1;
+      description = "Immutable build revision of the selected kernel";
+    };
+
+    boot.kernelBuild = mkOption {
+      type = types.raw;
+      internal = true;
+      readOnly = true;
+      description = "Native build environment bound to the actual kernel package";
+      default =
+        let
+          binding =
+            origKernel.kernelBuild
+              or (throw "boot.kernelPackage must carry a kernelBuild binding from the selected kernel environment");
+        in
+        if
+          binding.kernelVersion != selection.kernelVersion
+          || binding.revision != selection.kernelBuildRevision
+        then
+          throw "boot.kernelPackage.kernelBuild does not match boot.kernelVersion/kernelBuildRevision"
+        else
+          binding;
+    };
+
     boot.kernelPackage = mkOption {
       type = types.package;
       description = "vpsAdminOS Linux kernel package";
@@ -120,14 +149,14 @@ in
           kernel =
             if zfsBuiltin then
               (kernelPackages.genKernelPackageWithZfsBuiltin {
-                kernelVersion = config.boot.kernelVersion;
+                inherit (selection) kernelVersion kernelBuildRevision;
                 zfsBuiltinPkg = config.boot.zfsBuiltinPkg;
               })
             else
-              kernelPackages.genKernelPackage config.boot.kernelVersion;
+              kernelPackages.genKernelPackage selection;
           # C-only repairs that do not change configuration or generated ABI
           # inputs need not rebuild the kernel used to configure builtins.
-          patches = kernelPackages.kernels.${config.boot.kernelVersion}.postConfigPatches or [ ];
+          patches = (kernelPackages.getKernelBuild selection).definition.postConfigPatches or [ ];
         in
         if patches == [ ] then kernel else kernel.override { postConfigPatches = patches; };
     };
@@ -135,24 +164,28 @@ in
     boot.zfsUserPackage = mkOption {
       type = types.package;
       description = "ZFS userland package";
-      default = kernelPackages.genZfsUserPackage config.boot.kernelVersion;
+      default = kernelPackages.genZfsUserPackage selection;
     };
 
     boot.kernelForBuiltinsConfig = mkOption {
       type = types.package;
       description = "Kernel package for builtins config";
-      default = kernelPackages.genKernelPackage config.boot.kernelVersion;
+      default = kernelPackages.genKernelPackage selection;
     };
 
     boot.zfsBuiltin = mkOption {
       type = types.bool;
-      description = "Build ZFS as a builtin module";
+      description = ''
+        Integrate ZFS into the kernel source instead of building a separate
+        provider. Most recipes compile it in; historical-9e13 retains loadable
+        in-tree ZFS modules.
+      '';
       default = true;
     };
 
     boot.zfsBuiltinPkg = mkOption {
       type = types.package;
-      description = "ZFS builtin package";
+      description = "ZFS source-integration package for the selected kernel recipe";
       default = kernelPackages.genZfsBuiltinPackage kernelForBuiltinsConfig;
     };
 
@@ -178,6 +211,9 @@ in
   };
 
   config = {
+    # Compressed kernels and in-tree modules hide embedded helper references.
+    system.extraDependencies = lib.optional zfsBuiltin kernelBuild.pkgs.util-linux;
+
     boot.kernelParams = [
       "net.ifnames=0"
       "cgroup.memory=nokmem"

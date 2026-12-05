@@ -5,14 +5,17 @@ import ../../../make-test.nix (
     availableKernels = import ../../../../os/packages/linux/available-kernels.nix {
       inherit (pkgs) lib;
     };
+    kernelBuildRevision = 1;
     nativeAffinity = {
       stable = {
         version = availableKernels.stableKernelVersion;
-        rev = availableKernels.kernels.${availableKernels.stableKernelVersion}.rev;
+        rev =
+          availableKernels.kernels.${availableKernels.stableKernelVersion}.builds.${toString kernelBuildRevision}.rev;
       };
       unstable = {
         version = availableKernels.unstableKernelVersion;
-        rev = availableKernels.kernels.${availableKernels.unstableKernelVersion}.rev;
+        rev =
+          availableKernels.kernels.${availableKernels.unstableKernelVersion}.builds.${toString kernelBuildRevision}.rev;
       };
       probes = import ../vpsadminos/sched-getaffinity-probes.nix { inherit pkgs; };
     };
@@ -32,7 +35,12 @@ import ../../../make-test.nix (
       # Keep the existing 6.18-only quota/cpuset semantics on unstable.
       cgv2 = common.mkMachine {
         cgroupsVersion = 2;
-        extraConfig = { ... }: { boot.qemu.memory = 4096; };
+        extraConfig =
+          { lib, ... }:
+          {
+            boot.qemu.memory = 4096;
+            boot.kernelBuildRevision = lib.mkForce kernelBuildRevision;
+          };
       };
       stable = common.mkMachine {
         cgroupsVersion = 2;
@@ -41,6 +49,7 @@ import ../../../make-test.nix (
           {
             boot.qemu.memory = 4096;
             system.vpsadminos.enableUnstable = lib.mkForce false;
+            boot.kernelBuildRevision = lib.mkForce kernelBuildRevision;
             boot.qemu.extraQemuOptions = [
               "-machine"
               "smp.cpus=8,smp.maxcpus=128,smp.cores=128,smp.threads=1,smp.sockets=1"

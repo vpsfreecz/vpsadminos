@@ -12,6 +12,7 @@ let
     {
       name,
       kernelVersion ? null,
+      kernelBuildRevision ? 1,
     }:
     let
       makeConfig =
@@ -24,7 +25,7 @@ let
                 zfsBuiltin = builtin;
               }
               # The default case must exercise normal kernel selection.
-              // lib.optionalAttrs (kernelVersion != null) { inherit kernelVersion; };
+              // lib.optionalAttrs (kernelVersion != null) { inherit kernelVersion kernelBuildRevision; };
             }
           ];
         }).config;
@@ -34,9 +35,10 @@ let
       selectedVersion = builtin.boot.kernelVersion;
       expectedVersion =
         if kernelVersion == null then availableKernels.stableKernelVersion else kernelVersion;
-      tuple = availableKernels.kernels.${selectedVersion}.zfs;
+      selectedRevision = builtin.boot.kernelBuildRevision;
+      tuple = builtin.boot.kernelBuild.definition.zfs;
       expected = metadata {
-        src = pkgs.fetchFromGitHub {
+        src = builtin.boot.kernelBuild.pkgs.fetchFromGitHub {
           owner = "vpsfreecz";
           repo = "zfs";
           inherit (tuple) rev sha256;
@@ -50,6 +52,7 @@ let
       inherit
         name
         selectedVersion
+        selectedRevision
         expected
         builtinPackage
         externalPackage
@@ -61,7 +64,11 @@ let
         (lib.assertMsg (selectedVersion == expectedVersion) "${name}: unexpected builtin kernel selection")
         (lib.assertMsg (
           external.boot.kernelVersion == selectedVersion
+          && external.boot.kernelBuildRevision == selectedRevision
         ) "${name}: ZFS mode changes kernel selection")
+        (lib.assertMsg (
+          selectedRevision == kernelBuildRevision
+        ) "${name}: unexpected kernel build revision")
         (lib.assertMsg (
           builtinPackage == expected
         ) "${name}: builtin ZFS differs from the declared source or ordered patches")
@@ -77,12 +84,16 @@ let
   selections = [
     (checkSelection { name = "default"; })
   ]
-  ++ map (
+  ++ lib.concatMap (
     kernelVersion:
-    checkSelection {
-      name = kernelVersion;
-      inherit kernelVersion;
-    }
+    map (
+      revision:
+      checkSelection {
+        name = "${kernelVersion}-r${revision}";
+        inherit kernelVersion;
+        kernelBuildRevision = builtins.fromJSON revision;
+      }
+    ) (builtins.attrNames availableKernels.kernels.${kernelVersion}.builds)
   ) (builtins.attrNames availableKernels.kernels);
   assertions = lib.concatMap (selection: selection.assertions) selections;
 in

@@ -148,32 +148,39 @@ import ../../make-test.nix (
               pkgs
               ;
           };
-          kernelVersion = kernelPackages.defaultVersion;
-          kernelDef = kernelPackages.kernels.${kernelVersion};
+          inherit (config.boot) kernelVersion kernelBuildRevision;
+          kernelBuild = kernelPackages.getKernelBuild { inherit kernelVersion kernelBuildRevision; };
+          kernelPkgs = kernelBuild.pkgs;
+          kernelDef = kernelBuild.definition;
           kernelFeatures = kernelDef.features or { };
-          kernelSource = pkgs.fetchurl {
+          kernelSource = kernelPkgs.fetchurl {
             url = "https://github.com/vpsfreecz/linux/archive/${kernelDef.rev}.tar.gz";
             sha256 = kernelDef.sha256;
           };
-          faultConfig = with lib.kernel; {
+          faultConfig = with kernelPkgs.lib.kernel; {
             FUNCTION_ERROR_INJECTION = yes;
             FAULT_INJECTION = yes;
             FAULT_INJECTION_DEBUG_FS = yes;
             FAIL_FUNCTION = yes;
           };
-          faultKernel = pkgs.callPackage ../../../os/packages/linux/generic.nix (rec {
+          faultKernel = kernelPkgs.callPackage ../../../os/packages/linux/generic.nix (rec {
+            inherit kernelBuild;
             version = kernelVersion;
             modDirVersion = version;
             extraMeta.branch = lib.concatStringsSep "." (lib.take 2 (lib.splitString "." version));
             src = kernelSource;
             kernelPatches = [
-              pkgs.kernelPatches.bridge_stp_helper
+              kernelPkgs.kernelPatches.bridge_stp_helper
+            ]
+            ++ (kernelDef.kernelPatches or [ ])
+            ++ [
               {
                 name = "preinit-net-fault-injection";
                 patch = preinitNetFaultPatch;
               }
             ];
             features = kernelFeatures;
+            postConfigPatches = kernelDef.postConfigPatches or [ ];
             structuredExtraConfig = (kernelDef.structuredExtraConfig or { }) // faultConfig;
             zfsBuiltinPkg = null;
           });
@@ -187,7 +194,6 @@ import ../../make-test.nix (
             pkgs.util-linux
           ];
 
-          boot.kernelVersion = lib.mkForce kernelVersion;
           boot.kernelPackage = lib.mkForce faultKernel;
           boot.zfsBuiltin = lib.mkForce false;
         };

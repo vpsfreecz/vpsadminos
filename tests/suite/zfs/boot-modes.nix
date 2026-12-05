@@ -13,6 +13,7 @@ import ../../make-test.nix (
           gnugrep
         ];
         environment.etc = {
+          "zfs-boot-mode".text = "${if config.boot.zfsBuiltin then "builtin" else "external"}\n";
           "zfs-boot-mode-module-package".text =
             let
               package =
@@ -20,13 +21,14 @@ import ../../make-test.nix (
             in
             "${package}\n";
           "zfs-boot-mode-kernel-release".text = "${config.boot.kernelPackage.modDirVersion}\n";
+          "zfs-boot-mode-kernel-config".source = config.boot.kernelPackage.configfile;
         };
       };
   in
   {
     name = "zfs-boot-modes";
     schedulingCost = 1;
-    description = "Default-kernel ZFS boot and data operations with builtin and external modules";
+    description = "Default-kernel ZFS boot and data operations with source-integrated and external providers";
     tags = [ "ci" ];
 
     # Keep normal kernel selection in both configurations. Metadata parity is
@@ -51,12 +53,12 @@ import ../../make-test.nix (
             base_release = host.succeeds('cat /etc/zfs-boot-mode-kernel-release')[1].strip
             kernel_state = assert_stable_kernel_livepatch(host, base_release)
             host.succeeds('test -d /sys/module/zfs/parameters')
-            # The retained default kernel supplies loadable in-tree ZFS.
-            # Check configured resolver provenance; this does not identify the
-            # bytes of the already-loaded module.
-            host.succeeds("grep -q '^zfs ' /proc/modules")
+            expect(host.succeeds('cat /etc/zfs-boot-mode')[1].strip).to eq(mode.to_s)
+            # Check each configured provider in its actual mode; resolver
+            # provenance does not identify the bytes of an already-loaded module.
             _, provenance = host.succeeds("release=#{Shellwords.escape(kernel_state.fetch(:base_release))}\n" + <<~'SH')
               set -eu
+              mode=$(cat /etc/zfs-boot-mode)
               package=$(cat /etc/zfs-boot-mode-module-package)
               test "$(readlink -f -- "$package")" = "$package"
               module_dir="$package/lib/modules/$release"
@@ -66,6 +68,23 @@ import ../../make-test.nix (
               tmp=$(mktemp -d)
               trap 'rm -rf -- "$tmp"' EXIT
               find "$module_dir" -name 'zfs.ko*' -print > "$tmp/candidates"
+              if [ "$mode" = builtin ] && grep -qx 'CONFIG_ZFS=y' /etc/zfs-boot-mode-kernel-config; then
+                grep -Fx 'CONFIG_ZFS=y' /etc/zfs-boot-mode-kernel-config
+                test "$(grep -c '^zfs ' /proc/modules)" -eq 0
+                test ! -s "$tmp/candidates"
+                grep -Eq '(^|/)zfs\.ko$' "$module_dir/modules.builtin"
+                printf 'Configured kernel contains builtin ZFS; no loadable ZFS module\n'
+                exit 0
+              fi
+              if [ "$mode" = builtin ]; then
+                # The historical source integration retains loadable ZFS in
+                # the kernel output, rather than a separate provider package.
+                grep -Fx 'CONFIG_ZFS=m' /etc/zfs-boot-mode-kernel-config
+              else
+                test "$mode" = external
+                test "$(grep -c '^CONFIG_ZFS=y$' /etc/zfs-boot-mode-kernel-config)" -eq 0
+              fi
+              grep -q '^zfs ' /proc/modules
               test "$(wc -l < "$tmp/candidates")" -eq 1
               IFS= read -r candidate < "$tmp/candidates"
               module=$(readlink -f -- "$candidate")

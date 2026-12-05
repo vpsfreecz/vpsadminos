@@ -11,6 +11,8 @@
   url,
   sha256,
   features,
+  kernelBuild,
+  kernelPatches ? [ ],
   structuredExtraConfig ? { },
   postConfigPatches ? [ ],
   zfsBuiltinPkg ? null,
@@ -19,10 +21,13 @@
 
 with lib;
 
+let
+  revisionPatches = kernelPatches;
+in
 callPackage ./generic.nix (rec {
   version = kernelVersion;
 
-  inherit zfsBuiltinPkg;
+  inherit zfsBuiltinPkg kernelBuild;
 
   # modDirVersion needs to be x.y.z, will automatically add .0 if needed
   modDirVersion = concatStrings (intersperse "." (take 3 (splitString "." "${version}.0")));
@@ -53,7 +58,7 @@ callPackage ./generic.nix (rec {
   kernelPatches = [
     pkgs.kernelPatches.bridge_stp_helper
   ]
-  ++ ((import ./kernel-specific.nix { inherit lib; }).${kernelVersion}.kernelPatches or [ ]);
+  ++ revisionPatches;
 
   inherit structuredExtraConfig postConfigPatches;
 

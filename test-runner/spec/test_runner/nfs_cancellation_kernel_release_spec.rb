@@ -131,11 +131,12 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
 
   def evaluate_stable_metadata
     source = File.join(REPO_ROOT, 'os/packages/linux/available-kernels.nix')
+    library = File.join(ENV.fetch('TEST_RUNNER_NIXPKGS_PATH'), 'lib')
     expression = <<~NIX
       let
-        lib = import <nixpkgs/lib>;
+        lib = import (builtins.toPath #{library.to_json});
         available = import (builtins.toPath #{source.to_json}) { inherit lib; };
-        selected = available.kernels.${available.stableKernelVersion};
+        selected = available.kernels.${available.stableKernelVersion}.builds."1";
       in {
         release = available.stableKernelVersion;
         revision = selected.rev;
@@ -146,6 +147,7 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
       }
     NIX
     output, error, status = Open3.capture3(
+      { 'NIX_PATH' => '' },
       'nix-instantiate', '--eval', '--strict', '--json', '--expr', expression
     )
     raise "stable kernel metadata evaluation failed: #{error}" unless status.success?
@@ -741,13 +743,14 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     expect(stable_metadata.fetch('zfsPatches')).not_to be_empty
     expect(wrapper_source).to include('inherit (availableKernels) stableKernelVersion;')
     expect(wrapper_source).to include(
-      'stableKernel = availableKernels.kernels.${stableKernelVersion};'
+      'stableKernel = availableKernels.kernels.${stableKernelVersion}.builds."1";'
     )
     expect(wrapper_source).to include('expectedKernelRelease = stableKernelVersion;')
     expect(wrapper_source).to include('expectedKernelRevision = stableKernel.rev;')
     expect(wrapper_source).to include(
       'boot.kernelVersion = lib.mkForce stableKernelVersion;'
     )
+    expect(wrapper_source).to include('boot.kernelBuildRevision = lib.mkForce 1;')
     metadata.each { |literal| expect(wrapper_source).not_to include(literal) }
     expect(wrapper_source).not_to include('mkKernel')
     expect(wrapper_source).not_to include('zfsBuiltin')

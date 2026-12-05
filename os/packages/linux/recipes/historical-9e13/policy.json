@@ -1,0 +1,12 @@
+{
+  "bindNativeTools": true,
+  "preserveTargetSymvers": true,
+  "mergeZfsFeatures": true,
+  "protectedSources": [
+    "os/packages/linux/recipes/historical-9e13/environment.nix",
+    "os/packages/linux/recipes/historical-9e13/default.nix",
+    "os/packages/linux/recipes/historical-9e13/generic.nix",
+    "os/packages/kpatch-build/0007-kpatch-build-preserve-target-symvers.patch",
+    "os/packages/kpatch-build/test-target-symvers.sh"
+  ]
+}

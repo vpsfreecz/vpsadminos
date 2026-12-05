@@ -7,7 +7,8 @@ import ../../../../../make-test.nix (
     availableKernels = import ../../../../../../os/packages/linux/available-kernels.nix {
       inherit lib;
     };
-    kernel = availableKernels.kernels.${kernelVersion};
+    kernelBuildRevision = 1;
+    kernel = availableKernels.kernels.${kernelVersion}.builds.${toString kernelBuildRevision};
     releases = map (ordinal: "${kernelVersion}.${toString ordinal}") (lib.range 1 7);
 
     probes = import ../../../../../suite/kernel/vpsadminos/sched-getaffinity-probes.nix {
@@ -31,6 +32,7 @@ import ../../../../../make-test.nix (
           # Keep this exact target under foreign captures so the regression
           # inventory excludes it as configuration-bypassed.
           boot.kernelVersion = lib.mkForce kernelVersion;
+          boot.kernelBuildRevision = lib.mkForce kernelBuildRevision;
           boot.qemu.extraQemuOptions = [
             "-machine"
             "smp.cpus=8,smp.maxcpus=128,smp.cores=128,smp.threads=1,smp.sockets=1"

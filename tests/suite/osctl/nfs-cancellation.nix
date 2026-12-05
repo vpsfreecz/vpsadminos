@@ -5,7 +5,8 @@ import ../../make-test.nix (
       inherit (pkgs) lib;
     };
     inherit (availableKernels) stableKernelVersion;
-    stableKernel = availableKernels.kernels.${stableKernelVersion};
+    # This fixture follows the stable default, whose build revision is always 1.
+    stableKernel = availableKernels.kernels.${stableKernelVersion}.builds."1";
   in
   import ./nfs-cancellation-common.nix {
     inherit pkgs;
@@ -21,6 +22,7 @@ import ../../make-test.nix (
         { lib, ... }:
         {
           boot.kernelVersion = lib.mkForce stableKernelVersion;
+          boot.kernelBuildRevision = lib.mkForce 1;
           services.nfs.server.enable = true;
           osctl.exportfs.enable = true;
           services.live-patches.enable = false;
