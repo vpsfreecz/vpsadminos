@@ -5,6 +5,17 @@
 }:
 
 let
+  network = [
+    { type = "user"; }
+    { type = "socket"; }
+  ];
+  serverAddress = "192.168.10.12";
+  clientAddress = "192.168.10.11";
+  availableKernels = import ../../../../../../../os/packages/linux/available-kernels.nix {
+    inherit (pkgs) lib;
+  };
+  inherit (availableKernels) stableKernelVersion;
+  stableKernel = availableKernels.kernels.${stableKernelVersion}.builds."1";
   rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
     inherit (pkgs) lib;
   };
@@ -25,7 +36,9 @@ let
       test "$(findmnt -rn -o ID --mountpoint "$mount_main")" = "$(cat "$state/mount-id")" \
         || fail "persistent mount was replaced"
       findmnt -rn -o OPTIONS --mountpoint "$mount_main" | tr ',' '\n' | grep -Fx 'vers=4.1' >/dev/null
-      test "$(cat /proc/fs/nfsd/threads)" -gt 0 || fail "nfsd is not running"
+      findmnt -rn -o OPTIONS --mountpoint "$mount_main" | tr ',' '\n' | grep -Fx 'proto=tcp' >/dev/null
+      test "$(findmnt -rn -o FSTYPE --mountpoint "$mount_main")" = nfs4
+      test "$(findmnt -rn -o SOURCE --mountpoint "$mount_main")" = ${serverAddress}:/
     }
 
     integrity() {
@@ -43,45 +56,29 @@ let
       awk '{ print int($1) }' /proc/uptime
     }
 
-    nfsd_timer() {
-      if test -r "$1"; then
-        tr -d '\n' < "$1"
-      else
-        printf 'unavailable'
-      fi
-    }
-
     readiness_snapshot() {
       readiness_phase=$1
       readiness_now=$(monotonic_seconds)
       readiness_elapsed=$((readiness_now - readiness_started))
-      readiness_grace=$(nfsd_timer /proc/fs/nfsd/nfsv4gracetime)
-      readiness_lease=$(nfsd_timer /proc/fs/nfsd/nfsv4leasetime)
-      printf 'phase=%s\nelapsed=%s\ngrace=%s\nlease=%s\n' \
-        "$readiness_phase" "$readiness_elapsed" "$readiness_grace" "$readiness_lease" \
+      printf 'phase=%s\nelapsed=%s\n' "$readiness_phase" "$readiness_elapsed" \
         > "$state/readiness.$$"
       mv -T "$state/readiness.$$" "$state/readiness"
     }
 
     readiness_emit() {
       readiness_snapshot "$1"
-      printf 'readiness phase=%s elapsed=%ss grace=%s lease=%s\n' \
-        "$readiness_phase" "$readiness_elapsed" "$readiness_grace" "$readiness_lease"
+      printf 'readiness phase=%s elapsed=%ss\n' "$readiness_phase" "$readiness_elapsed"
     }
 
     readiness_failure() {
       readiness_status=$1
       set +e
       readiness_snapshot "$readiness_phase"
-      printf 'nfsd-sequence-operation: readiness failed phase=%s status=%s elapsed=%ss grace=%s lease=%s\n' \
-        "$readiness_phase" "$readiness_status" "$readiness_elapsed" \
-        "$readiness_grace" "$readiness_lease" >&2
+      printf 'nfsd-sequence-operation: readiness failed phase=%s status=%s elapsed=%ss\n' \
+        "$readiness_phase" "$readiness_status" "$readiness_elapsed" >&2
       printf 'findmnt=' >&2
       timeout --kill-after=1 5 findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS \
         --mountpoint "$mount_main" >&2 || printf 'unavailable\n' >&2
-      printf 'nfsd-threads=' >&2
-      timeout --kill-after=1 5 cat /proc/fs/nfsd/threads >&2 \
-        || printf 'unavailable\n' >&2
       printf 'dmesg-tail:\n' >&2
       timeout --kill-after=1 5 dmesg 2>&1 | tail -n 20 >&2
       exit "$readiness_status"
@@ -94,7 +91,7 @@ let
         install -d -m 0755 "$mount_main" "$mount_fresh"
         ! mountpoint -q "$mount_main" || fail "persistent mount already exists"
         ! mountpoint -q "$mount_fresh" || fail "fresh mount already exists"
-        timeout 30 mount -t nfs -o vers=4.1,proto=tcp 127.0.0.1:/ "$mount_main"
+        timeout 30 mount -t nfs -o vers=4.1,proto=tcp ${serverAddress}:/ "$mount_main"
         findmnt -rn -o ID --mountpoint "$mount_main" > "$state/mount-id"
         mounted
         printf '%s\n' "$seed" > "$state/seed"
@@ -154,7 +151,7 @@ let
       fresh)
         mounted
         ! mountpoint -q "$mount_fresh" || fail "fresh mount already exists"
-        timeout 30 mount -t nfs -o vers=4.1,proto=tcp,nosharecache 127.0.0.1:/ "$mount_fresh"
+        timeout 30 mount -t nfs -o vers=4.1,proto=tcp,nosharecache ${serverAddress}:/ "$mount_fresh"
         cmp "$state/seed" "$mount_fresh/seed"
         printf 'fresh-ordinary-operation\n' > "$state/fresh"
         dd if="$state/fresh" of="$mount_fresh/fresh.tmp" conv=fsync status=none
@@ -178,10 +175,6 @@ let
         ! mountpoint -q "$mount_fresh" || fail "fresh mount still active"
         timeout 30 umount "$mount_main"
         ! mountpoint -q "$mount_main" || fail "persistent mount still active"
-        timeout 30 exportfs -ua
-        timeout 30 rpc.nfsd 0
-        timeout 30 sv stop nfsd
-        test "$(cat /proc/fs/nfsd/threads)" = 0
         ;;
       *) fail "unsupported command" ;;
     esac
@@ -263,21 +256,64 @@ let
       data
     end
 
-    def nfsd_progress(machine, previous = 0)
-      machine.wait_until_succeeds(
+    def nfsd_progress(client, previous = 0)
+      client.wait_until_succeeds(
         "nfsd-sequence-operation checkpoint | awk -F= '/^operations=/{if ($2 > #{previous}) ok=1} END {exit !ok}'",
         timeout: 30,
       )
-      checkpoint = machine.succeeds('nfsd-sequence-operation checkpoint')[1]
+      checkpoint = client.succeeds('nfsd-sequence-operation checkpoint')[1]
       Integer(checkpoint.match(/^operations=([0-9]+)$/).captures.fetch(0), 10)
     end
 
+    def nfsd_server_snapshot(server, phase)
+      puts "NFSD readiness #{phase}"
+      puts server.succeeds(<<~CMD, timeout: 20)[1]
+        for field in threads nfsv4gracetime nfsv4leasetime; do
+          printf '%s=' "$field"
+          timeout --kill-after=1 3 cat "/proc/fs/nfsd/$field" || true
+        done
+        timeout --kill-after=1 3 sv status nfsd || true
+        timeout --kill-after=1 3 dmesg | tail -n 20
+      CMD
+    rescue StandardError => error
+      warn "NFSD readiness diagnostic failed: #{error}"
+    end
+
+    def nfsd_client_native(client)
+      client.all_succeed(
+        'test "$(uname -r)" = ${stableKernelVersion}',
+        "grep -F '\"kernelSourceRevision\":\"${stableKernel.rev}\"' /etc/vpsadminos/security-evidence.json",
+        'test ! -d /sys/kernel/livepatch || test -z "$(ls -A /sys/kernel/livepatch)"',
+      )
+    end
+
+    def nfsd_boot_tree(server)
+      booted = server.succeeds('readlink -e /run/booted-system')[1].strip
+      native = server.succeeds('readlink -e /run/booted-system/kernel-modules/lib/modules/6.12.48')[1].strip
+      raise 'booted generation is not immutable' unless booted.match?(%r{\A/nix/store/[^/]+\z})
+      raise 'native module tree is not immutable' unless native.match?(%r{\A/nix/store/[^/]+/lib/modules/6\.12\.48\z})
+      [booted, native]
+    end
+
+    boot_tree = nfsd_boot_tree(machine)
+    machine.succeeds('test ! -e /lib/modules/6.12.48.1 && test ! -L /lib/modules/6.12.48.1')
     nfsd_inventory(machine, module_name, 'configured-not-loaded', '6.12.48')
     dmesg_start = machine.succeeds('dmesg | wc -l')[1].to_i
-    prepared = machine.succeeds('nfsd-sequence-operation prepare', timeout: 210)[1]
+    nfs_client.start
+    nfs_client.wait_until_online
+    nfsd_client_native(nfs_client)
+    client_dmesg_start = nfs_client.succeeds('dmesg | wc -l')[1].to_i
+    nfsd_server_snapshot(machine, 'before-prepare')
+    begin
+      prepared = nfs_client.succeeds('nfsd-sequence-operation prepare', timeout: 210)[1]
+    rescue StandardError
+      nfsd_server_snapshot(machine, 'prepare-failed')
+      raise
+    end
+    nfsd_server_snapshot(machine, 'after-prepare')
     checksum = prepared.match(/^checksum=([0-9a-f]{64})$/).captures.fetch(0)
-    machine.succeeds('nfsd-sequence-operation start')
-    native_progress = nfsd_progress(machine)
+    nfs_client.succeeds('nfsd-sequence-operation start')
+    native_progress = nfsd_progress(nfs_client)
 
     machine.succeeds('live-patches load 1', timeout: 240)
     machine.all_succeed(
@@ -287,10 +323,13 @@ let
       'test "$(uname -r)" = 6.12.48.1',
       'sv check nfsd',
     )
+    expect(nfsd_boot_tree(machine)).to eq(boot_tree)
+    expect(machine.succeeds('readlink -e /lib/modules/6.12.48.1')[1].strip).to eq(boot_tree.fetch(1))
     nfsd_inventory(machine, module_name, 'active', '6.12.48.1')
-    forward_progress = nfsd_progress(machine, native_progress)
-    machine.succeeds('nfsd-sequence-operation fresh', timeout: 90)
-    before_reverse = nfsd_progress(machine, forward_progress)
+    nfsd_client_native(nfs_client)
+    forward_progress = nfsd_progress(nfs_client, native_progress)
+    nfs_client.succeeds('nfsd-sequence-operation fresh', timeout: 90)
+    before_reverse = nfsd_progress(nfs_client, forward_progress)
 
     machine.succeeds('live-patches unload 1', timeout: 240)
     machine.all_succeed(
@@ -298,17 +337,28 @@ let
       'test "$(uname -r)" = 6.12.48',
       'sv check nfsd',
     )
+    expect(nfsd_boot_tree(machine)).to eq(boot_tree)
+    machine.succeeds('test ! -e /lib/modules/6.12.48.1 && test ! -L /lib/modules/6.12.48.1')
     nfsd_inventory(machine, module_name, 'configured-not-loaded', '6.12.48')
-    reverse_progress = nfsd_progress(machine, before_reverse)
-    machine.succeeds('nfsd-sequence-operation fresh', timeout: 90)
-    stopped = machine.succeeds('nfsd-sequence-operation stop', timeout: 60)[1]
+    nfsd_client_native(nfs_client)
+    reverse_progress = nfsd_progress(nfs_client, before_reverse)
+    nfs_client.succeeds('nfsd-sequence-operation fresh', timeout: 90)
+    stopped = nfs_client.succeeds('nfsd-sequence-operation stop', timeout: 60)[1]
     expect(stopped.match(/^checksum=([0-9a-f]{64})$/).captures.fetch(0)).to eq(checksum)
     final_progress = Integer(stopped.match(/^operations=([0-9]+)$/).captures.fetch(0), 10)
     expect(final_progress).to be >= reverse_progress
-    machine.succeeds('nfsd-sequence-operation cleanup', timeout: 120)
+    nfs_client.succeeds('nfsd-sequence-operation cleanup', timeout: 120)
+    machine.all_succeed(
+      'timeout 30 exportfs -ua',
+      'timeout 30 rpc.nfsd 0',
+      'timeout 30 sv stop nfsd',
+      'test "$(cat /proc/fs/nfsd/threads)" = 0',
+    )
+    nfsd_client_native(nfs_client)
 
     noise = /BUG:|kernel BUG at|WARNING:|Oops:|general protection fault|[Kk]ernel panic|blocked for more than|soft lockup|hard LOCKUP|(?:rcu|RCU).*stall|livepatch.*(?:error|failed)|NFS:.*(?:fatal|error)|RPC:.*(?:fatal|error)/
     expect(machine.succeeds("dmesg | tail -n +#{dmesg_start + 1}")[1]).not_to match(noise)
+    expect(nfs_client.succeeds("dmesg | tail -n +#{client_dmesg_start + 1}")[1]).not_to match(noise)
     marker = {
       schemaVersion: 1,
       oracleId: 'nfsd-sequence-operation-safety',
@@ -337,6 +387,11 @@ in
     (
       { pkgs, ... }:
       {
+        networking.custom = ''
+          ip addr add ${serverAddress}/24 dev eth1
+          ip link set eth1 up
+        '';
+        networking.firewall.allowedTCPPorts = [ 2049 ];
         system.activationScripts.nfsdSequenceQualification = ''
           ${pkgs.coreutils}/bin/install -d -m 0755 /srv/nfsd-sequence
         '';
@@ -344,8 +399,37 @@ in
           enable = true;
           nfsd.allowedVersions = [ "4.1" ];
           exports = ''
-            /srv/nfsd-sequence 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=0)
+            /srv/nfsd-sequence ${clientAddress}(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=0)
           '';
+        };
+        environment.systemPackages = [ pkgs.jq ];
+      }
+    )
+  ];
+  targetNetworks = network;
+  extraMachines.nfs_client =
+    (import ../../../../../../../tests/machines/vpsadminos/with-empty.nix {
+      inherit pkgs;
+      config = { lib, pkgs, ... }: {
+        boot.kernelVersion = lib.mkForce stableKernelVersion;
+        boot.kernelBuildRevision = lib.mkForce 1;
+        boot.qemu = {
+          cpus = 2;
+          cpu = {
+            cores = 2;
+            threads = 1;
+            sockets = 1;
+          };
+          memory = 2048;
+        };
+        networking.custom = ''
+          ip addr add ${clientAddress}/24 dev eth1
+          ip link set eth1 up
+        '';
+        services.live-patches = {
+          enable = false;
+          loadOnBoot = false;
+          loadOnSwitch = false;
         };
         environment.systemPackages = [
           operationTool
@@ -353,12 +437,13 @@ in
           pkgs.diffutils
           pkgs.gawk
           pkgs.gnugrep
-          pkgs.jq
           pkgs.nfs-utils
           pkgs.util-linux
         ];
-      }
-    )
-  ];
+      };
+    })
+    // {
+      networks = network;
+    };
   oracleScripts.operation-safety = oracleScript;
 }

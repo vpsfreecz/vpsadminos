@@ -32,11 +32,6 @@ let
       null
     else
       "${linuxMakeVariable "VERSION"}.${linuxMakeVariable "PATCHLEVEL"}.${linuxMakeVariable "SUBLEVEL"}${linuxMakeVariable "EXTRAVERSION"}";
-  snapshotKernelBranch =
-    if snapshotKernelVersion == null then
-      null
-    else
-      lib.concatStringsSep "." (lib.take 2 (lib.splitString "." snapshotKernelVersion));
 
   requestedKernelVersion =
     if kernelVersionEnv == "" then kernelPackages.defaultVersion else kernelVersionEnv;
@@ -45,11 +40,14 @@ let
       requestedKernelVersion
     else if builtins.hasAttr snapshotKernelVersion kernelPackages.kernels then
       snapshotKernelVersion
-    else if builtins.hasAttr snapshotKernelBranch kernelPackages.kernels then
-      snapshotKernelBranch
     else
       throw "Linux snapshot ${snapshotKernelVersion} has no maintained kernel configuration";
-  kernelDef = kernelPackages.kernels.${kernelVersion};
+  kernelBuild = kernelPackages.getKernelBuild {
+    inherit kernelVersion;
+    inherit (config.boot) kernelBuildRevision;
+  };
+  kernelPkgs = kernelBuild.pkgs;
+  kernelDef = kernelBuild.definition;
 
   baseStructuredExtraConfig =
     if builtins.hasAttr "structuredExtraConfig" kernelDef then kernelDef.structuredExtraConfig else { };
@@ -69,23 +67,29 @@ let
     if linuxSnapshot == "" then
       null
     else
-      pkgs.callPackage ../packages/linux/generic.nix (rec {
+      kernelPkgs.callPackage ../packages/linux/generic.nix (rec {
+        inherit kernelBuild;
         version = snapshotKernelVersion;
         modDirVersion = version;
         extraMeta.branch = lib.concatStringsSep "." (lib.take 2 (lib.splitString "." version));
         src = linuxSource;
-        kernelPatches = [ pkgs.kernelPatches.bridge_stp_helper ];
+        kernelPatches = [ kernelPkgs.kernelPatches.bridge_stp_helper ] ++ (kernelDef.kernelPatches or [ ]);
+        postConfigPatches = kernelDef.postConfigPatches or [ ];
         structuredExtraConfig = proxyStructuredExtraConfig;
         features = kernelFeatures;
+        enableBuildId = (kernelFeatures.livepatch or null) != null;
         zfsBuiltinPkg = null;
       });
 
-  pinnedKernel = pkgs.callPackage ../packages/linux {
+  pinnedKernel = kernelPkgs.callPackage ../packages/linux {
+    inherit kernelBuild;
     inherit kernelVersion;
     url = "https://github.com/vpsfreecz/linux/archive/${kernelDef.rev}.tar.gz";
     sha256 = kernelDef.sha256;
     structuredExtraConfig = proxyStructuredExtraConfig;
     features = kernelFeatures;
+    kernelPatches = kernelDef.kernelPatches or [ ];
+    postConfigPatches = kernelDef.postConfigPatches or [ ];
   };
 
   selectedKernel = if localKernel != null then localKernel else pinnedKernel;

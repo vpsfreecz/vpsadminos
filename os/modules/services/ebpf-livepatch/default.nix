@@ -71,8 +71,8 @@ let
 
   ebpfPkg = pkgs.callPackage ../../../packages/ebpf-livepatch {
     inherit kernel;
+    kernelBuildPkgs = config.boot.kernelBuild.pkgs;
     inherit (pkgs) libbpf elfutils zlib;
-    bpftool = pkgs.bpftools;
     programs = selectedPrograms;
   };
 

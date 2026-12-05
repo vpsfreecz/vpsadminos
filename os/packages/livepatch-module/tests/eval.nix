@@ -264,7 +264,7 @@ let
   };
   kernelCatalog = import ../../linux/available-kernels.nix { inherit lib; };
   realVersion = kernelCatalog.stableKernelVersion;
-  realKernelDefinition = kernelCatalog.kernels.${realVersion};
+  realKernelDefinition = realKernel.kernelBuild.definition;
   realKernel =
     (import ../../linux/packages.nix {
       inherit lib pkgs;

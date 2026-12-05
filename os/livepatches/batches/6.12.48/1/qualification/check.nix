@@ -175,7 +175,9 @@ let
       ];
   operation =
     builtins.head
-      ((builtins.head helper.modules) { inherit pkgs; }).environment.systemPackages;
+      ((builtins.head helper.extraMachines.nfs_client.config.imports) {
+        inherit (pkgs) lib;
+      }).environment.systemPackages;
   planFile = pkgs.writeText "nfsd-plan.json" (builtins.toJSON plan);
   captureFile = pkgs.writeText "nfsd-capture.json" (builtins.toJSON capture);
   oracleFile = pkgs.writeText "nfsd-oracle.rb" helper.oracleScripts.operation-safety;
@@ -190,21 +192,20 @@ pkgs.runCommand "livepatch-qualification-6.12.48.1-check"
     ${pkgs.bash}/bin/bash -n ${repo}/os/livepatches/batches/6.12.48/1/qualification/validators/nfsd-sequence-reply-preflight.sh
     ${pkgs.ruby}/bin/ruby -c ${oracleFile}
     grep -F -- 'timeout --kill-after=5 150' ${operation}/bin/nfsd-sequence-operation
-    grep -F -- 'readiness phase=%s elapsed=%ss grace=%s lease=%s' \
+    grep -F -- 'readiness phase=%s elapsed=%ss' \
       ${operation}/bin/nfsd-sequence-operation
     grep -F -- 'mv -T "$state/readiness.$$" "$state/readiness"' \
       ${operation}/bin/nfsd-sequence-operation
     grep -F -- 'readiness_emit seed-readiness' ${operation}/bin/nfsd-sequence-operation
     grep -F -- 'readiness_emit ready' ${operation}/bin/nfsd-sequence-operation
-    grep -F -- 'readiness failed phase=%s status=%s elapsed=%ss grace=%s lease=%s' \
+    grep -F -- 'readiness failed phase=%s status=%s elapsed=%ss' \
       ${operation}/bin/nfsd-sequence-operation
-    grep -F -- '/proc/fs/nfsd/nfsv4gracetime' ${operation}/bin/nfsd-sequence-operation
-    grep -F -- '/proc/fs/nfsd/nfsv4leasetime' ${operation}/bin/nfsd-sequence-operation
+    ! grep -F -- '/proc/fs/nfsd/' ${operation}/bin/nfsd-sequence-operation
+    grep -F -- 'threads nfsv4gracetime nfsv4leasetime' ${oracleFile}
     grep -F -- 'findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS' \
       ${operation}/bin/nfsd-sequence-operation
-    grep -F -- 'nfsd-threads=' ${operation}/bin/nfsd-sequence-operation
     grep -F -- 'dmesg-tail:' ${operation}/bin/nfsd-sequence-operation
-    grep -F -- "machine.succeeds('nfsd-sequence-operation prepare', timeout: 210)" \
+    grep -F -- "nfs_client.succeeds('nfsd-sequence-operation prepare', timeout: 210)" \
       ${oracleFile}
     cat > inventory-contract.rb <<'RUBY'
     require 'json'
@@ -298,6 +299,207 @@ pkgs.runCommand "livepatch-qualification-6.12.48.1-check"
     puts 'rendered NFS manager JSON contract checks passed'
     RUBY
     ${pkgs.ruby}/bin/ruby inventory-contract.rb ${oracleFile}
+    cat > role-routing.rb <<'RUBY'
+    require 'json'
+
+    source = File.read(ARGV.fetch(0))
+    context = Class.new
+    context.class_eval(File.read(ARGV.fetch(1)))
+    qualification = context.const_get(:EXPECTED_QUALIFICATION)
+    Object.const_set(:ROW, qualification.fetch('row'))
+
+    class NfsRoleMachine
+      def initialize(role, world)
+        @role, @world = role, world
+      end
+
+      def start
+        raise 'only client starts inside oracle' unless @role == :client
+        @world[:client_started] = true
+      end
+
+      def wait_until_online
+        raise 'client was not started' unless @role == :client && @world[:client_started]
+      end
+
+      def all_succeed(*commands)
+        commands.each { |command| succeeds(command) }
+      end
+
+      def wait_until_succeeds(command, timeout:)
+        raise 'checkpoint routed to server' unless @role == :client
+        raise 'invalid checkpoint wait' unless command.start_with?('nfsd-sequence-operation checkpoint |') && timeout == 30
+        raise 'worker not continuous' unless @world[:worker]
+        raise 'stalled progress' if @world[:scenario] == :stalled
+        previous = Integer(command.match(/\$2 > ([0-9]+)/).captures.fetch(0))
+        raise 'nonmonotonic progress request' unless previous == @world[:progress]
+        @world[:progress] += 1
+      end
+
+      def succeeds(command, timeout: nil)
+        return server_command(command, timeout) if @role == :server
+        client_command(command, timeout)
+      end
+
+      def client_command(command, timeout)
+        raise 'server command routed to client' if command.match?(/live-patches |\/proc\/fs\/nfsd|sv .*nfsd|rpc\.nfsd|exportfs/)
+        if command.start_with?('nfsd-sequence-operation ')
+          action = command.split.last
+          case action
+          when 'prepare'
+            raise 'prepare bound changed' unless timeout == 210
+            raise 'client prepare failed' if @world[:scenario] == :client_failure
+            @world[:mounted] = true
+          when 'start'
+            raise 'worker restart' if @world[:worker_started]
+            raise 'mount absent' unless @world[:mounted]
+            @world[:worker] = @world[:worker_started] = true
+          when 'checkpoint'
+            raise 'worker stopped' unless @world[:worker]
+          when 'fresh'
+            raise 'fresh bound changed' unless timeout == 90 && @world[:worker]
+            @world[:fresh] += 1
+          when 'stop'
+            raise 'stop before native return' unless timeout == 60 && @world[:native_inventory] == 2 && @world[:fresh] == 2
+            @world[:worker] = false
+          when 'cleanup'
+            raise 'cleanup before stopped worker/native return' unless timeout == 120 && !@world[:worker] && @world[:native_inventory] == 2
+            @world[:mounted] = false
+            @world[:client_clean] = true
+          else
+            raise "unexpected client action #{action}"
+          end
+          return [0, "status=running\noperations=#{@world[:progress]}\nchecksum=#{@world[:checksum]}\n"]
+        end
+        return [0, '0'] if command == 'dmesg | wc -l'
+        if command.start_with?('dmesg | tail -n +')
+          @world[:client_health] = true
+          return [0, @world[:scenario] == :client_health ? 'BUG: client failure' : ""]
+        end
+        return [0, ""] if command.start_with?('test "$(uname -r)" = ', "grep -F '\"kernelSourceRevision\":", 'test ! -d /sys/kernel/livepatch')
+        raise "unexpected client command #{command}"
+      end
+
+      def server_command(command, timeout)
+        raise 'workload routed to server' if command.include?('nfsd-sequence-operation')
+        if command == 'readlink -e /run/booted-system'
+          return [0, '/nix/store/synthetic-other-generation'] if @world[:active] && @world[:scenario] == :booted_changed
+          return [0, '/nix/store/synthetic-booted-generation']
+        end
+        if command == 'readlink -e /run/booted-system/kernel-modules/lib/modules/6.12.48'
+          return [0, '/run/mutable/lib/modules/6.12.48'] if @world[:scenario] == :mutable_tree
+          return [0, '/nix/store/synthetic-other-kernel/lib/modules/6.12.48'] if @world[:active] && @world[:scenario] == :native_tree_changed
+          return [0, '/nix/store/synthetic-original-kernel/lib/modules/6.12.48']
+        end
+        if command == 'readlink -e /lib/modules/6.12.48.1'
+          raise 'release link read while native' unless @world[:active]
+          @world[:active_tree_checked] = true
+          return [0, '/nix/store/synthetic-other-kernel/lib/modules/6.12.48'] if @world[:scenario] == :wrong_release_tree
+          return [0, '/nix/store/synthetic-original-kernel/lib/modules/6.12.48']
+        end
+        if command == 'test ! -e /lib/modules/6.12.48.1 && test ! -L /lib/modules/6.12.48.1'
+          raise 'release link retained after unload' if @world[:unloaded] && @world[:scenario] == :stale_release_link
+          raise 'release link checked absent while active' if @world[:active]
+          @world[:native_link_checks] = (@world[:native_link_checks] || 0) + 1
+          return [0, ""]
+        end
+        return [0, 'AuthenticAMD'] if command.start_with?("awk -F: '/vendor_id/")
+        return [0, '0'] if command == 'dmesg | wc -l'
+        if command.start_with?('for field in threads ')
+          raise 'snapshot bound changed' unless timeout == 20
+          raise 'diagnostic failure' if @world[:scenario] == :client_failure
+          return [0, 'bounded server snapshot']
+        end
+        if command == 'live-patches status --json'
+          active = @world[:active]
+          @world[:native_inventory] += 1 unless active
+          release = active ? '6.12.48.1' : '6.12.48'
+          row = {
+            ordinal: 1, release: '6.12.48.1', module: 'synthetic_livepatch',
+            configured: true, present: active, enabled: active ? 1 : 'missing',
+            transition: active ? 0 : 'missing', replace: active ? 0 : 'missing',
+            state: active ? 'active' : 'configured-not-loaded',
+            canonicalModule: 'synthetic_livepatch', acceptedVariant: 'canonical',
+          }
+          return [0, JSON.generate(schemaVersion: 1, kind: 'status', complete: true,
+            currentRelease: release, expectedRelease: release, modules: [row], errors: [])]
+        end
+        if command == 'live-patches load 1'
+          raise 'load without continuous native workload' unless timeout == 240 && @world[:worker] && @world[:progress] == 1
+          @world[:active] = true
+        elsif command == 'live-patches unload 1'
+          raise 'unload without continuous forward workload' unless timeout == 240 && @world[:worker] && @world[:progress] == 3 && @world[:fresh] == 1
+          @world[:active] = false
+          @world[:unloaded] = true
+        elsif command.start_with?('timeout 30 exportfs', 'timeout 30 rpc.nfsd', 'timeout 30 sv stop nfsd')
+          raise 'server shutdown before client unmount/native return' unless @world[:client_clean] && @world[:native_inventory] == 2 && !@world[:worker] && !@world[:mounted]
+          raise 'server cleanup failed' if @world[:scenario] == :server_cleanup
+          @world[:server_stopped] = true if command == 'timeout 30 sv stop nfsd'
+        elsif command == 'test "$(cat /proc/fs/nfsd/threads)" = 0'
+          raise 'server still running' unless @world[:server_stopped]
+        elsif command.start_with?('dmesg | tail -n +')
+          @world[:server_health] = true
+        elsif command.include?('uname -r')
+          expected = @world[:active] ? '6.12.48.1' : '6.12.48'
+          raise 'wrong server release predicate' unless command.end_with?("= #{expected}")
+        elsif command.start_with?('test ', 'jq -e ', 'sv check nfsd')
+          # These are the rendered exact producer/sysfs predicates, never workload calls.
+        else
+          raise "unexpected server command #{command}"
+        end
+        [0, ""]
+      end
+    end
+
+    class NfsRoleHarness
+      attr_reader :machine, :nfs_client, :markers
+      def initialize(context, scenario)
+        @qualification = context
+        @world = { scenario: scenario, progress: 0, fresh: 0, native_inventory: 0,
+          active: false, checksum: context.fetch('bindings').fetch('flakeLockSha256') }
+        @machine = NfsRoleMachine.new(:server, @world)
+        @nfs_client = NfsRoleMachine.new(:client, @world)
+        @markers = []
+      end
+      def expect(actual)
+        Object.new.tap do |check|
+          check.define_singleton_method(:to) { |predicate| raise 'expectation failed' unless predicate.call(actual) }
+          check.define_singleton_method(:not_to) { |predicate| raise 'expectation failed' if predicate.call(actual) }
+        end
+      end
+      def eq(expected); ->(actual) { actual == expected }; end
+      def match(pattern); ->(actual) { pattern.match?(actual) }; end
+      def be
+        Object.new.tap { |check| check.define_singleton_method(:>=) { |expected| ->(actual) { actual >= expected } } }
+      end
+      def puts(value)
+        return unless value.start_with?('VPSADMINOS_LIVEPATCH_ORACLE_RESULT ')
+        raise 'marker before complete two-guest cleanup/health' unless @world.values_at(:client_clean, :server_stopped, :client_health, :server_health).all?
+        raise 'missing booted/release module-tree checks' unless @world[:active_tree_checked] && @world[:native_link_checks] == 2
+        @markers << value
+      end
+      def warn(_message); end
+    end
+
+    { success: nil, client_failure: 'client prepare failed', stalled: 'stalled progress',
+      server_cleanup: 'server cleanup failed', client_health: 'expectation failed',
+      mutable_tree: 'native module tree is not immutable', booted_changed: 'expectation failed',
+      native_tree_changed: 'expectation failed', wrong_release_tree: 'expectation failed',
+      stale_release_link: 'release link retained after unload' }.each do |scenario, failure|
+      harness = NfsRoleHarness.new(qualification, scenario)
+      begin
+        harness.instance_eval(source, ARGV.fetch(0))
+      rescue RuntimeError => error
+        raise unless failure && error.message == failure
+        raise 'failure emitted success marker' unless harness.markers.empty?
+        next
+      end
+      raise "#{scenario} did not fail" unless failure.nil?
+      raise 'missing/duplicate success marker' unless harness.markers.length == 1
+    end
+    puts 'rendered two-guest role, progress, failure and cleanup checks passed'
+    RUBY
+    ${pkgs.ruby}/bin/ruby role-routing.rb ${oracleFile} ${(builtins.head helperFixtures).prelude}
     readiness_timeout=150
     prepare_timeout=210
     mount_timeout=30

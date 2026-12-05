@@ -1,19 +1,61 @@
 # Kernel and ZFS development
 
-vpsAdminOS normally builds Linux and OpenZFS through Nix from pinned source
-revisions. That remains the release path: final integration still updates
-`os/packages/linux/available-kernels.nix`, refreshes source hashes, builds with
-Nix and passes the normal QEMU/test-runner gates.
+vpsAdminOS builds Linux and OpenZFS through the immutable build definition
+selected by `boot.kernelVersion` and `boot.kernelBuildRevision` (default 1).
+The selected nixpkgs supplies the kernel compiler and native module inputs;
+current OS packages supply runtime services and ZFS userspace from the paired
+ZFS source. Source or build-input changes require a new numbered build revision
+and the qualification gates in [Kernel updates](kernel-updates.md).
 
-For kernel and ZFS development, it is often faster to keep local Kbuild and ZFS
-build directories hot, stage the resulting artifacts, and let the vpsAdminOS
-Nix evaluation copy those staged artifacts into QEMU or test-runner systems. The
-compile work happens outside the Nix sandbox; Nix still assembles the bootable
-system and records the staged files in the closure.
+## Supported source development
 
-## Kernel stage
+Use `VPSADMINOS_LINUX_SNAPSHOT` to compile a local Linux source tree through the
+selected pinned package set. Its Makefile version must exactly match a catalogue
+version; branch matching and fallback to another version are refused. Select an
+existing build revision in a development configuration. For example, save this
+as `/path/to/dev-config.nix`, replacing the checkout path:
 
-Build and stage a local kernel with:
+```nix
+{ ... }: {
+  imports = [ /path/to/vpsadminos/os/configs/kernel-dev-qemu.nix ];
+  boot.kernelBuildRevision = 1;
+}
+```
+
+For proxy-execution work, import `os/configs/proxy-exec-qemu.nix` instead. Both
+paths compile the source with the selected environment and use external ZFS.
+These source overrides require qualification. Their build-environment binding
+does not establish that a modified tree reproduces the catalogue artifact.
+
+Start a QEMU build from the repository root with:
+
+```bash
+unset VPSADMINOS_LOCAL_KERNEL_STAGE VPSADMINOS_LOCAL_ZFS_STAGE
+export VPSADMINOS_LINUX_SNAPSHOT=/path/to/linux
+export VPSADMINOS_CONFIG=/path/to/dev-config.nix
+make qemu
+```
+
+The local source override applies to Linux. ZFS remains the selected definition's
+paired source; this path does not import arbitrary locally compiled ZFS stages.
+The focused test/offload commands below can use the same source/configuration
+environment. They build through Nix and may require kernel and module compilation.
+
+## Retained stage helpers
+
+The kernel/ZFS build and export helpers below run outside the Nix sandbox. They
+remain available for inspecting or retaining earlier development stages. Stage
+metadata records version and source details, but lacks the original kernel
+compiler/nixpkgs binding. Consequently, `os/configs/local-dev-qemu.nix` refuses
+`VPSADMINOS_LOCAL_KERNEL_STAGE` as a system input. Preparing sources or modules
+again with pinned tools cannot establish how that prebuilt image was compiled.
+This build/export loop cannot produce an accepted QEMU or test-runner input.
+Keep existing stages, their original build records and their owning generation
+for recovery. Use the supported source workflow above for new system builds.
+
+### Kernel stage
+
+In a retained stage workflow, build and stage a local kernel with:
 
 ```bash
 VPSADMINOS_KERNEL_SRC=/path/to/linux \
@@ -32,7 +74,7 @@ The default state directory is
 `VPSADMINOS_KERNEL_DEV_ROOT` when maintaining multiple independent kernel
 lines.
 
-After a successful build, export the stage for Nix:
+After a successful build, load its environment for the retained stage helpers:
 
 ```bash
 eval "$(make kernel-dev-env)"
@@ -76,7 +118,7 @@ module link/modpost artifacts (`*.ko`, `*.mod*`, `.tmp_versions`) and reruns
 fresh module version/signature data so stage-1 boot does not pair a new
 `bzImage` with stale modules.
 
-## ZFS stage
+### ZFS stage
 
 Build OpenZFS against the staged kernel:
 
@@ -105,30 +147,25 @@ path `/run/current-system/sw/bin/exportfs` instead of OpenZFS's host-oriented
 profile, matching the runtime contract of the normal Nix-built ZFS package and
 preventing a raw development stage from consulting the build host's FHS paths.
 
-## Using stages
+<a id="using-stages"></a>
 
-Development configs can consume the staged artifacts through:
+### Stage export boundary
 
-```bash
-export VPSADMINOS_LOCAL_KERNEL_STAGE=/path/to/kernel/stage
-export VPSADMINOS_LOCAL_ZFS_STAGE=/path/to/zfs/stage
-```
-
-`os/configs/local-dev-qemu.nix` is the reusable staged-artifact hook. It is
-imported by `os/configs/kernel-dev-qemu.nix` for general QEMU development and
-by `os/configs/proxy-exec-qemu.nix` for the proxy-execution validation loop.
-Run Nix builds that depend on these variables with impure evaluation, for
-example through the test runner or a config-specific QEMU target that passes
-`--impure`.
+`make kernel-dev-env` and `make zfs-dev-env` print the retained stage environment,
+including `VPSADMINOS_LOCAL_KERNEL_STAGE` and `VPSADMINOS_LOCAL_ZFS_STAGE`.
+Importing the former through `os/configs/local-dev-qemu.nix` deliberately fails
+with the missing-original-build-binding explanation. That hook is imported by
+the kernel, proxy-execution and tracing development configurations. Unset the
+stage variables before using a supported source configuration. Attaching a
+selected catalogue environment to an old image cannot establish its original
+build binding.
 
 Focused single-test evaluation uses the checkout's flake nixpkgs input when no
-repo-local `nixpkgs` path exists, so local-stage tests do not depend on the
-operator shell's ambient `<nixpkgs>` channel. A proxy-execution bad-neighbor
-JSON can be built from staged artifacts with:
+repo-local `nixpkgs` path exists. The configured kernel still selects its own
+pinned native package set. With the source/configuration environment above, a
+proxy-execution test JSON can be built with:
 
 ```bash
-export VPSADMINOS_LOCAL_KERNEL_STAGE=/path/to/kernel/stage
-export VPSADMINOS_LOCAL_ZFS_STAGE=/path/to/zfs/stage
 export VPSADMINOS_ENABLE_SCHED_PROXY_EXEC_LOCK_BADNEIGHBOR_TEST=1
 export VPSADMINOS_ONLY_SCHED_PROXY_EXEC_LOCK_BADNEIGHBOR_TEST=1
 nix-build test-runner/nix/evaluate-tests.nix \
@@ -138,9 +175,9 @@ nix-build test-runner/nix/evaluate-tests.nix \
   --argstr testPath kernel/sched-proxy-exec-lock-badneighbor
 ```
 
-This fast path is not a substitute for release validation. Before publishing a
-6.18 branch, rebuild from the pinned Linux/ZFS revisions and run the required
-project harness gates on the exact commits intended for integration.
+This path does not replace release validation. Rebuild from the intended pinned
+Linux/ZFS revisions and run the required project gates before publishing a
+release branch.
 
 ## Offloaded focused tests
 
@@ -162,11 +199,12 @@ export VPSADMINOS_TEST_OFFLOAD_KNOWN_HOSTS=/path/to/known_hosts
 export VPSADMINOS_TEST_OFFLOAD_LANES=4
 ```
 
-Run a focused test from already-staged artifacts:
+Run a focused test using the supported source/configuration environment:
 
 ```bash
-eval "$(make kernel-dev-env)"
-eval "$(make zfs-dev-env)"
+unset VPSADMINOS_LOCAL_KERNEL_STAGE VPSADMINOS_LOCAL_ZFS_STAGE
+export VPSADMINOS_LINUX_SNAPSHOT=/path/to/linux
+export VPSADMINOS_CONFIG=/path/to/dev-config.nix
 make test-json-offload DEV_TEST=kernel/sched-proxy-exec-lock-badneighbor
 ```
 
@@ -351,23 +389,15 @@ export VPSADMINOS_TEST_TIMEOUT=86400
 export VPSADMINOS_TEST_OFFLOAD_STALE_TIMEOUT=0
 ```
 
-The high-level Linux+ZFS development loop builds stages first and then offloads
-the focused test:
-
-```bash
-VPSADMINOS_KERNEL_SRC=/path/to/linux \
-VPSADMINOS_ZFS_SRC=/path/to/zfs \
-make kernel-zfs-dev-test-watch DEV_TEST=kernel/sched-proxy-exec-lock-badneighbor
-```
-
-`tools/vpsadminos-kernel-zfs-dev-run` passes through all lower-level
-environment variables. Its default is intentionally conservative: refresh the
-kernel image, in-tree modules, kernel dev input, and ZFS kernel modules before
-building the test JSON. For `kernel/sched-proxy-exec*` tests it uses
-`os/configs/proxy-exec-qemu.nix` unless `VPSADMINOS_KERNEL_CONFIG_MODULE` is
-set; other tests default to `os/configs/kernel-dev-qemu.nix`. Tight-loop skip
-modes remain available, but use them only after proving the edit cannot affect
-modules, exported symbols, generated headers, or external-module inputs.
+The retained `tools/vpsadminos-kernel-zfs-dev-run` wrapper and
+`make kernel-zfs-dev-test[-watch]` targets build/export stages before launching
+an offloaded test. That combined path reaches the stage refusal described above;
+use `make test-json-offload` with the supported source configuration instead.
+The retained wrapper defaults to `os/configs/proxy-exec-qemu.nix` for
+`kernel/sched-proxy-exec*`, otherwise `os/configs/kernel-dev-qemu.nix`, with
+`VPSADMINOS_KERNEL_CONFIG_MODULE` overriding the choice. Its skip modes retain
+those stage semantics and cannot repair missing original binding information.
+Keep their reuse safeguards when inspecting retained stages.
 
 The offload state is kept outside the repository under
 `$XDG_STATE_HOME/vpsadminos/test-offload/` or

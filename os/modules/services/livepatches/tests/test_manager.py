@@ -607,6 +607,24 @@ class StackManagerTest(unittest.TestCase):
                         canonicalModule=LEGACY_IDENTITY["canonicalModule"], acceptedVariant="accepted")
         self.assertNotIn(self.module_name(1), [row["module"] for row in self.inventory_rows(result)])
 
+    def test_accepted_first_canonical_successors_form_read_only_full_prefix(self):
+        marker = self.load_legacy()
+        self.run_manager("load", manager=COMPATIBILITY_MANAGER)
+        before = {path.relative_to(TEST_ROOT): (path.read_bytes(), path.stat().st_mtime_ns)
+                  for path in (TEST_ROOT / "run/vpsadminos/livepatches").iterdir() if path.is_file()}
+        calls = {name: self.control_value(name) for name in ("insmod-order", "disable-order", "rmmod-order", "date-count")}
+        self.run_manager("load", manager=COMPATIBILITY_MANAGER)
+        self.run_manager("load", "3", manager=COMPATIBILITY_MANAGER)
+        status = self.run_manager("status", "--json", manager=COMPATIBILITY_MANAGER)
+        rows = [row for row in self.inventory_rows(status) if row["configured"]]
+        self.assertEqual(["active"] * 3, [row["state"] for row in rows])
+        self.assertEqual("accepted", rows[0]["acceptedVariant"])
+        self.assertEqual([self.module_name(2), self.module_name(3)], [row["module"] for row in rows[1:]])
+        self.assertEqual(calls, {name: self.control_value(name) for name in calls})
+        self.assertEqual(before, {path.relative_to(TEST_ROOT): (path.read_bytes(), path.stat().st_mtime_ns)
+                                 for path in (TEST_ROOT / "run/vpsadminos/livepatches").iterdir() if path.is_file()})
+        self.assertEqual(marker, (self.legacy_marker.read_bytes(), self.legacy_marker.stat().st_mtime_ns))
+
     def test_legacy_prefix_continues_and_reverses_without_replacing_predecessor(self):
         marker = self.load_legacy()
         self.run_manager("load", manager=COMPATIBILITY_MANAGER)

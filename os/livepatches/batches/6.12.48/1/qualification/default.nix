@@ -14,6 +14,6 @@
   profileSettings."set/vendor-aged-transition" = {
     developmentDwellSeconds = 300;
     releaseDwellSeconds = 1800;
-    selectedEvidenceClass = "development-short";
+    selectedEvidenceClass = "release";
   };
 }
