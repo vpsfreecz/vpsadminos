@@ -47,6 +47,48 @@ A reboot into an approved native-fixed kernel starts a new epoch and compacts
 the stack. The target page records the maximum qualified stack depth for the
 current epoch. There is no universal stack-depth limit.
 
+<a id="stack-depth-and-cost-planning"></a>
+### Plan stack depth and cumulative cost
+
+An implementation plan must distinguish a projected stack from a qualified
+one. For the current kernel epoch, record:
+
+- the current configured numbered depth and the current complete-stack
+  qualified numbered depth, separately when they differ;
+- the number of proposed new batches and modules;
+- the projected tip ordinal and total numbered depth after the proposal;
+- whether a reboot into an approved native-fixed kernel starts a new epoch
+  instead of extending the current one; and
+- the later evidence that will settle the maximum qualified depth, including
+  complete root-to-tip loading, tip-to-root reversal and measured transitions
+  under the full cumulative workload.
+
+The projection is a planning value, not a qualification claim. A successful
+build does not establish the maximum qualified depth.
+
+Assess the cumulative cost of the projected stack. Cover:
+
+- resident module code and data plus the manager and sysfs inventory for every
+  member;
+- serialized root-to-tip loading and tip-to-root reversal;
+- transition latency under the full cumulative workload;
+- declared-successor coupling when batches replace overlapping functions;
+- generation retention and recovery for every loaded module identity; and
+- the per-batch producer, artifact-inspection, focused-oracle,
+  cumulative-smoke and rollback burden.
+
+Use measured values when they exist. Do not invent numeric memory or latency
+estimates. Name the missing measurement and the later evidence that will
+provide it.
+
+Every implementation plan also records its consolidation rationale. Combine
+fixes only when their linkage domain, correction order, state and transition
+model, rollback boundary and shared qualification envelope are compatible. Do
+not combine fixes merely to reduce module count. For grouped fixes, record the
+larger blast radius and rollback-coupling tradeoff. For deliberately separate
+fixes, record why separation preserves an ordering, transition, rollback or
+qualification boundary.
+
 Module names are derived, not chosen:
 
 ```text
