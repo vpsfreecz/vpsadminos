@@ -5,7 +5,8 @@ import ../../../../make-test.nix (
     availableKernels = import ../../../../../os/packages/linux/available-kernels.nix {
       inherit (pkgs) lib;
     };
-    kernel = availableKernels.kernels.${kernelVersion};
+    # This retained regression targets the original catalogue build revision.
+    kernel = availableKernels.kernels.${kernelVersion}.builds."1";
     livepatchPlanPath = builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN";
     livepatchSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
     expectedKernelRelease =
@@ -55,6 +56,7 @@ import ../../../../make-test.nix (
         { lib, ... }:
         {
           boot.kernelVersion = lib.mkForce kernelVersion;
+          boot.kernelBuildRevision = lib.mkForce 1;
           services.live-patches.enable = lib.mkDefault false;
         };
     };

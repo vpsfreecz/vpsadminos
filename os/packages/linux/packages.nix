@@ -4,86 +4,127 @@
   pkgs,
   ...
 }:
-with lib.kernel;
 let
   availableKernels = import ./available-kernels.nix { inherit lib; };
-
   inherit (availableKernels) kernels;
 
-  vpsfGh = "https://github.com/vpsfreecz";
+  # The OS's lib/overlays/config are intentionally outside the build boundary.
+  pinKey =
+    definition:
+    "${definition.nixpkgs.rev}:${definition.nixpkgs.narHash}:x86_64-linux:${definition.recipe}";
+  pinned = builtins.listToAttrs (
+    builtins.concatLists (
+      map (
+        entry:
+        map (definition: {
+          name = pinKey definition;
+          value = import ./nixpkgs.nix definition.nixpkgs;
+        }) (builtins.attrValues entry.builds)
+      ) (builtins.attrValues kernels)
+    )
+  );
 
-  repoGhUrl =
-    gh: repo: commit:
-    "${gh}/${repo}/archive/${commit}.tar.gz";
+  getKernelBuild =
+    selection:
+    let
+      selected = if builtins.isString selection then { kernelVersion = selection; } else selection;
+      version = selected.kernelVersion;
+      revision = selected.kernelBuildRevision or 1;
+      revisionKey = toString revision;
+      definition = kernels.${version}.builds.${revisionKey};
+      resolved = pinned.${pinKey definition};
+    in
+    if
+      !builtins.isAttrs selected
+      || !(selected ? kernelVersion)
+      || !builtins.isString version
+      || !builtins.all (
+        name:
+        builtins.elem name [
+          "kernelVersion"
+          "kernelBuildRevision"
+        ]
+      ) (builtins.attrNames selected)
+      || !builtins.isInt revision
+      || revision < 1
+    then
+      throw "Kernel selection requires kernelVersion and a positive integer kernelBuildRevision (default 1)"
+    else if !(kernels ? ${version}) then
+      throw "Unsupported kernel version: ${version}"
+    else if !(kernels.${version}.builds ? ${revisionKey}) then
+      throw "Unsupported kernel build: ${version} revision ${revisionKey}"
+    else
+      {
+        kernelVersion = version;
+        inherit revision definition;
+        inherit (resolved) pkgs;
+        nixpkgsSource = resolved.source;
+      };
 
-  linuxGhUrl = gh: commit: repoGhUrl gh "linux" commit;
+  makeKernel =
+    kernelBuild: extra:
+    let
+      definition = kernelBuild.definition;
+    in
+    kernelBuild.pkgs.callPackage ./default.nix (
+      {
+        inherit kernelBuild;
+        inherit (kernelBuild) kernelVersion;
+        url = "https://github.com/vpsfreecz/linux/archive/${definition.rev}.tar.gz";
+        inherit (definition) sha256;
+        structuredExtraConfig = definition.structuredExtraConfig or { };
+        features = definition.features or { };
+        kernelPatches = definition.kernelPatches or [ ];
+      }
+      // extra
+    );
 
-  genKernelPackage =
-    kernelVersion:
-    pkgs.callPackage ../../packages/linux {
-      inherit kernelVersion;
-      url = linuxGhUrl vpsfGh kernels.${kernelVersion}.rev;
-      sha256 = kernels.${kernelVersion}.sha256;
-      structuredExtraConfig =
-        if builtins.hasAttr "structuredExtraConfig" kernels.${kernelVersion} then
-          kernels.${kernelVersion}.structuredExtraConfig
-        else
-          { };
-      features =
-        if builtins.hasAttr "features" kernels.${kernelVersion} then
-          kernels.${kernelVersion}.features
-        else
-          { };
-    };
+  genKernelPackage = selection: makeKernel (getKernelBuild selection) { };
 
   genKernelPackageWithZfsBuiltin =
-    { kernelVersion, zfsBuiltinPkg }:
-    (pkgs.callPackage ../../packages/linux {
-      inherit kernelVersion;
-      url = linuxGhUrl vpsfGh kernels.${kernelVersion}.rev;
-      sha256 = kernels.${kernelVersion}.sha256;
-      zfsBuiltinPkg = zfsBuiltinPkg;
-      structuredExtraConfig =
-        if builtins.hasAttr "structuredExtraConfig" kernels.${kernelVersion} then
-          kernels.${kernelVersion}.structuredExtraConfig
-        else
-          { };
-      features =
-        let
-          baseFeatures = kernels.${kernelVersion}.features or { };
-        in
-        if lib.versionAtLeast kernelVersion "6.18.49" || (baseFeatures.livepatch or null) != null then
-          # callPackage expects an attribute set, not a module merge marker.
-          baseFeatures // { zfsBuiltin = true; }
-        else
-          # Keep other retained boot artifacts stable for their livepatches.
-          lib.mkMerge [
-            baseFeatures
-            { zfsBuiltin = true; }
-          ];
-    });
+    {
+      kernelVersion,
+      kernelBuildRevision ? 1,
+      zfsBuiltinPkg,
+    }:
+    let
+      kernelBuild = getKernelBuild { inherit kernelVersion kernelBuildRevision; };
+    in
+    makeKernel kernelBuild {
+      inherit zfsBuiltinPkg;
+      # This API takes plain attributes, not a module merge marker.
+      features = (kernelBuild.definition.features or { }) // {
+        zfsBuiltin = true;
+      };
+    };
 
   genZfsBuiltinPackage =
     kernel:
-    (pkgs.callPackage ../../packages/zfs {
+    let
+      kernelBuild = kernel.kernelBuild or (throw "Builtin ZFS requires a kernel.kernelBuild binding");
+    in
+    (kernelBuild.pkgs.callPackage ../zfs {
       configFile = "builtin";
-      kernel = kernel;
-      rev = kernels.${kernel.version}.zfs.rev;
-      sha256 = kernels.${kernel.version}.zfs.sha256;
+      inherit kernel;
+      inherit (kernelBuild.definition.zfs) rev sha256;
     }).zfsStable
       {
         enableDebug = config.system.vpsadminos.zfsDebug;
-        extraPatches = kernels.${kernel.version}.zfs.patches or [ ];
+        extraPatches = kernelBuild.definition.zfs.patches or [ ];
       };
 
   genZfsUserPackage =
-    kernelVersion:
-    (pkgs.callPackage ../../packages/zfs {
+    selection:
+    let
+      kernelBuild = getKernelBuild selection;
+    in
+    (pkgs.callPackage ../zfs {
       configFile = "user";
-      rev = kernels.${kernelVersion}.zfs.rev;
-      sha256 = kernels.${kernelVersion}.zfs.sha256;
+      inherit (kernelBuild.definition.zfs) rev sha256;
     }).zfsStable
-      { enableDebug = config.system.vpsadminos.zfsDebug; };
+      {
+        enableDebug = config.system.vpsadminos.zfsDebug;
+      };
 in
 {
   defaultVersion =
@@ -92,6 +133,7 @@ in
     else
       availableKernels.stableKernelVersion;
   inherit
+    getKernelBuild
     genKernelPackage
     genKernelPackageWithZfsBuiltin
     genZfsBuiltinPackage

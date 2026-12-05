@@ -9,8 +9,24 @@
 let
   cfg = config.system.vpsadminos;
   opt = config.system.vpsadminos;
-  kernel = config.boot.kernelPackages.kernel;
-  kernelDefinitions = import ../../packages/linux/available-kernels.nix { inherit lib; };
+  kernel = config.boot.kernelPackage;
+  kernelPackages = import ../../packages/linux/packages.nix { inherit config lib pkgs; };
+  selectedKernelSource =
+    (kernelPackages.genKernelPackage {
+      inherit (config.boot) kernelVersion kernelBuildRevision;
+    }).src;
+  # The binding identifies the build environment, not an arbitrary source
+  # override. Report only the source commit when the actual source is identical.
+  kernelSourceRevision =
+    if
+      lib.isDerivation kernel.src
+      && lib.isDerivation selectedKernelSource
+      && kernel.src.drvPath == selectedKernelSource.drvPath
+      && toString kernel.src == toString selectedKernelSource
+    then
+      config.boot.kernelBuild.definition.rev
+    else
+      null;
 
   versionFile = ../../../.version;
   suffixFile = ../../../.version-suffix;
@@ -274,7 +290,7 @@ in
         nixpkgsRevision = cfg.nixpkgsRevision;
         kernelVersion = config.boot.kernelVersion;
         kernelModDirVersion = kernel.modDirVersion;
-        kernelSourceRevision = kernelDefinitions.kernels.${config.boot.kernelVersion}.rev or null;
+        inherit kernelSourceRevision;
         kernelConfig = toString kernel.configfile;
         sysctls = config.boot.kernel.sysctl;
       };

@@ -383,36 +383,38 @@ import ../../make-test.nix (
                   ${zfsTestPostInstall}
                 ''
               else
-                (kernelPackages.genZfsUserPackage config.boot.kernelVersion).overrideAttrs (old: {
-                  # A source-only userspace repair can be exercised against
-                  # the pinned module without changing production pins.
-                  src = if localZfsUserSourceEnv == "" then old.src else lib.cleanSource (/. + localZfsUserSourceEnv);
-                  # Exercise optional upstream test bodies in this test-only
-                  # package, without adding PAM to the production ZFS build.
-                  buildInputs = (old.buildInputs or [ ]) ++ [
-                    pkgs.libaio
-                    pkgs.pam
-                  ];
-                  configureFlags =
-                    lib.filter (flag: !(lib.hasPrefix "--with-python=" flag)) (old.configureFlags or [ ])
-                    ++ [
-                      "--with-python=${zfsTestPython}/bin/python3"
-                      "--enable-pyzfs"
-                      "--enable-pam"
+                (kernelPackages.genZfsUserPackage { inherit (config.boot) kernelVersion kernelBuildRevision; })
+                .overrideAttrs
+                  (old: {
+                    # A source-only userspace repair can be exercised against
+                    # the pinned module without changing production pins.
+                    src = if localZfsUserSourceEnv == "" then old.src else lib.cleanSource (/. + localZfsUserSourceEnv);
+                    # Exercise optional upstream test bodies in this test-only
+                    # package, without adding PAM to the production ZFS build.
+                    buildInputs = (old.buildInputs or [ ]) ++ [
+                      pkgs.libaio
+                      pkgs.pam
                     ];
-                  postInstall =
-                    (lib.replaceStrings
-                      [ "rm -rf $out/share/zfs/zfs-tests" ]
-                      [ "echo 'keeping zfs-tests for zfs-full-suite'" ]
-                      (old.postInstall or "")
-                    )
-                    + zfsTestPostInstall
-                    + lib.optionalString (exactReleaseTest != null) exactReleaseTest.postInstall
-                    + ''
-                      test -x "$out/share/zfs/zfs-tests/bin/mmap_libaio"
-                      test -f "$out/lib/security/pam_zfs_key.so"
-                    '';
-                });
+                    configureFlags =
+                      lib.filter (flag: !(lib.hasPrefix "--with-python=" flag)) (old.configureFlags or [ ])
+                      ++ [
+                        "--with-python=${zfsTestPython}/bin/python3"
+                        "--enable-pyzfs"
+                        "--enable-pam"
+                      ];
+                    postInstall =
+                      (lib.replaceStrings
+                        [ "rm -rf $out/share/zfs/zfs-tests" ]
+                        [ "echo 'keeping zfs-tests for zfs-full-suite'" ]
+                        (old.postInstall or "")
+                      )
+                      + zfsTestPostInstall
+                      + lib.optionalString (exactReleaseTest != null) exactReleaseTest.postInstall
+                      + ''
+                        test -x "$out/share/zfs/zfs-tests/bin/mmap_libaio"
+                        test -f "$out/lib/security/pam_zfs_key.so"
+                      '';
+                  });
           in
           {
             # Use the stable pair unless the local-development config supplies

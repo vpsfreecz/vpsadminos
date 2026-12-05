@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import subprocess
+import importlib.util
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,13 @@ import unittest
 
 CHECKER = Path(__file__).with_name("kernel-entry-check.py").resolve()
 CATALOG = Path("os/packages/linux/available-kernels.nix")
-ENTRY = 'dateAdded = "2024-02-29"; rev = "rev"; sha256 = "hash"; zfs = { rev = "rev"; sha256 = "hash"; };'
+LEGACY_ENTRY = 'dateAdded = "2024-02-29"; rev = "rev"; sha256 = "hash"; zfs = { rev = "rev"; sha256 = "hash"; };'
+PIN = 'nixpkgs = { rev = "' + 'a' * 40 + '"; narHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; };'
+BUILD = PIN + ' recipe = "v1"; rev = "rev"; sha256 = "hash"; zfs = { rev = "rev"; sha256 = "hash"; };'
+ENTRY = 'dateAdded = "2024-02-29"; builds."1" = { ' + BUILD + ' };'
+spec = importlib.util.spec_from_file_location("kernel_entry_check", CHECKER)
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
 CATALOG_TEXT = '''{ lib }:
 let
   entry = import ./entry.nix;
@@ -33,12 +40,15 @@ class CheckTest(unittest.TestCase):
         self.write(CATALOG, CATALOG_TEXT)
         self.entry = CATALOG.with_name("entry.nix")
         self.write(self.entry, f"{{ {ENTRY} }}")
+        for path in checker.RECIPE_V1:
+            self.write(Path(path), "# immutable recipe fixture\n")
         self.base = self.commit()
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.repo, text=True).strip()
 
     def write(self, path, text):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
         (self.repo / path).write_text(text, encoding="utf-8")
 
     def commit(self):
@@ -110,7 +120,7 @@ class CheckTest(unittest.TestCase):
         self.write(CATALOG, text)
         repinned = ENTRY.replace('rev = "rev"', 'rev = "new-revision"', 1)
         self.write(self.entry.with_name("new-name.nix"), f"{{ {repinned} }}")
-        self.check("--tree", self.commit())
+        self.check("--tree", self.commit(), error="immutable")
         self.write(CATALOG, text.replace("6.12.10", "6.12.11"))
         self.base = self.commit()
         self.write(CATALOG, text.replace('  kernels."6.12.10" = entry;',
@@ -122,14 +132,76 @@ class CheckTest(unittest.TestCase):
         records = CATALOG.with_name("catalog")
         (self.repo / records).mkdir()
         (self.repo / self.entry).unlink()
-        for key in ("6.12.118", "6.18.49"):
+        for key in ("6.12.120", "6.18.49"):
             self.write(records / f"{key}.nix", f"{{ lib }}: {{ {ENTRY} }}")
         self.check("--tree", self.commit())
         self.write(records / "2024-02-29.nix", f"{{ lib }}: {{ {ENTRY} }}")
         self.check("--tree", self.commit(), error="Invalid kernel catalog record")
         (self.repo / records / "2024-02-29.nix").unlink()
-        (self.repo / records / "6.12.10.nix").symlink_to("6.12.118.nix")
+        (self.repo / records / "6.12.10.nix").symlink_to("6.12.120.nix")
         self.check("--tree", self.commit(), error="Invalid kernel catalog record")
+
+    def test_revision_addition_and_refusals(self):
+        self.write(self.entry, '{ ' + ENTRY + ' builds."2" = { ' + BUILD + ' }; }')
+        self.check("--tree", self.commit())
+        for entry, error in (
+            (ENTRY.replace('builds."1"', 'builds."2"'), "include revision 1"),
+            (ENTRY + ' builds."01" = { ' + BUILD + ' };', "positive revision keys"),
+            (ENTRY.replace('recipe = "v1"', 'recipe = "v2"'), "recipe must be v1"),
+            (ENTRY.replace('rev = "' + 'a' * 40 + '"', 'rev = "main"'), "full lowercase commit"),
+            (ENTRY.replace('sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=', 'sha256-bad'), "SRI tree hash"),
+            (ENTRY.replace('rev = "rev"', 'rev = "changed"', 1), "immutable"),
+            (ENTRY.replace('recipe = "v1";', 'recipe = "v1"; structuredExtraConfig.X = true;'), "immutable"),
+            (ENTRY.replace('recipe = "v1";', 'recipe = "v1"; features.X = 1;'), "booleans"),
+            (ENTRY.replace('recipe = "v1";', 'recipe = "v1"; unknown = true;'), "unknown field"),
+            (ENTRY + ' builds."2" = { ' + BUILD.replace('AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+                'AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=') + ' };', "conflicting nixpkgs hashes"),
+        ):
+            with self.subTest(error=error, entry=entry):
+                self.write(self.entry, '{ ' + entry + ' }')
+                self.check("--tree", self.commit(), error=error)
+
+    def test_legacy_migration_preserves_fields_and_patch_blobs(self):
+        self.write(Path("patch.diff"), "original patch\n")
+        legacy = LEGACY_ENTRY.replace('sha256 = "hash"; };', 'sha256 = "hash"; patches = [ ../../../patch.diff ]; };')
+        self.write(self.entry, '{ ' + legacy + ' }')
+        self.base = self.commit()
+        migrated = ENTRY.replace('sha256 = "hash"; };', 'sha256 = "hash"; patches = [ ../../../patch.diff ]; };')
+        self.write(self.entry, '{ ' + migrated + ' }')
+        self.check("--tree", self.commit())
+        self.write(Path("patch.diff"), "mutated patch\n")
+        self.check("--tree", self.commit(), error="source is immutable")
+        self.write(Path("patch.diff"), "original patch\n")
+        self.write(self.entry, '{ ' + migrated.replace('rev = "rev"', 'rev = "changed"', 1) + ' }')
+        self.check("--tree", self.commit(), error="preserve original build fields")
+
+    def test_shared_recipe_and_patch_immutability_and_last_owner(self):
+        self.write(Path("patch.diff"), "patch\n")
+        patched = ENTRY.replace('recipe = "v1";', 'recipe = "v1"; postConfigPatches = [ ../../../patch.diff ];')
+        self.write(self.entry, '{ ' + patched + ' }')
+        self.base = self.commit()
+        self.write(Path("patch.diff"), "changed\n")
+        self.check("--tree", self.commit(), error="source is immutable")
+        self.write(Path("patch.diff"), "patch\n")
+        path = self.repo / checker.RECIPE_V1[0]
+        path.chmod(0o755)
+        self.check("--tree", self.commit(), error="source is immutable")
+        path.chmod(0o644)
+        path.unlink()
+        self.check("--tree", self.commit(), error="tracked regular file")
+        self.write(Path(checker.RECIPE_V1[0]), "# immutable recipe fixture\n")
+        # Whole-version retirement is allowed; its patch is no longer owned.
+        self.write(CATALOG, CATALOG_TEXT.replace("6.12.10", "6.12.11"))
+        self.write(self.entry, '{ ' + ENTRY + ' }')
+        (self.repo / "patch.diff").unlink()
+        self.check("--tree", self.commit())
+        path.write_text("changed shared recipe\n")
+        # The replacement is new, but a second surviving owner protects v1.
+        self.write(CATALOG, CATALOG_TEXT.replace('  kernels."6.12.10" = entry;',
+            '  kernels."6.12.10" = entry; kernels."6.12.11" = entry;'))
+        self.write(self.entry, '{ ' + patched + ' }')
+        self.write(Path("patch.diff"), "patch\n")
+        self.check("--tree", self.commit(), error="source is immutable")
 
     def test_missing_tree_and_eval_error_fail_closed(self):
         self.check("--tree", "a" * 40, error="kernel entry check:")

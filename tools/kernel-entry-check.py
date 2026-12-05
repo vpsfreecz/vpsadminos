@@ -1,6 +1,8 @@
 """Offline validation of a Git snapshot's available-kernels.nix."""
 
 import argparse
+import base64
+import shutil
 import datetime as dt
 import json
 import os
@@ -16,10 +18,27 @@ CATALOG = "os/packages/linux/available-kernels.nix"
 # lack dates, and only when its catalog is this known migration input.
 LEGACY_BLOB = "b8947c21a64a3c33d12d3f5b79b7ad069351aeca"
 
+RECIPE_V1 = tuple("os/packages/linux/" + name for name in (
+    "default.nix", "generic.nix", "manual-config.nix", "common-config.nix",
+    "generate-config.pl", "randstruct-provide-seed.patch",
+    "randstruct-provide-seed-5.19.patch",
+)) + ("os/packages/zfs/default.nix",)
+
 # These are the lib.kernel values used by the catalog. Keep evaluation
 # independent of flake inputs and package instantiation.
 CATALOG_EXPR = f'''
-  import (<catalog-root> + "/{CATALOG}") {{
+  let
+    root = toString <catalog-root>;
+    plain = value:
+      if builtins.isPath value then
+        let path = toString value; prefix = root + "/";
+        in if builtins.substring 0 (builtins.stringLength prefix) path != prefix then
+          throw "patch path is outside the Git snapshot"
+        else builtins.substring (builtins.stringLength prefix) (-1) path
+      else if builtins.isAttrs value then builtins.mapAttrs (_: plain) value
+      else if builtins.isList value then map plain value
+      else value;
+  in plain (import (<catalog-root> + "/{CATALOG}") {{
     lib.kernel = rec {{
       yes = {{ tristate = "y"; optional = false; }};
       no = {{ tristate = "n"; optional = false; }};
@@ -28,7 +47,7 @@ CATALOG_EXPR = f'''
       freeform = value: {{ freeform = value; optional = false; }};
       option = x: x // {{ optional = true; }};
     }};
-  }}
+  }})
 '''
 
 
@@ -85,10 +104,12 @@ def evaluate(tree):
         # to fetch inputs, read the caller's NIX_PATH, or instantiate a build.
         return json.loads(subprocess.check_output(
             [
-                "nix", "--extra-experimental-features", "nix-command", "eval",
+                os.environ.get("NIX_BIN") or shutil.which("nix") or "nix",
+                "--store", "daemon", "--extra-experimental-features", "nix-command", "eval",
                 "--json", "--impure", "--offline",
                 "--option", "restrict-eval", "true",
                 "--option", "allowed-uris", "",
+                "--option", "builders", "", "--option", "substitute", "false",
                 "--option", "allow-import-from-derivation", "false",
                 "-I", f"catalog-root={root}", "--expr", CATALOG_EXPR,
             ],
@@ -127,7 +148,58 @@ def check_patches(patches, label):
         raise ValueError(f"{label} must be a list of patch paths")
 
 
-def check_catalog(catalog, as_of):
+def check_build(build, label, hashes):
+    fields(build, label, ("nixpkgs", "recipe", "rev", "sha256", "zfs"),
+           ("features", "structuredExtraConfig", "postConfigPatches", "kernelPatches"))
+    pin = build["nixpkgs"]
+    fields(pin, f"{label}.nixpkgs", ("rev", "narHash"))
+    if not isinstance(pin["rev"], str) or not re.fullmatch(r"[0-9a-f]{40}", pin["rev"]):
+        raise ValueError(f"{label}.nixpkgs.rev must be a full lowercase commit SHA")
+    try:
+        hash_ = pin["narHash"]
+        raw = base64.b64decode(hash_.removeprefix("sha256-"), validate=True)
+        if len(raw) != 32 or "sha256-" + base64.b64encode(raw).decode() != hash_:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError(f"{label}.nixpkgs.narHash must be a SHA-256 SRI tree hash") from None
+    if hashes.setdefault(pin["rev"], hash_) != hash_:
+        raise ValueError(f"conflicting nixpkgs hashes for {pin['rev']}")
+    if build["recipe"] != "v1":
+        raise ValueError(f"{label}.recipe must be v1")
+    check_build_fields(build, label)
+
+
+def check_build_fields(build, label):
+    check_pins(build, label)
+    zfs = build["zfs"]
+    fields(zfs, f"{label}.zfs", ("rev", "sha256"), ("patches",))
+    check_pins(zfs, f"{label}.zfs")
+    check_patches(zfs.get("patches", []), f"{label}.zfs.patches")
+    check_patches(build.get("postConfigPatches", []), f"{label}.postConfigPatches")
+    if not isinstance(build.get("structuredExtraConfig", {}), dict):
+        raise ValueError(f"{label}.structuredExtraConfig must be an attribute set")
+    features = build.get("features", {})
+    if not isinstance(features, dict) or not all(isinstance(v, bool) for v in features.values()):
+        raise ValueError(f"{label}.features must be an attribute set of booleans")
+    patches = build.get("kernelPatches", [])
+    if not isinstance(patches, list):
+        raise ValueError(f"{label}.kernelPatches must be a list")
+    for patch in patches:
+        fields(patch, f"{label}.kernelPatches", ("name", "patch"),
+               ("extraConfig", "extraStructuredConfig", "features"))
+        if not isinstance(patch["name"], str) or not patch["name"]:
+            raise ValueError(f"{label}.kernelPatches.name must be a nonempty string")
+        check_patches([patch["patch"]], f"{label}.kernelPatches.patch")
+        if not isinstance(patch.get("extraConfig", ""), str):
+            raise ValueError(f"{label}.kernelPatches.extraConfig must be a string")
+        if not isinstance(patch.get("extraStructuredConfig", {}), dict):
+            raise ValueError(f"{label}.kernelPatches.extraStructuredConfig must be an attribute set")
+        if not isinstance(patch.get("features", {}), dict) or not all(
+                isinstance(v, bool) for v in patch.get("features", {}).values()):
+            raise ValueError(f"{label}.kernelPatches.features must contain booleans")
+
+
+def check_catalog(catalog, as_of, *, allow_legacy=False):
     selectors = ("stableKernelVersion", "unstableKernelVersion")
     fields(catalog, "catalog", (*selectors, "kernels"))
     kernels = catalog["kernels"]
@@ -137,33 +209,87 @@ def check_catalog(catalog, as_of):
         key = catalog[selector]
         if not isinstance(key, str) or key not in kernels:
             raise ValueError(f"{selector} must select an existing kernel key")
-
-    dates = {}
+    hashes = {}
     for key, entry in kernels.items():
         if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", key):
             raise ValueError(f"kernel {key!r}: expected a version key in X.Y.Z form")
-        fields(entry, key, ("dateAdded", "rev", "sha256", "zfs"),
-               ("keepUntil", "structuredExtraConfig", "features", "postConfigPatches"))
+        legacy = allow_legacy and isinstance(entry, dict) and "builds" not in entry
+        fields(entry, key, ("dateAdded", "rev", "sha256", "zfs") if legacy else ("dateAdded", "builds"),
+               ("keepUntil", "structuredExtraConfig", "features", "postConfigPatches") if legacy else ("keepUntil",))
         added = date(entry["dateAdded"], f"{key}.dateAdded")
         if added > as_of:
             raise ValueError(f"{key}.dateAdded is later than the evaluation date")
         if "keepUntil" in entry and date(entry["keepUntil"], f"{key}.keepUntil") < added:
             raise ValueError(f"{key}.keepUntil is before dateAdded")
-        dates[key] = added
-        check_pins(entry, key)
-        zfs = entry["zfs"]
-        fields(zfs, f"{key}.zfs", ("rev", "sha256"), ("patches",))
-        check_pins(zfs, f"{key}.zfs")
-        if "patches" in zfs:
-            check_patches(zfs["patches"], f"{key}.zfs.patches")
-        if "postConfigPatches" in entry:
-            check_patches(entry["postConfigPatches"], f"{key}.postConfigPatches")
-        if not isinstance(entry.get("structuredExtraConfig", {}), dict):
-            raise ValueError(f"{key}.structuredExtraConfig must be an attribute set")
-        features = entry.get("features", {})
-        if not isinstance(features, dict) or not all(isinstance(v, bool) for v in features.values()):
-            raise ValueError(f"{key}.features must be an attribute set of booleans")
-    return dates
+        if legacy:
+            check_build_fields(entry, key)
+            continue
+        builds = entry["builds"]
+        if not isinstance(builds, dict) or "1" not in builds or not all(
+                re.fullmatch(r"[1-9][0-9]*", r) for r in builds):
+            raise ValueError(f"{key}.builds must use positive revision keys and include revision 1")
+        for revision, build in builds.items():
+            check_build(build, f"{key}.builds.{revision}", hashes)
+    return kernels
+
+
+def tree_files(tree):
+    result = {}
+    for row in subprocess.check_output(["git", "ls-tree", "-rz", tree], env=GIT_ENV).split(b"\0")[:-1]:
+        spec, path = row.split(b"\t", 1)
+        mode, kind, oid = spec.decode().split()
+        result[os.fsdecode(path)] = (mode, kind, oid)
+    return result
+
+
+def build_paths(build):
+    return set(RECIPE_V1) | set(build.get("postConfigPatches", [])) | set(
+        build["zfs"].get("patches", [])) | {p["patch"] for p in build.get("kernelPatches", [])}
+
+
+def require_sources(kernels, files):
+    for entry in kernels.values():
+        for build in entry["builds"].values():
+            for path in build_paths(build):
+                if (not isinstance(path, str) or Path(path).is_absolute() or ".." in Path(path).parts
+                        or path not in files or files[path][:2] not in (("100644", "blob"), ("100755", "blob"))):
+                    raise ValueError(f"recipe/patch source must be a tracked regular file: {path}")
+
+
+def normalized_build(build):
+    result = {k: v for k, v in build.items() if k not in ("dateAdded", "keepUntil")}
+    for key, default in (("features", {}), ("structuredExtraConfig", {}),
+                         ("postConfigPatches", []), ("kernelPatches", [])):
+        result.setdefault(key, default)
+    result["zfs"] = {**result["zfs"], "patches": result["zfs"].get("patches", [])}
+    return result
+
+
+def compare(previous, current, old_files, new_files):
+    for key in sorted(previous.keys() & current.keys()):
+        before, after = previous[key], current[key]
+        if before["dateAdded"] != after["dateAdded"]:
+            raise ValueError(f"{key}.dateAdded cannot change from {before['dateAdded']} to {after['dateAdded']}")
+        if "builds" not in before:  # One-way conversion, never a production fallback.
+            migrated = dict(after["builds"]["1"])
+            for field in ("nixpkgs", "recipe", "kernelPatches"):
+                migrated.pop(field, None)
+            if normalized_build(before) != normalized_build(migrated):
+                raise ValueError(f"{key}: legacy migration must preserve original build fields")
+            # Migration may establish the recipe, but must preserve old patch bytes/modes.
+            paths = set(before.get("postConfigPatches", [])) | set(before["zfs"].get("patches", []))
+        else:
+            old_builds, new_builds = before["builds"], after["builds"]
+            if old_builds.keys() - new_builds.keys():
+                raise ValueError(f"{key}: cannot remove a revision of a retained version")
+            paths = set()
+            for revision, build in old_builds.items():
+                if normalized_build(build) != normalized_build(new_builds[revision]):
+                    raise ValueError(f"{key}.builds.{revision} is immutable; add a new revision")
+                paths.update(build_paths(build))
+        for path in sorted(paths):
+            if old_files.get(path) != new_files.get(path):
+                raise ValueError(f"retained recipe/patch source is immutable: {path}")
 
 
 def commit_sha(value):
@@ -194,11 +320,11 @@ def main():
         else:
             tree = git("write-tree")
         current = check_catalog(evaluate(tree), as_of)
+        new_files = tree_files(tree)
+        require_sources(current, new_files)
         if git("rev-parse", f"{base}:{CATALOG}") != LEGACY_BLOB:
-            previous = check_catalog(evaluate(base), as_of)
-            for key in sorted(current.keys() & previous.keys()):
-                if current[key] != previous[key]:
-                    raise ValueError(f"{key}.dateAdded cannot change from {previous[key]} to {current[key]}")
+            previous = check_catalog(evaluate(base), as_of, allow_legacy=True)
+            compare(previous, current, tree_files(base), new_files)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"kernel entry check: {exc}", file=sys.stderr)
         return 1

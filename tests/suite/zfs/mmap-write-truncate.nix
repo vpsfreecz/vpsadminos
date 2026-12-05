@@ -28,7 +28,8 @@ import ../../make-test.nix (
             inherit config pkgs lib;
           };
           zfsUserWithTests =
-            (kernelPackages.genZfsUserPackage config.boot.kernelVersion).overrideAttrs
+            (kernelPackages.genZfsUserPackage { inherit (config.boot) kernelVersion kernelBuildRevision; })
+            .overrideAttrs
               (old: {
                 postInstall =
                   lib.replaceStrings

@@ -31,23 +31,26 @@ import ../../make-test.nix (
               kernelPackages = import ../../../os/packages/linux/packages.nix {
                 inherit config lib pkgs;
               };
-              rootTests = (kernelPackages.genZfsUserPackage config.boot.kernelVersion).overrideAttrs (old: {
-                postInstall = lib.replaceStrings [ "rm -rf $out/share/zfs/zfs-tests" ] [ "" ] old.postInstall + ''
-                  # Native Linux root discovery; keep all original rootpool
-                  # assertions and operate only in the disposable installed VM.
-                  substituteInPlace $out/share/zfs/zfs-tests/include/libtest.shlib \
-                    --replace-fail 'elif ! is_linux; then' 'elif is_linux; then
-                      rootfs=$(findmnt -n -o SOURCE -t zfs /)
-                    else'
-                  # findmnt renders a bind mount sourced from a dataset as
-                  # pool/dataset[/subdir], and only the dataset name is a valid
-                  # argument to zfs mount, so normalise and deduplicate the
-                  # collected names. The body's assertions are untouched.
-                  substituteInPlace $out/share/zfs/zfs-tests/tests/functional/rootpool/rootpool_002_neg.ksh \
-                    --replace-fail ${lib.escapeShellArg ''mount -p | awk '$4 == "zfs" {print $1}' ''} \
-                      'findmnt -rn -t zfs -o SOURCE | sed "s/\[.*$//" | sort -u '
-                '';
-              });
+              rootTests =
+                (kernelPackages.genZfsUserPackage { inherit (config.boot) kernelVersion kernelBuildRevision; })
+                .overrideAttrs
+                  (old: {
+                    postInstall = lib.replaceStrings [ "rm -rf $out/share/zfs/zfs-tests" ] [ "" ] old.postInstall + ''
+                      # Native Linux root discovery; keep all original rootpool
+                      # assertions and operate only in the disposable installed VM.
+                      substituteInPlace $out/share/zfs/zfs-tests/include/libtest.shlib \
+                        --replace-fail 'elif ! is_linux; then' 'elif is_linux; then
+                          rootfs=$(findmnt -n -o SOURCE -t zfs /)
+                        else'
+                      # findmnt renders a bind mount sourced from a dataset as
+                      # pool/dataset[/subdir], and only the dataset name is a valid
+                      # argument to zfs mount, so normalise and deduplicate the
+                      # collected names. The body's assertions are untouched.
+                      substituteInPlace $out/share/zfs/zfs-tests/tests/functional/rootpool/rootpool_002_neg.ksh \
+                        --replace-fail ${lib.escapeShellArg ''mount -p | awk '$4 == "zfs" {print $1}' ''} \
+                          'findmnt -rn -t zfs -o SOURCE | sed "s/\[.*$//" | sort -u '
+                    '';
+                  });
             in
             {
               system.build.zfsRootTests = rootTests;
