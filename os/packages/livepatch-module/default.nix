@@ -1,5 +1,7 @@
 {
   binutils,
+  bindNativeTools ? true,
+  buildPackages,
   coreutils,
   findutils,
   gnugrep,
@@ -126,7 +128,7 @@ stdenv.mkDerivation {
     "stackprotector"
   ];
 
-  depsBuildBuild = [ stdenv.cc ];
+  depsBuildBuild = [ (if bindNativeTools then buildPackages.stdenv.cc else stdenv.cc) ];
   nativeBuildInputs = (targetBuild.nativeBuildInputs or [ ]) ++ [
     binutils
     coreutils
@@ -154,6 +156,13 @@ stdenv.mkDerivation {
     }
 
     export DEBUG=1
+  ''
+  + optionalString bindNativeTools ''
+    export CC=${stdenv.cc}/bin/${stdenv.cc.targetPrefix}cc
+    export HOSTCC=${buildPackages.stdenv.cc}/bin/${buildPackages.stdenv.cc.targetPrefix}cc
+    export LD=${stdenv.cc.bintools}/bin/${stdenv.cc.bintools.targetPrefix}ld
+  ''
+  + ''
     export CCACHE_UMASK=007
     export CCACHE_DIR=/nix/var/cache/ccache
     export CACHEDIR="$PWD/tmp/cache"

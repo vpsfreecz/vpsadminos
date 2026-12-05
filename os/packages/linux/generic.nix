@@ -64,6 +64,7 @@
   kernelArch ? stdenv.hostPlatform.linuxArch,
   kernelTests ? [ ],
   zfsBuiltinPkg,
+  kernelBuild,
   ...
 }:
 
@@ -284,6 +285,7 @@ let
       });
 
   passthru = {
+    inherit kernelBuild;
     features = kernelFeatures;
     inherit
       commonStructuredConfig

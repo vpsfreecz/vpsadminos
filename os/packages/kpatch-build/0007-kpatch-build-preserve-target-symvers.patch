@@ -1,0 +1,62 @@
+From: Jakub Skokan <jakub.skokan@havefun.cz>
+Date: Tue, 8 Dec 2026 14:42:00 +0100
+Subject: [PATCH] kpatch-build: retain target exports for partial in-tree modules
+
+The historical kernel's single-module MODPOST reads vmlinux.o and only the
+requested module objects. It does not import the prepared full Module.symvers,
+and KBUILD_EXTRA_SYMBOLS is limited to the external-module path.
+
+Keep the original target table before either phase builds. For explicit
+in-tree .ko groups, exclude vmlinux and rebuilt owners, then delegate MODPOST
+with the remaining unchanged records. Regenerate the output each time and
+append those providers after success, since modpost omits imported records.
+Keep missing exports and command failures visible; leave full-module and
+out-of-tree dispatch and the original/patched warning contract unchanged.
+
+Select this patch only for the historical-9e13 recipe. It changes no kernel
+source, configuration, export CRC or payload.
+
+---
+--- a/kpatch-build/kpatch-build
++++ b/kpatch-build/kpatch-build
+@@ -1330,0 +1331,27 @@
++	# Single-module MODPOST reads only the rebuilt objects, not the prepared
++	# target's full exports. Preserve unrebuilt providers before vmlinux can
++	# replace Module.symvers, without importing stale exports from our goals.
++	local target_symvers="$TEMPDIR/target-Module.symvers"
++	local dependency_symvers="$TEMPDIR/dependency-Module.symvers"
++	local modpost_delegate="$TEMPDIR/target-modpost"
++	local modpost_command
++	if [[ -z "$OOT_MODULE" && "${#module_targets[@]}" -gt 0 ]]; then
++		if [[ "$kbuild_modpost_warn" -eq 0 ]]; then
++			cp -f "$BUILDDIR/Module.symvers" "$target_symvers" || die
++		fi
++		[[ -f "$target_symvers" ]] || die "missing prepared target Module.symvers"
++		awk 'BEGIN {
++			for (i = 2; i < ARGC; i++) {
++				rebuilt[ARGV[i]] = 1
++				delete ARGV[i]
++			}
++		}
++		$3 != "vmlinux" && !($3 in rebuilt)' \
++			"$target_symvers" "${module_targets[@]%.ko}" > "$dependency_symvers" || die
++		printf '#!%s\nexec %q -i %q "$@"\n' "$BASH" \
++			"$BUILDDIR/scripts/mod/modpost" "$dependency_symvers" \
++			> "$modpost_delegate" || die
++		chmod +x "$modpost_delegate" || die
++		printf -v modpost_command '%q' "$modpost_delegate"
++	fi
++
+@@ -1341 +1368,11 @@
+-		run_make_targets "$kbuild_modpost_warn" "${module_targets[@]}"
++		if [[ -z "$OOT_MODULE" ]]; then
++			# Regenerate rather than append to a table merged by an earlier phase.
++			rm -f "$BUILDDIR/Module.symvers" || die
++			run_make_targets "$kbuild_modpost_warn" \
++				"MODPOST=$modpost_command" "${module_targets[@]}"
++			[[ -f "$BUILDDIR/Module.symvers" ]] || die "missing generated Module.symvers"
++			# modpost omits imported (from_dump) providers from its output.
++			cat "$dependency_symvers" >> "$BUILDDIR/Module.symvers" || die
++		else
++			run_make_targets "$kbuild_modpost_warn" "${module_targets[@]}"
++		fi

@@ -26,7 +26,11 @@ let
   buildEnable = (patchVersion > 0) && cfg.enable;
 
   kernel = config.boot.kernelPackage;
-  kpatch-build = pkgs.callPackage (import ../../../packages/kpatch-build/default.nix) { };
+  bindNativeTools = config.boot.kernelBuild.bindNativeTools or true;
+  preserveTargetSymvers = config.boot.kernelBuild.preserveTargetSymvers or false;
+  kpatch-build = pkgs.callPackage (import ../../../packages/kpatch-build/default.nix) {
+    inherit bindNativeTools preserveTargetSymvers;
+  };
 
   livepatchLib = import ../../../livepatches/lib.nix { inherit lib; };
   registeredCatalog =
@@ -69,7 +73,7 @@ let
       };
   livepatchModule =
     if livepatchTest == null then
-      pkgs.callPackage ../../../packages/livepatch-module/default.nix { }
+      pkgs.callPackage ../../../packages/livepatch-module/default.nix { inherit bindNativeTools; }
     else
       livepatchTest.livepatchModule;
   genericDeployments = imap0 (
