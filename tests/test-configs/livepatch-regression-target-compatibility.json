@@ -17,6 +17,15 @@
           "reason": "target-prerequisite:zfs-block-cloning"
         }
       ]
+    },
+    {
+      "targetId": "configured-6-12-48-6847b258af51",
+      "exclusions": [
+        {
+          "path": "zfs/mmap-write-truncate",
+          "reason": "target-prerequisite:zfs-mmap-write-truncate-helper"
+        }
+      ]
     }
   ]
 }

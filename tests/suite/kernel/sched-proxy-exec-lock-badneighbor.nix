@@ -968,20 +968,22 @@ import ../../make-test.nix (
         let
           proxyLockModule =
             let
-              kernel = config.boot.kernelPackages.kernel;
+              kernel = config.boot.kernelPackage;
+              kernelPkgs = kernel.kernelBuild.pkgs;
             in
-            pkgs.stdenv.mkDerivation {
+            kernel.stdenv.mkDerivation {
               pname = "proxy-lock-badneighbor";
               version = kernel.modDirVersion;
               src = proxyLockSource;
 
-              nativeBuildInputs = kernel.moduleBuildDependencies or [ ];
+              nativeBuildInputs = kernel.moduleBuildDependencies ++ [ kernelPkgs.gnumake ];
               hardeningDisable = [ "pic" ];
               dontStrip = true;
 
               buildPhase = ''
                 runHook preBuild
-                make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M=$PWD modules
+                make ${lib.escapeShellArgs kernel.makeFlags} \
+                  -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M="$PWD" modules
                 runHook postBuild
               '';
 

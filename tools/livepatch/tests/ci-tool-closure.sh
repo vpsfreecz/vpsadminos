@@ -270,7 +270,7 @@ grep -Fq 'File.fnmatch?(pattern, path, File::FNM_EXTGLOB)' "$test_runner_script"
 
 jq -e '
   .schemaVersion == 1
-  and (.targets | type == "array" and length == 1)
+  and (.targets | type == "array" and length == 2)
   and .targets[0].targetId == "configured-6-12-48-4f21727cba98"
   and .targets[0].exclusions == [
     {
@@ -286,6 +286,13 @@ jq -e '
       reason: "target-prerequisite:zfs-block-cloning"
     }
   ]
+  and .targets[1] == {
+    targetId: "configured-6-12-48-6847b258af51",
+    exclusions: [{
+      path: "zfs/mmap-write-truncate",
+      reason: "target-prerequisite:zfs-mmap-write-truncate-helper"
+    }]
+  }
 ' "$target_compatibility_registry" >/dev/null
 
 compatibility_work=$work/ordinary-target-compatibility
@@ -344,6 +351,36 @@ jq -e --slurpfile before "$compatibility_inventory" '
   length == ($before[0] | length)
   and ([.[].path] == [$before[0][].path])
 ' "$compatibility_output" >/dev/null
+
+current_capture=$compatibility_work/current-capture.json
+current_output=$compatibility_work/current-output.json
+jq '.sets[0].members[0].identity.targetId = "configured-6-12-48-6847b258af51"' \
+  "$compatibility_capture" >"$current_capture"
+env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
+  --capture "$current_capture" \
+  --set-id test-set \
+  --inventory "$compatibility_inventory" \
+  --registry "$target_compatibility_registry" \
+  --output "$current_output"
+jq -e --slurpfile before "$compatibility_inventory" '
+  length == 319
+  and length == ($before[0] | length)
+  and ([.[].path] == [$before[0][].path])
+  and ([.[] | select(.status == "eligible")] | length) == 290
+  and ([.[] | select(.status == "excluded")] | length) == 29
+  and ([.[] | select(
+    .path == "zfs/mmap-write-truncate"
+    and .status == "excluded"
+    and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper"
+  )] | length) == 1
+  and ([.[] | select(
+    .path == "kernel/misc#misc-attrs"
+    or .path == "kernel/vpsadminos#misc-attrs"
+    or .path == "zfs/block-cloning-corruption"
+  )] | length) == 3
+  and (all(.[] | select(.path != "zfs/mmap-write-truncate");
+    . as $row | [$before[0][] | select(.path == $row.path)] == [$row]))
+' "$current_output" >/dev/null
 
 no_entry_capture=$compatibility_work/no-entry-capture.json
 no_entry_output=$compatibility_work/no-entry-output.json
