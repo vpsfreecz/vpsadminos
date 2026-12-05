@@ -349,6 +349,65 @@ run_case structured-mismatch refuse tamper_manifest
 run_case missing-current-log refuse remove_current_log
 run_case symlink-current-log refuse symlink_current_log
 
+install_capture_nix() {
+  local root=$1
+  {
+    printf '#!%s\n' "$bash_path"
+    cat <<'EOF'
+set -euo pipefail
+[[ -z ${FAKE_NIX_CALLS:-} ]] || printf '%s\n' "$*" >>"$FAKE_NIX_CALLS"
+case "$1" in
+  eval)
+    [[ $# -eq 5 && $2 == --json && $3 == .#test-producer && $4 == --apply ]]
+    [[ $5 == 'producer: { inherit (producer) drvPath outputs manifest; outputPath = producer.outPath; }' ]]
+    jq -n --arg drvPath "$FAKE_DERIVER" --arg outputPath "$FAKE_PRODUCER" \
+      --slurpfile manifest "$FAKE_PRODUCER/share/vpsadminos-livepatch/manifest.json" \
+      '{drvPath: $drvPath, outputPath: $outputPath, outputs: ["out"], manifest: $manifest[0]}'
+    ;;
+  build)
+    [[ $# -eq 5 && $2 == --keep-failed && $3 == --no-link && $4 == --print-out-paths && $5 == "$FAKE_DERIVER^out" ]]
+    if [[ -n ${FAKE_FAILURE_MODE:-} ]]; then
+      [[ -z ${FAKE_STDOUT_ON_FAILURE:-} ]] || printf '%s\n' "$FAKE_PRODUCER"
+      if [[ ${FAKE_COLLECTION_FAILURE:-false} == true ]]; then
+        printf 'collector obstruction\n' >"$FAKE_DIAG/artifact"
+      fi
+      case $FAKE_FAILURE_MODE in
+        missing-record) ;;
+        malformed) printf 'note: keeping build directory %s\n' "$FAKE_KEPT_DIR" >&2 ;;
+        double-quoted|ambiguous-mixed) printf 'note: keeping build directory "%s"\n' "$FAKE_KEPT_DIR" >&2 ;;
+        mixed-open-double) printf "note: keeping build directory \"%s'\n" "$FAKE_KEPT_DIR" >&2 ;;
+        mixed-open-single) printf "note: keeping build directory '%s\"\n" "$FAKE_KEPT_DIR" >&2 ;;
+        missing-close) printf 'note: keeping build directory "%s\n' "$FAKE_KEPT_DIR" >&2 ;;
+        empty-single) printf "note: keeping build directory ''\n" >&2 ;;
+        empty-double) printf 'note: keeping build directory ""\n' >&2 ;;
+        trailing-record) printf 'note: keeping build directory "%s" trailing\n' "$FAKE_KEPT_DIR" >&2 ;;
+        *) printf "note: keeping build directory '%s'\n" "$FAKE_KEPT_DIR" >&2 ;;
+      esac
+      # Native Nix reports the kept directory before the selected failure.
+      if [[ $FAKE_FAILURE_MODE == legacy-builder ]]; then
+        printf "error: builder for '%s' failed with exit code 1\n" "$FAKE_DERIVER" >&2
+      elif [[ $FAKE_FAILURE_MODE == nonselected ]]; then
+        printf "error: Cannot build '/nix/store/unrelated-dependency.drv'.\n" >&2
+      else
+        printf "error: Cannot build '%s'.\n" "$FAKE_DERIVER" >&2
+      fi
+      printf '       Reason: builder failed with exit code 1.\n       Output paths:\n         %s\n' "$FAKE_PRODUCER" >&2
+      if [[ $FAKE_FAILURE_MODE == ambiguous || $FAKE_FAILURE_MODE == ambiguous-mixed ]]; then
+        printf "note: keeping build directory '%s/other'\n" "$FAKE_KEPT_DIR" >&2
+      elif [[ $FAKE_FAILURE_MODE == dependency ]]; then
+        printf "error: Cannot build '/nix/store/unrelated-dependency.drv'.\n" >&2
+      fi
+      exit 42
+    fi
+    printf '%s\n' "$FAKE_PRODUCER"
+    ;;
+  *) exit 99 ;;
+esac
+EOF
+  } >"$root/bin/nix"
+  chmod +x "$root/bin/nix"
+}
+
 capture_interface() {
   local root="$work/capture-interface"
   local interface="$root/interface"
@@ -380,12 +439,7 @@ EOF
 #!$bash_path
 exec "$bash_path" "$verify" "\$@"
 EOF
-  cat >"$root/bin/nix" <<EOF
-#!$bash_path
-set -euo pipefail
-[[ \$# -eq 4 && \$1 == build && \$2 == --no-link && \$3 == --print-out-paths ]]
-printf '%s\n' "\$FAKE_PRODUCER"
-EOF
+  install_capture_nix "$root"
   chmod +x "$root/tools/livepatch/discover.sh" "$root/tools/livepatch/verify.sh" \
     "$root/bin/nix"
   mapfile -t fake_requisites <"$root/requisites.txt"
@@ -624,12 +678,7 @@ EOF
 #!$bash_path
 exec "$bash_path" "$verify" "\$@"
 EOF
-  cat >"$capture_root/bin/nix" <<EOF
-#!$bash_path
-set -euo pipefail
-[[ \$# -eq 4 && \$1 == build && \$2 == --no-link && \$3 == --print-out-paths ]]
-printf '%s\n' "\$FAKE_PRODUCER"
-EOF
+  install_capture_nix "$capture_root"
   chmod +x "$capture_root/tools/livepatch/discover.sh" \
     "$capture_root/tools/livepatch/verify.sh" "$capture_root/bin/nix"
 
@@ -715,6 +764,146 @@ EOF
   [[ $hash == "$(find "$legacy" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)" ]]
 }
 
+failure_diagnostics_interface() {
+  local name root kept diag status relative digest
+  for name in complete stdout double-quoted legacy-builder mixed-open-double mixed-open-single \
+    missing-close empty-single empty-double trailing-record ambiguous-mixed nonselected \
+    missing-record malformed ambiguous dependency symlink-dir \
+    noncanonical unavailable symlink-file escape missing-primary identity size files long-budget collection-error; do
+    root="$work/diagnostics-$name"
+    kept="$root/failed-build"
+    diag="$root/diagnostics"
+    make_fixture "$root"
+    mkdir -p -- "$kept/tmp/cache/tmp/output/fs/nfsd" "$kept/src/include/linux" \
+      "$root/tools/livepatch"
+    install_capture_nix "$root"
+    cat >"$root/tools/livepatch/discover.sh" <<EOF_DISCOVER
+#!$bash_path
+set -euo pipefail
+while ((\$#)); do
+  case \$1 in
+    --input) input=\$2; shift 2 ;;
+    --plan) plan=\$2; shift 2 ;;
+    --matrix) matrix=\$2; shift 2 ;;
+    *) exit 2 ;;
+  esac
+done
+cp -- "\$input" "\$plan"
+printf '{}\n' >"\$matrix"
+EOF_DISCOVER
+    cat >"$root/tools/livepatch/verify.sh" <<EOF_VERIFY
+#!$bash_path
+printf 'unexpected verification\n' >"$root/verify-called"
+exit 99
+EOF_VERIFY
+    chmod +x "$root/tools/livepatch/discover.sh" "$root/tools/livepatch/verify.sh"
+    cp -- "$root/producer/lib/modules/$module_name.ko" "$kept/$module_name.ko"
+    cp -- "$root/producer/share/vpsadminos-livepatch/inspection.json" "$kept/inspection.json"
+    printf '{"schemaVersion":1,"matches":false,"mismatches":{"imports":{}}}\n' >"$kept/closure.json"
+    printf 'fs/nfsd/nfs4state.o\n' >"$kept/tmp/cache/tmp/changed_objs"
+    printf 'diff object bytes\n' >"$kept/tmp/cache/tmp/output/fs/nfsd/nfs4state.o"
+    printf 'private environment sentinel\n' >"$kept/environment-secret"
+    printf 'bounded build log\n' >"$kept/tmp/cache/build.log"
+    for relative in tmp/cache/tmp/Module.symvers tmp/cache/tmp/target-Module.symvers \
+      tmp/cache/tmp/dependency-Module.symvers src/Module.symvers; do
+      printf 'exact provider table\n' >"$kept/$relative"
+    done
+    printf 'generated header\n' >"$kept/src/include/linux/vpsadminos-livepatch-build.h"
+    case $name in
+      symlink-dir) mv -- "$kept" "$kept.real"; ln -s -- "$kept.real" "$kept" ;;
+      noncanonical) kept="$kept/../failed-build" ;;
+      unavailable) kept="$root/absent-build" ;;
+      symlink-file) rm -- "$kept/$module_name.ko"; ln -s -- "$root/producer/lib/modules/$module_name.ko" "$kept/$module_name.ko" ;;
+      escape) printf '../../environment-secret.o\n' >"$kept/tmp/cache/tmp/changed_objs" ;;
+      missing-primary) rm -- "$kept/closure.json" ;;
+      identity) jq '.module.name = "lp_unrelated"' "$kept/inspection.json" >"$root/inspection.next"; mv -- "$root/inspection.next" "$kept/inspection.json" ;;
+      size) truncate -s 134217729 "$kept/tmp/cache/build.log" ;;
+      files)
+        : >"$kept/tmp/cache/tmp/changed_objs"
+        for ((i=0; i<70; i++)); do
+          printf 'fs/nfsd/object%s.o\n' "$i" >>"$kept/tmp/cache/tmp/changed_objs"
+          printf 'diff\n' >"$kept/tmp/cache/tmp/output/fs/nfsd/object$i.o"
+        done
+        ;;
+      long-budget)
+        # Legal near-1024-byte paths can overflow a detailed receipt even
+        # while the copied primary data fits its reserved byte budget.
+        local component tail prefix
+        component=$(printf '%0200d' 0)
+        tail=$(printf '%0180d' 0)
+        prefix="$component/$component/$component/$component"
+        mkdir -p -- "$kept/tmp/cache/tmp/output/$prefix"
+        : >"$kept/tmp/cache/tmp/changed_objs"
+        for ((i=0; i<64; i++)); do
+          relative="$prefix/object$i-$tail.o"
+          ((${#relative} >= 990 && ${#relative} <= 1024))
+          printf '%s\n' "$relative" >>"$kept/tmp/cache/tmp/changed_objs"
+          printf 'diff\n' >"$kept/tmp/cache/tmp/output/$relative"
+        done
+        truncate -s 134080000 "$kept/$module_name.ko"
+        digest=$(sha256sum "$kept/$module_name.ko" | cut -d' ' -f1)
+        jq --arg hash "$digest" '.module.sha256 = $hash' "$kept/inspection.json" >"$root/inspection.next"
+        mv -- "$root/inspection.next" "$kept/inspection.json"
+        ;;
+    esac
+    status=0
+    (
+      cd "$root"
+      export PATH="$root/bin:$PATH" FAKE_SOURCE_REVISION=$source_revision
+      export FAKE_PRODUCER="$root/producer" FAKE_DERIVER=$deriver
+      export FAKE_FAILURE_MODE=$name FAKE_KEPT_DIR="$kept" FAKE_DIAG="$diag"
+      export FAKE_NIX_CALLS="$root/nix-called"
+      [[ $name != stdout ]] || export FAKE_STDOUT_ON_FAILURE=true
+      [[ $name != collection-error ]] || export FAKE_COLLECTION_FAILURE=true
+      "$bash_path" "$capture_script" --plan "$root/plan.json" \
+        --output "$root/capture.json" --evidence-dir "$root/evidence" --diagnostics-dir "$diag"
+    ) >"$root/capture.stdout" 2>"$root/capture.stderr" || status=$?
+    [[ $status -eq 42 && ! -e "$root/capture.json" && ! -e "$root/verify-called" ]]
+    [[ $(grep -c '^build ' "$root/nix-called") -eq 1 ]]
+    [[ -d "$kept" || $name == unavailable ]]
+    if [[ $name == collection-error ]]; then
+      [[ -f "$diag/artifact" ]]
+      continue
+    fi
+    jq -e --arg source "$source_revision" --arg release "$release" --arg drv "$deriver" \
+      --arg output "$root/producer" \
+      '.buildExit == 42 and .sourceRevision == $source and .release == $release
+        and .selected.drvPath == $drv and .selected.outputPath == $output and .selected.outputs == ["out"]
+        and (.selected | has("outPath") | not) and .buildCommand[-1] == ($drv + "^out")' \
+      "$diag/artifact/diagnostics.json" >/dev/null
+    [[ $(find "$diag/artifact" -type f | wc -l) -le 64 ]]
+    [[ $(find "$diag/artifact" -type f -printf '%s\n' | awk '{n += $1} END {print n+0}') -le 134217728 ]]
+    [[ $(stat -c %s -- "$diag/artifact/diagnostics.json") -le 65536 ]]
+    [[ $(find "$diag/artifact" -type f ! -perm 0600 | wc -l) -eq 0 ]]
+    [[ $(find "$diag/artifact" -type d ! -perm 0700 | wc -l) -eq 0 ]]
+    [[ ! -e "$diag/artifact/environment-secret" && ! -e "$diag/artifact/build.stderr" \
+      && ! -e "$diag/artifact/kept-directory" ]]
+    if grep -F -- "$kept" "$diag/artifact/diagnostics.json"; then
+      echo 'private host locator leaked into artifact receipt' >&2
+      exit 1
+    fi
+    if [[ $name == complete || $name == stdout || $name == double-quoted || $name == legacy-builder ]]; then
+      jq -e '.complete == true and .gap == ""' "$diag/artifact/diagnostics.json" >/dev/null
+      for relative in "$module_name.ko" inspection.json closure.json tmp/cache/tmp/changed_objs \
+        tmp/cache/tmp/output/fs/nfsd/nfs4state.o; do
+        cmp -- "$kept/$relative" "$diag/artifact/$relative"
+      done
+      while IFS=$'\t' read -r relative digest; do
+        [[ $(sha256sum "$diag/artifact/$relative" | cut -d' ' -f1) == "$digest" ]]
+      done < <(jq -r '.files[] | select(.status == "copied") | [.path,.sha256] | @tsv' "$diag/artifact/diagnostics.json")
+    else
+      jq -e '.complete == false' "$diag/artifact/diagnostics.json" >/dev/null
+      if [[ $name == long-budget ]]; then
+        jq -e '.inventoryComplete == false and (.gap | contains("size limit"))' \
+          "$diag/artifact/diagnostics.json" >/dev/null
+        for relative in "$module_name.ko" inspection.json closure.json tmp/cache/tmp/changed_objs; do
+          cmp -- "$kept/$relative" "$diag/artifact/$relative"
+        done
+      fi
+    fi
+  done
+}
+
 workflow_interface() {
   local capture_line coverage_line field job publish_line upload_line
 
@@ -773,6 +962,39 @@ workflow_interface() {
     "$workflow" | cut -d: -f1)
   [[ -n "$capture_line" && -n "$publish_line" && -n "$coverage_line" && -n "$upload_line" ]]
   ((capture_line < publish_line && publish_line < coverage_line && coverage_line < upload_line))
+  local diagnostics_line cleanup_line
+  diagnostics_line=$(grep -nF 'name: Upload failed producer diagnostics' "$workflow" | cut -d: -f1)
+  cleanup_line=$(grep -nF 'name: Cleanup livepatch capture workspace' "$workflow" | cut -d: -f1)
+  ((capture_line < diagnostics_line && diagnostics_line < publish_line && upload_line < cleanup_line))
+  [[ $(grep -Fc -- '--diagnostics-dir "$LIVEPATCH_CI_WORKSPACE/diagnostics"' "$workflow") -eq 1 ]]
+  [[ $(grep -Fc "if: \${{ failure() && steps.capture.outcome == 'failure' }}" "$workflow") -eq 1 ]]
+  [[ $(grep -Fc "steps.upload-diagnostics.outcome == 'success'" "$workflow") -eq 1 ]]
+  local condition capture_outcome upload_outcome actual expected
+  condition=$(sed -n "$((cleanup_line + 2))p" "$workflow")
+  [[ $condition == *"((steps.capture.outcome != 'failure' && steps.capture.outcome != 'cancelled') || steps.upload-diagnostics.outcome == 'success')"* ]]
+  condition=${condition#*\$\{\{ }
+  condition=${condition% \}\}}
+  condition=${condition/always()/1 == 1}
+  condition=${condition/steps.workspace.outcome/\"success\"}
+  for capture_outcome in success skipped failure cancelled; do
+    for upload_outcome in success failure cancelled skipped; do
+      actual=${condition//steps.capture.outcome/\"$capture_outcome\"}
+      actual=${actual//steps.upload-diagnostics.outcome/\"$upload_outcome\"}
+      expected=true
+      if [[ $capture_outcome == failure || $capture_outcome == cancelled ]]; then
+        [[ $upload_outcome == success ]] || expected=false
+      fi
+      if eval "[[ $actual ]]"; then
+        [[ $expected == true ]]
+      else
+        [[ $expected == false ]]
+      fi
+    done
+  done
+  [[ $(grep -Fc 'path: ${{ steps.workspace.outputs.directory }}/diagnostics/artifact' "$workflow") -eq 1 ]]
+  # The failure-only upload never changes failed capture into success. Default
+  # success() still excludes cache publication, coverage and success artifacts.
+  [[ $(sed -n "${capture_line},${publish_line}p" "$workflow" | grep -c 'continue-on-error') -eq 0 ]]
   [[ $(grep -Fc 'expected_members=$(jq -er '"'"'.counts.capturedMembers'"'"' "$capture")' \
     "$workflow") -eq 1 ]]
   [[ $(grep -Fc 'jq -er '"'"'.sets[].members[].identity.producer'"'"' "$capture"' \
@@ -791,6 +1013,7 @@ workflow_interface() {
 }
 
 capture_interface
+failure_diagnostics_interface
 run_profile_interface
 ci_workspace_interface
 workflow_interface

@@ -70,6 +70,14 @@ class RetentionTests(unittest.TestCase):
         self.catalog['kernels']['6.12.11']['futurePackageOptions'] = {'variant': ['example']}
         self.assertEqual(self.plan(), original)
 
+    def test_all_build_revisions_share_the_version_retention_decision(self):
+        original = self.plan()
+        for entry in self.catalog['kernels'].values():
+            entry['builds'] = {'1': {'nixpkgs': {'rev': 'shared'}},
+                               '2': {'nixpkgs': {'rev': 'shared'}}}
+        self.assertEqual(self.plan(), original)
+        self.assertEqual(self.plan()['decisions']['6.12.110']['reasons'], ['in-use'])
+
     def test_projection_is_minimal_and_sorted(self):
         fleet = TOOL['project_response'](self.api, self.as_of)
         del self.api['response']['_meta']

@@ -266,7 +266,8 @@ jobs:
           tools/livepatch/capture.sh \
             --plan "$plan" \
             --output "$LIVEPATCH_CI_WORKSPACE/capture/capture.json" \
-            --evidence-dir "$LIVEPATCH_CI_WORKSPACE/capture/evidence"
+            --evidence-dir "$LIVEPATCH_CI_WORKSPACE/capture/evidence" \
+            --diagnostics-dir "$LIVEPATCH_CI_WORKSPACE/diagnostics"
           tools/livepatch/verify.sh \
             --plan "$plan" \
             --capture "$LIVEPATCH_CI_WORKSPACE/capture/capture.json" \
@@ -275,6 +276,16 @@ jobs:
           printf 'sha256=%s\n' \
             "$(sha256sum "$LIVEPATCH_CI_WORKSPACE/capture/capture.json" | cut -d' ' -f1)" \
             >> "$GITHUB_OUTPUT"
+
+      - name: Upload failed producer diagnostics
+        id: upload-diagnostics
+        if: ${{ failure() && steps.capture.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: livepatch-failed-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.workspace.outputs.directory }}/diagnostics/artifact
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Publish and prove captured producer closures
         env:
@@ -425,7 +436,8 @@ jobs:
           retention-days: 30
 
       - name: Cleanup livepatch capture workspace
-        if: ${{ always() && steps.workspace.outcome == 'success' }}
+        # A failed upload must leave the staged diagnostics available for recovery.
+        if: ${{ always() && steps.workspace.outcome == 'success' && ((steps.capture.outcome != 'failure' && steps.capture.outcome != 'cancelled') || steps.upload-diagnostics.outcome == 'success') }}
         env:
           LIVEPATCH_CI_ROOT: ${{ runner.temp }}
           LIVEPATCH_CI_JOB: capture

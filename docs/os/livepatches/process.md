@@ -169,7 +169,11 @@ entry under **Kernel livepatches** in `mkdocs.yml`. Keep the process, template,
 shared tests and framework. Packages, checks and qualification rows follow the
 remaining registrations; an empty numbered catalog is valid. This removes
 options from future configurations, not live patches from running machines.
-Revert the whole retention change to restore a retired kernel and its files.
+Revert the whole retention change to restore a retired kernel and its files,
+including every numbered build/pin and required shared recipe/patch inputs.
+Retention stays version-based and keeps all build revisions and both ZFS modes
+until the whole version retires. It never removes deployed boot generations or
+cache roots needed to manage active modules or recover an older boot.
 
 A deployable legacy or eBPF range payload owns its record and source in
 `os/livepatches/legacy/<name>/` or `os/livepatches/ebpf/owned/<name>/`,
@@ -323,9 +327,21 @@ inclusion even when runtime qualification passes.
 The final system configuration selects `config.boot.kernelPackage`. The
 livepatch producer uses that package's source, development output, kernel
 configuration, `vmlinux`, `Module.symvers`, compiler and built-in module inputs.
-This applies to vpsAdminOS alone and to configurations that supply their own
-Nixpkgs or kernel settings. The build obtains these inputs through Nix;
-operators do not supply development artifacts from running nodes.
+`boot.kernelVersion` and `boot.kernelBuildRevision` (default 1) select its complete
+immutable build definition. The kernel's pinned nixpkgs supplies its producer
+stdenv, native helpers and kpatch builder; current OS pkgs continue to provide the
+runtime manager, services and inspection tools. There is no separate livepatch
+compiler, nixpkgs or target option. OS-only nixpkgs updates must preserve the same
+selected kernel build inputs. This applies to vpsAdminOS alone and to
+configurations that supply their own Nixpkgs or kernel settings. A custom kernel
+must carry a valid selected-build binding. A prebuilt staged image without its
+original build binding cannot be assigned a catalogue toolchain; preparing its
+sources with current tools does not establish how the image was built. Local
+source snapshots compiled through the selected pinned set may carry that
+environment binding, but still require qualification.
+
+The build obtains these inputs through Nix; operators do not supply development
+artifacts from running nodes.
 
 A running kernel can remain in use while the system switches to a newer
 configuration. Build the livepatch against the kernel selected by that new
@@ -353,10 +369,11 @@ tree.
 
 ## Prepare a candidate
 
-1. Select the supported base kernel through the final vpsAdminOS configuration.
-   Its `boot.kernelPackage` supplies the producer inputs described above.
-   Include the caller's Nixpkgs, kernel settings and built-in module choices
-   when evaluating the candidate.
+1. Select the supported kernel version and build revision through the final
+   vpsAdminOS configuration. Its actual `boot.kernelPackage` supplies the
+   producer inputs described above. Include the build's immutable nixpkgs pin,
+   recipe, kernel settings and built-in module choices when evaluating the
+   candidate; record current userspace separately.
 2. Confirm that the target release page covers the selected kernel and intended
    running builds. For an older boot with a newer configuration, review the
    affected code/ABI and include that upgrade path in qualification. Matching
@@ -400,14 +417,19 @@ consolidated and quick checks pass.
 Derive the candidate from the final configuration after dependency changes.
 Compare its producer inputs and emitted artifact with the accepted candidate.
 When the configured kernel build changes, include the older running build in
-compatibility qualification before deploying the livepatch to it.
+compatibility qualification before deploying the livepatch to it. Adding a
+revision does not rewrite revision 1 or create a new uname/livepatch ordinal.
+Keep the complete earlier definition and its required cache inputs while it
+remains supported. A newly pinned bootstrap baseline with unknown historical
+provenance requires new qualification and does not establish an old artifact's
+identity.
 
 | Change | Required response |
 | --- | --- |
 | Documentation, qualification profile, oracle, helper or validator only | Keep producer identity and module bytes unchanged. Re-run the affected qualification or documentation checks. |
 | Payload bytes, patch order, affected-function declaration, payload revision or semantic-union lineage | This is a semantic payload change. Before publication, rebuild and qualify it as a changed candidate. After publication, use a new ordinal. |
 | Livepatch release framework or kpatch builder | Derive a new current candidate and inspect the complete emitted closure. Any changed module or closure needs fresh qualification. |
-| Nixpkgs, compiler, binutils, kernel package, kernel configuration, built-in module input or another target-build dependency | Evaluate the final configured producer. If its inputs or artifact change, capture and qualify the new realization, including the intended older-boot/newer-configuration path. |
+| Selected kernel nixpkgs pin, build revision/recipe, compiler, binutils, kernel package/configuration, built-in module input or another target-build dependency | Evaluate the final configured producer. If its inputs or artifact change, capture and qualify the new realization, including the intended older-boot/newer-configuration path. |
 | Module already loaded from an earlier generation | Retain that generation for managed removal. A new generation must not adopt a different module identity. |
 
 Record the candidate's source/input graph, deriver and requisites and compare
@@ -652,19 +674,19 @@ do not infer that result from matching versions or a successful build.
 
 ### Develop aging and delay tests
 
-For a new release or changed aging, soak or artificial-delay test, run the
-complete planned matrix with the development aging class first. The short run
-must complete setup and admission, workload progress, forward and reverse
-transitions, module removal, cleanup, health checks and count closure before
-the duration is increased. Fix harness failures with focused checks before
-attempting another campaign.
+Use the development aging class when a shorter campaign is useful for developing
+or diagnosing the harness. It must still complete setup and admission, workload
+progress, forward and reverse transitions, module removal, cleanup, health checks
+and count closure. Diagnose any failure and check the correction at the failing
+interface before repeating the campaign.
 
-Then select the release aging class, run the affected quick checks and review
-the final committed selection. Run a fresh complete campaign on that exact
-head, one row at a time. A row failure does not cancel the remaining
-independent rows, and the campaign still requires accepted count closure.
-Applicable final-head CI must also pass before merge consideration. Activation
-and rollout approval remain separate from qualification.
+For final qualification, select the release aging class, run the affected quick
+checks and review the final committed selection. A preliminary development
+campaign is optional. Run a fresh complete campaign on that exact head, one row
+at a time. A row failure does not cancel the remaining independent rows, and the
+campaign still requires accepted count closure. Applicable final-head CI must
+also pass before merge consideration. Activation and rollout approval remain
+separate from qualification.
 
 Choose a bounded final duration that exercises the intended condition. Record
 the configured and observed durations with the results, and distinguish
@@ -745,8 +767,8 @@ observed variants before checking boot evidence. A release-local accepted boot
 may authorize monitoring only when its resolved image path, image SHA-256,
 running kernel-notes SHA-256 and required healthy legacy module all match one
 record. It does not authorize loading or removal, and a matching kernel version
-alone is insufficient. See the target page's
-[exact release-1 compatibility condition](6.12.113.md#release-1-compatibility).
+alone is insufficient. The target documentation records the exact
+compatibility conditions for that release.
 
 ## Publish and operate
 

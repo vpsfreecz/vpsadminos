@@ -39,10 +39,17 @@ import ../../make-template.nix (
           assert builtins.isAttrs (adapter.oracleScripts or null);
           assert builtins.hasAttr oracle.role adapter.oracleScripts;
           assert builtins.isString adapter.oracleScripts.${oracle.role};
+          assert builtins.isAttrs (adapter.extraMachines or { });
+          assert !((adapter.extraMachines or { }) ? machine);
+          assert !(adapter ? targetNetworks) || builtins.isList adapter.targetNetworks;
           {
             inherit oracle;
             modules = adapter.modules or [ ];
             script = adapter.oracleScripts.${oracle.role};
+            extraMachines = adapter.extraMachines or { };
+          }
+          // lib.optionalAttrs (adapter ? targetNetworks) {
+            inherit (adapter) targetNetworks;
           }
         ) selected;
         oracleScripts = builtins.listToAttrs (
@@ -51,17 +58,13 @@ import ../../make-template.nix (
             value = adapter.script;
           }) adapters
         );
-      in
-      {
-        name = "kernel-livepatch-fix-${row.rowId}";
-        description = "Declared livepatch fix oracle ${row.profileId}";
-        tags = [ row.runnerClass ];
-        labels = {
-          livepatch-profile = row.profileId;
-          livepatch-set = row.setId;
-        };
-
-        machine = import ../../machines/vpsadminos/with-empty.nix {
+        extraMachines = lib.foldl' (
+          machines: adapter:
+          assert builtins.attrNames (builtins.intersectAttrs machines adapter.extraMachines) == [ ];
+          machines // adapter.extraMachines
+        ) { } adapters;
+        networkAdapters = builtins.filter (adapter: adapter ? targetNetworks) adapters;
+        target = import ../../machines/vpsadminos/with-empty.nix {
           inherit pkgs;
           config = {
             imports = [
@@ -69,6 +72,16 @@ import ../../make-template.nix (
             ]
             ++ lib.concatMap (adapter: adapter.modules) adapters;
           };
+        };
+      in
+      assert builtins.length networkAdapters <= 1;
+      {
+        name = "kernel-livepatch-fix-${row.rowId}";
+        description = "Declared livepatch fix oracle ${row.profileId}";
+        tags = [ row.runnerClass ];
+        labels = {
+          livepatch-profile = row.profileId;
+          livepatch-set = row.setId;
         };
 
         testScript = ''
@@ -93,6 +106,21 @@ import ../../make-template.nix (
             end
           end
         '';
-      };
+      }
+      // (
+        if extraMachines == { } && networkAdapters == [ ] then
+          { machine = target; }
+        else
+          {
+            machines = {
+              machine =
+                target
+                // lib.optionalAttrs (networkAdapters != [ ]) {
+                  networks = (builtins.head networkAdapters).targetNetworks;
+                };
+            }
+            // extraMachines;
+          }
+      );
   }
 )

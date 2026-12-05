@@ -10,6 +10,29 @@ let
   kernelVersion = "6.12.113";
   setId = "6.12.113.2";
   sourceRevision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  sentinel = import (root + "/tests/lib/livepatch-regression-sentinel.nix");
+  nativeKernel = "/nix/store/00000000000000000000000000000000-native-kernel";
+  sentinelMachine = kernel: etc: {
+    config = {
+      boot = {
+        inherit kernelVersion;
+        kernelPackage = kernel;
+      };
+      environment = { inherit etc; };
+      system.build.livePatchModules = throw "sentinel forced livePatchModules";
+    };
+    options.boot.kernelPackage.default = nativeKernel;
+  };
+  sentinelFor =
+    machine:
+    sentinel {
+      enabled = true;
+      vpsadminos = machine;
+    };
+  poisonousEtc = throw "sentinel forced environment.etc";
+  customKernelSentinel = sentinelFor (
+    sentinelMachine "/nix/store/11111111111111111111111111111111-custom-kernel" poisonousEtc
+  );
   payloadSha256 = "e80b71cd14d3cbd65f4173abcbfcf01a545dbca32a72d575108b553a648cc96f";
   targetObjects = {
     "1" = [
@@ -371,6 +394,15 @@ let
   readinessGate =
     readinessEvaluation.content.environment.etc."livepatch-autoload-readiness/gate".source;
 in
+assert
+  !(sentinel {
+    enabled = false;
+    vpsadminos = throw "disabled sentinel forced machine";
+  });
+assert !customKernelSentinel;
+assert sentinelFor (sentinelMachine nativeKernel { "livepatch-regression/sentinel" = { }; });
+assert !(sentinelFor (sentinelMachine nativeKernel { }));
+assert !(builtins.tryEval (sentinelFor (sentinelMachine nativeKernel poisonousEtc))).success;
 assert (tryEvaluation evaluated).success;
 assert postBootDefinition._type == "merge";
 assert preloadDefinition._type == "order" && preloadDefinition.priority == 500;

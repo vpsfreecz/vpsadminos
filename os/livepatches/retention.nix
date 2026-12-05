@@ -1,4 +1,6 @@
 # Offline maintenance inventory. Use the same predicates as deployment.
+# Predicates remain version-based: a retained X.Y.Z keeps every build revision
+# and both ZFS modes; the fleet status does not identify a build revision.
 { lib, kernelVersions }:
 let
   legacy = import ./available-patches.nix { inherit lib; };
