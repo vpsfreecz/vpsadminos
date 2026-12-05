@@ -24,7 +24,7 @@ class TransactionTests(unittest.TestCase):
         self.git('config', 'user.email', 'fixture@example.invalid')
         self.git('config', 'init.templateDir', '')
         self.catalog = {'stableKernelVersion': '6.12.118', 'unstableKernelVersion': '6.18.49',
-                        'kernels': {k: {'dateAdded': '2026-01-01'}
+                        'kernels': {k: {'dateAdded': '2026-01-01', 'builds': {'1': {'recipe': 'v1'}}}
                                     for k in ('6.12.110', '6.12.113', '6.12.118', '6.18.49')}}
         self.eligible = ['6.12.110', '6.12.113']
         self.evidence = {'catalog': self.catalog, 'testOwners': ['6.12.110'], 'ranges': {
@@ -41,7 +41,7 @@ class TransactionTests(unittest.TestCase):
             f'{txn.RANGES["legacy"]}/private/default.nix', f'{txn.RANGES["legacy"]}/private/one.patch',
         }
         remaining = {
-            'unrelated.txt', f'{txn.CATALOG}/6.12.118.nix', f'{txn.CATALOG}/6.18.49.nix',
+            'unrelated.txt', 'os/packages/linux/default.nix', 'os/packages/zfs/default.nix', f'{txn.CATALOG}/6.12.118.nix', f'{txn.CATALOG}/6.18.49.nix',
             f'{txn.TESTS}/default.nix', f'{txn.PACKAGES}/default.nix',
             f'{txn.BATCHES}/default.nix', f'{txn.DOCS}/process.md', f'{txn.DOCS}/template.md',
             f'{txn.RANGES["legacy"]}/orphan/default.nix', f'{txn.RANGES["ebpf"]}/shared/default.nix',
@@ -466,27 +466,79 @@ esac
         self.assertEqual(self.git('--git-dir', str(remote), 'rev-parse', 'staging'), candidate)
         self.assertEqual(pushes.read_text().splitlines(), [candidate])
 
-    def test_evaluated_retained_tuple_must_not_change(self):
+    def evaluated_evidence(self):
         before = copy.deepcopy(self.evidence)
+        # Two revisions share a pin; the version-level feed cannot retire one.
+        for entry in before['catalog']['kernels'].values():
+            entry['builds'] = {str(revision): {'recipe': 'v1', 'nixpkgs': {'rev': 'shared-pin'}}
+                               for revision in (1, 2)}
+        fields = ('kernel', 'configurationKernel', 'kernelConfig', 'builtinsConfig', 'zfsUser', 'zfsModule')
         before.update(runner=['stable', 'private'], checks=['generic', 'batch-check'],
                       runnerOwners={'6.12.110': ['private']}, checkOwners={},
-                      ci=['ci-toplevel-kernel-' + k.replace('.', '_') for k in self.catalog['kernels']],
-                      defaults=['6.12.118', '6.18.49'],
-                      tuples={k: 'drv' for k in self.catalog['kernels']},
+                      ci=sorted(txn.ci_names(before['catalog'])),
+                      defaults=[{'kernelVersion': key, 'kernelBuildRevision': 1}
+                                for key in ('6.12.118', '6.18.49')],
+                      tuples={key: {revision: {mode: {field: f'{key}-r{revision}-{mode}-{field}'
+                                                     for field in fields}
+                                              for mode in ('builtinZfs', 'externalZfs')}
+                                    for revision in entry['builds']}
+                              for key, entry in before['catalog']['kernels'].items()},
                       qualification={'sets': [], 'rows': [], 'releases': []})
         after = copy.deepcopy(before)
         for key in self.eligible:
             del after['catalog']['kernels'][key]
             del after['tuples'][key]
-            after['ci'].remove('ci-toplevel-kernel-' + key.replace('.', '_'))
+        after['ci'] = sorted(txn.ci_names(after['catalog']))
         after['testOwners'] = []
         after['runner'] = ['stable']
         after['checks'] = ['generic']
         after['ranges'] = {'legacy': {'orphan': []}, 'ebpf': {'shared': ['6.12.118']}}
+        return before, after
+
+    def test_evaluated_retained_tuple_must_not_change(self):
+        before, after = self.evaluated_evidence()
         txn.verify_evidence(before, after, self.eligible, {'batch-check'})
+        self.assertEqual(after['catalog']['kernels']['6.12.118']['builds'],
+                         before['catalog']['kernels']['6.12.118']['builds'])
+        for revision in ('1', '2'):
+            for mode in ('builtinZfs', 'externalZfs'):
+                for field in ('kernel', 'configurationKernel', 'kernelConfig', 'builtinsConfig', 'zfsUser', 'zfsModule'):
+                    changed = copy.deepcopy(after)
+                    changed['tuples']['6.12.118'][revision][mode][field] = 'different'
+                    with self.subTest(revision=revision, mode=mode, field=field), self.assertRaisesRegex(
+                            txn.TransactionError, 'retained kernel/ZFS tuples'):
+                        txn.verify_evidence(before, changed, self.eligible, {'batch-check'})
         after['runner'] = ['unrelated']
         with self.assertRaisesRegex(txn.TransactionError, 'runner enumeration'):
             txn.verify_evidence(before, after, self.eligible, {'batch-check'})
-        after['catalog']['kernels']['6.12.118']['rev'] = 'different'
+        after['catalog']['kernels']['6.12.118']['builds']['1']['nixpkgs']['rev'] = 'different'
         with self.assertRaisesRegex(txn.TransactionError, 'retained kernel/ZFS tuples'):
             txn.verify_evidence(before, after, self.eligible, {'batch-check'})
+
+    def test_revision_mode_alias_coverage_is_complete(self):
+        before, after = self.evaluated_evidence()
+        removed = set(before['ci']) - set(after['ci'])
+        self.assertEqual(len(removed), 10)  # two versions, two revisions/modes and r1 aliases
+        for broken in ('missing-revision', 'missing-mode', 'missing-config', 'missing-alias', 'extra-output'):
+            changed = copy.deepcopy(after)
+            if broken == 'missing-revision': del changed['tuples']['6.12.118']['2']
+            elif broken == 'missing-mode': del changed['tuples']['6.12.118']['2']['externalZfs']
+            elif broken == 'missing-config': del changed['tuples']['6.12.118']['2']['externalZfs']['builtinsConfig']
+            elif broken == 'missing-alias': changed['ci'].remove('ci-toplevel-kernel-6_12_118')
+            else: changed['ci'].append('ci-toplevel-kernel-6_12_110-r2')
+            with self.subTest(case=broken), self.assertRaises(txn.TransactionError):
+                txn.verify_evidence(before, changed, self.eligible, {'batch-check'})
+
+    def test_retirement_keeps_shared_recipe_and_other_version_pins(self):
+        before, after = self.evaluated_evidence()
+        delete, _, _ = txn.changes(self.base, before, self.eligible)
+        self.assertNotIn('os/packages/linux/default.nix', delete)
+        self.assertNotIn('os/packages/zfs/default.nix', delete)
+        self.assertEqual(after['catalog']['kernels']['6.12.118']['builds'],
+                         before['catalog']['kernels']['6.12.118']['builds'])
+        # The existing shared payload disappears only at its last version owner.
+        first, _, _ = txn.changes(self.base, before, self.eligible[:1])
+        last, _, _ = txn.changes(self.base, before, self.eligible)
+        shared = f'{txn.RANGES["legacy"]}/private/default.nix'
+        self.assertNotIn(shared, first)
+        self.assertIn(shared, last)

@@ -12,9 +12,29 @@ let
     lib = nixpkgs.lib;
   };
   kernelVersions = builtins.attrNames availableKernels.kernels;
-  ciKernelOutputName =
+  kernelBuilds = nixpkgs.lib.concatMap (
     kernelVersion:
-    "ci-toplevel-kernel-" + nixpkgs.lib.replaceStrings [ "." "-" ] [ "_" "_" ] kernelVersion;
+    map
+      (revision: {
+        inherit kernelVersion;
+        kernelBuildRevision = builtins.fromJSON revision;
+      })
+      (
+        nixpkgs.lib.sort (a: b: builtins.fromJSON a < builtins.fromJSON b) (
+          builtins.attrNames availableKernels.kernels.${kernelVersion}.builds
+        )
+      )
+  ) (nixpkgs.lib.sort nixpkgs.lib.versionOlder kernelVersions);
+  ciKernelOutputName =
+    {
+      kernelVersion,
+      kernelBuildRevision,
+      zfsBuiltin ? true,
+    }:
+    "ci-toplevel-kernel-"
+    + nixpkgs.lib.replaceStrings [ "." "-" ] [ "_" "_" ] kernelVersion
+    + "-r${toString kernelBuildRevision}"
+    + nixpkgs.lib.optionalString (!zfsBuiltin) "-external-zfs";
   impermanence = inputs.impermanence;
   osOverlays = import (root + "/os/overlays") {
     inherit (inputs) netlinkrb ruby-lxc;
@@ -150,12 +170,69 @@ let
     in
     framework;
   kernelCacheToplevelModule =
-    { config, ... }:
+    { config, lib, ... }:
+    let
+      kernel = config.boot.kernelPackage;
+      configurationKernel = config.boot.kernelForBuiltinsConfig;
+      kernelBuild = config.boot.kernelBuild;
+      zfs = if config.boot.zfsBuiltin then config.boot.zfsBuiltinPkg else config.boot.kernelPackages.zfs;
+      kpatch = kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") { };
+      # Finite direct inputs of the selected native builders, not the recursive
+      # build graph or a guarantee that every bootstrap input remains available.
+      nativeInputs =
+        drv:
+        [
+          drv
+          drv.stdenv
+          drv.stdenv.cc
+          drv.stdenv.cc.bintools
+        ]
+        ++ lib.optional (drv ? src) drv.src
+        ++ lib.optional (drv ? generateConfig) drv.generateConfig
+        ++ lib.flatten (
+          map (name: drv.${name} or [ ]) [
+            "nativeBuildInputs"
+            "buildInputs"
+            "depsBuildBuild"
+            "depsBuildHost"
+            "depsHostHost"
+            "propagatedNativeBuildInputs"
+            "propagatedBuildInputs"
+            "moduleBuildDependencies"
+            "patches"
+          ]
+        );
+      selectedBuilders = [
+        kernel
+        configurationKernel
+        kernel.configfile
+        configurationKernel.configfile
+        zfs
+      ]
+      ++ config.boot.extraModulePackages
+      ++ lib.optional config.services.live-patches.enable kpatch;
+      # Interpolating a native path preserves it as a source dependency;
+      # toString alone does not attach Nix context to a path value.
+      pathReference = input: if builtins.isPath input then "${input}" else toString input;
+      paths = lib.unique (
+        map pathReference (
+          [
+            kernelBuild.nixpkgsSource
+            kernel.dev
+            configurationKernel.dev
+          ]
+          ++ lib.concatMap nativeInputs selectedBuilders
+        )
+      );
+    in
     {
       system.systemBuilderCommands = ''
-        ln -sf ${config.boot.kernelPackage.dev} $out/kernel-dev
-        ln -sf ${config.boot.kernelForBuiltinsConfig.dev} \
-          $out/kernel-for-builtins-config-dev
+        ln -sf ${kernel.dev} $out/kernel-dev
+        ln -sf ${configurationKernel.dev} $out/kernel-for-builtins-config-dev
+        mkdir -p $out/kernel-build-inputs
+        ${lib.concatImapStringsSep "\n" (
+          i: path: "ln -s ${lib.escapeShellArg path} $out/kernel-build-inputs/${toString i}"
+        ) paths}
       '';
     };
 
@@ -230,7 +307,8 @@ let
           kernel = livepatchSystem.config.boot.kernelPackage;
           zfsBuiltinPkg =
             if livepatchSystem.config.boot.zfsBuiltin then livepatchSystem.config.boot.zfsBuiltinPkg else null;
-          kpatchBuild = pkgs.callPackage (root + "/os/packages/kpatch-build/default.nix") { };
+          kernelBuild = livepatchSystem.config.boot.kernelBuild;
+          kpatchBuild = kernelBuild.pkgs.callPackage (root + "/os/packages/kpatch-build") { };
           configured = (import (root + "/os/livepatches/lib.nix") { lib = pkgs.lib; }).mkConfiguredTarget {
             inherit kernel zfsBuiltinPkg;
             inherit kernelVersion;
@@ -346,6 +424,7 @@ let
       forAllSystems
       kernelCacheToplevelModule
       kernelVersions
+      kernelBuilds
       livepatchCiTools
       mkLivepatchContext
       nixpkgs
@@ -394,6 +473,7 @@ in
     inherit
       availableKernels
       kernelVersions
+      kernelBuilds
       ;
     vpsadminosSystem = vpsadminosSystem;
     livepatchQualificationPlanner = import (root + "/os/livepatches/qualification.nix") {

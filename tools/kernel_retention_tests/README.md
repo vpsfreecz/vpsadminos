@@ -16,11 +16,17 @@ For manual replay, use the `collect` subcommand of
 `--output <new file>` to project the HaveAPI fixture. Pass that file to
 `plan --fleet`, together with `--catalog`, `--base`, and `--as-of`. The base
 SHA labels the catalog snapshot supplied by the caller; `plan` neither reads
-Git nor evaluates Nix. It uses the selectors
-and the retention dates of `X.Y.Z` entries, ignoring package fields. The
-write path also runs the full catalog checker. The plan lists eligible kernels
-and gives the reasons for keeping the others. An empty plan means nothing is
-eligible; an error exits nonzero and produces no plan.
+Git nor evaluates Nix. It uses the selectors and the retention dates of `X.Y.Z`
+entries, ignoring package fields. The
+write path also runs the full catalog checker. A retained version keeps all of
+its numbered build definitions: the public status feed does not distinguish
+build revisions. Transaction fixtures compare both ZFS modes, configuration
+kernel identities, revision-qualified CI outputs and revision-1 aliases, and
+reject a changed surviving build or missing tuple. Shared version payloads leave
+with their last owner; shared recipe inputs remain while supported builds use
+them. The plan lists eligible kernels and gives the reasons for keeping the
+others. An empty plan means no kernel is eligible; an error exits nonzero and
+produces no plan.
 
 Without `--fixture`, `collect` uses curl (8.4 or newer for streaming size
 limits), performs one anonymous HTTPS request and timestamps the completed

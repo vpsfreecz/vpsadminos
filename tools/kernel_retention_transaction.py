@@ -238,10 +238,17 @@ def snapshot(commit, *, full=False):
           inherit system;
           modules = [ (root + "/os/configs/qemu.nix") options ];
         }).config.boot;
-        tuple = key: zfsBuiltin:
-          let boot = bootFor { boot = { kernelVersion = key; inherit zfsBuiltin; }; };
+        tuple = key: revision: zfsBuiltin:
+          let boot = bootFor { boot = {
+            kernelVersion = key;
+            kernelBuildRevision = builtins.fromJSON revision;
+            inherit zfsBuiltin;
+          }; };
           in {
             kernel = boot.kernelPackage.drvPath;
+            configurationKernel = boot.kernelForBuiltinsConfig.drvPath;
+            kernelConfig = boot.kernelPackage.configfile.drvPath;
+            builtinsConfig = boot.kernelForBuiltinsConfig.configfile.drvPath;
             zfsUser = boot.zfsUserPackage.drvPath;
             zfsModule = if zfsBuiltin then boot.zfsBuiltinPkg.drvPath else boot.kernelPackages.zfs.drvPath;
           };
@@ -257,8 +264,14 @@ def snapshot(commit, *, full=False):
         checkOwners = builtins.mapAttrs (_: owner:
           if owner ? checks then builtins.attrNames (owner.checks { inherit pkgs; }) else []) owners;
         ci = builtins.filter (lib.hasPrefix "ci-toplevel-kernel-") (builtins.attrNames f.packages.${system});
-        tuples = lib.genAttrs kernelVersions (key: map (tuple key) [ true false ]);
-        defaults = map (enableUnstable: (bootFor { system.vpsadminos = { inherit enableUnstable; }; }).kernelVersion)
+        tuples = lib.genAttrs kernelVersions (key:
+          lib.genAttrs (builtins.attrNames f.lib.availableKernels.kernels.${key}.builds) (revision: {
+            builtinZfs = tuple key revision true;
+            externalZfs = tuple key revision false;
+          }));
+        defaults = map (enableUnstable:
+          let boot = bootFor { system.vpsadminos = { inherit enableUnstable; }; };
+          in { kernelVersion = boot.kernelVersion; kernelBuildRevision = boot.kernelBuildRevision; })
           [ false true ];
         qualification = f.livepatchQualification.${system};
       }''' if full else '')
@@ -268,7 +281,41 @@ def snapshot(commit, *, full=False):
     ]))
 
 
+def ci_names(catalog):
+    """All canonical revision/mode outputs plus the revision-1 aliases."""
+    names = set()
+    for key, entry in catalog['kernels'].items():
+        revisions = entry.get('builds', {})
+        if (not revisions or '1' not in revisions
+                or any(not re.fullmatch(r'[1-9][0-9]*', revision) for revision in revisions)):
+            raise TransactionError('invalid revision inventory in retirement evidence')
+        prefix = 'ci-toplevel-kernel-' + key.replace('.', '_').replace('-', '_')
+        names.add(prefix)
+        for revision in revisions:
+            names.update((f'{prefix}-r{revision}', f'{prefix}-r{revision}-external-zfs'))
+    return names
+
+
+def validate_tuples(evidence):
+    catalog = evidence['catalog']['kernels']
+    tuples = evidence['tuples']
+    fields = {'kernel', 'configurationKernel', 'kernelConfig', 'builtinsConfig', 'zfsUser', 'zfsModule'}
+    if tuples.keys() != catalog.keys():
+        raise TransactionError('retirement evidence does not cover every kernel version')
+    for key, entry in catalog.items():
+        if tuples[key].keys() != entry['builds'].keys():
+            raise TransactionError('retirement evidence does not cover every retained build revision')
+        for modes in tuples[key].values():
+            if (modes.keys() != {'builtinZfs', 'externalZfs'}
+                    or any(value.keys() != fields or any(not isinstance(path, str) or not path
+                                                        for path in value.values())
+                           for value in modes.values())):
+                raise TransactionError('retirement evidence omits a build mode or configuration identity')
+
+
 def verify_evidence(before, after, eligible, batch_checks):
+    validate_tuples(before)
+    validate_tuples(after)
     retiring = set(eligible)
     expected_catalog = dict(before['catalog'])
     expected_catalog['kernels'] = {key: value for key, value in before['catalog']['kernels'].items()
@@ -276,7 +323,8 @@ def verify_evidence(before, after, eligible, batch_checks):
     expected_tuples = {key: value for key, value in before['tuples'].items() if key not in retiring}
     if (expected_catalog != after['catalog'] or after['tuples'] != expected_tuples
             or before['defaults'] != after['defaults']
-            or after['defaults'] != [after['catalog']['stableKernelVersion'], after['catalog']['unstableKernelVersion']]):
+            or after['defaults'] != [{'kernelVersion': after['catalog'][role], 'kernelBuildRevision': 1}
+                                     for role in ('stableKernelVersion', 'unstableKernelVersion')]):
         raise TransactionError('candidate did not preserve the exact retained kernel/ZFS tuples and selectors')
     if set(after['testOwners']) != set(before['testOwners']) - retiring:
         raise TransactionError('candidate did not preserve the expected test registrations')
@@ -286,8 +334,10 @@ def verify_evidence(before, after, eligible, batch_checks):
                     if not targets or set(targets) - retiring}
         if expected != after['ranges'][kind]:
             raise TransactionError(f'candidate did not preserve the expected {kind} deploy predicates')
-    ci_name = lambda key: 'ci-toplevel-kernel-' + key.replace('.', '_')
-    if set(after['ci']) != set(before['ci']) - {ci_name(key) for key in retiring}:
+    removed_ci = ci_names({'kernels': {key: before['catalog']['kernels'][key] for key in retiring}})
+    if (set(before['ci']) != ci_names(before['catalog'])
+            or set(after['ci']) != set(before['ci']) - removed_ci
+            or set(after['ci']) != ci_names(after['catalog'])):
         raise TransactionError('candidate kernel CI names do not match the remaining catalog')
     removed_tests = {name for key in retiring for name in before['runnerOwners'].get(key, [])}
     removed_checks = batch_checks | {name for key in retiring for name in before['checkOwners'].get(key, [])}

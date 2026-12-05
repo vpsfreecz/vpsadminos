@@ -4,6 +4,7 @@
   forAllSystems,
   kernelCacheToplevelModule,
   kernelVersions,
+  kernelBuilds,
   livepatchCiTools,
   mkLivepatchContext,
   nixpkgs,
@@ -29,20 +30,43 @@
       ciQemuSystem = mkQemuSystem [ kernelCacheToplevelModule ];
 
       kernelCiQemuSystems = builtins.listToAttrs (
-        map (kernelVersion: {
-          name = ciKernelOutputName kernelVersion;
-          value = mkQemuSystem [
-            kernelCacheToplevelModule
-            {
-              boot.kernelVersion = kernelVersion;
-            }
-          ];
-        }) kernelVersions
+        nixpkgs.lib.concatMap (
+          selection:
+          map
+            (zfsBuiltin: {
+              name = ciKernelOutputName (selection // { inherit zfsBuiltin; });
+              value = mkQemuSystem [
+                kernelCacheToplevelModule
+                {
+                  boot = selection // {
+                    inherit zfsBuiltin;
+                  };
+                }
+              ];
+            })
+            [
+              true
+              false
+            ]
+        ) kernelBuilds
       );
 
       ciKernelToplevelPackages = builtins.mapAttrs (
         _: kernelSystem: kernelSystem.config.system.build.toplevel
       ) kernelCiQemuSystems;
+      # Preserve the published version-only entry points as build-1 builtin aliases.
+      ciKernelAliases = builtins.listToAttrs (
+        map (kernelVersion: {
+          name = "ci-toplevel-kernel-" + nixpkgs.lib.replaceStrings [ "." "-" ] [ "_" "_" ] kernelVersion;
+          value =
+            ciKernelToplevelPackages.${
+              ciKernelOutputName {
+                inherit kernelVersion;
+                kernelBuildRevision = 1;
+              }
+            };
+        }) kernelVersions
+      );
 
       isoSystem = vpsadminosSystem {
         inherit system;
@@ -90,6 +114,7 @@
       }
       // templatePackages
       // ciKernelToplevelPackages
+      // ciKernelAliases
       // (mkLivepatchContext system).packages
     )
   );

@@ -192,7 +192,8 @@ def plan(base, as_of, catalog, fleet):
     for row in rows:
         if not fresh(instant(row['last_report']), as_of):
             raise RetentionError('fleet report is stale at plan time')
-        # A canonical numbered livepatch report protects its exact base key.
+        # The feed cannot identify build revisions. A canonical numbered
+        # livepatch report protects the whole base version and all its builds.
         # Never strip unrecognized suffixes or match a version prefix.
         key = RELEASE.fullmatch(row['kernel'])[1]
         if key not in retain_through:
