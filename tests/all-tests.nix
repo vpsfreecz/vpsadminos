@@ -199,6 +199,7 @@ let
               }
             ];
           }
+          "kernel/cpu-view/cgroups-v2"
           "kernel/vpsadminos"
           "kernel/module-autoload"
           "kernel/misc"

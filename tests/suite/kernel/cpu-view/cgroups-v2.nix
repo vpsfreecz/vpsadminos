@@ -2,7 +2,21 @@ import ../../../make-test.nix (
   { pkgs }:
   let
     common = import ../vpsadminos/common.nix { inherit pkgs; };
-    scripts = import ../vpsadminos/cpu-view.nix { inherit common; };
+    availableKernels = import ../../../../os/packages/linux/available-kernels.nix {
+      inherit (pkgs) lib;
+    };
+    nativeAffinity = {
+      stable = {
+        version = availableKernels.stableKernelVersion;
+        rev = availableKernels.kernels.${availableKernels.stableKernelVersion}.rev;
+      };
+      unstable = {
+        version = availableKernels.unstableKernelVersion;
+        rev = availableKernels.kernels.${availableKernels.unstableKernelVersion}.rev;
+      };
+      probes = import ../vpsadminos/sched-getaffinity-probes.nix { inherit pkgs; };
+    };
+    scripts = import ../vpsadminos/cpu-view.nix { inherit common nativeAffinity; };
   in
   {
     name = "kernel-cpu-view-cgroups-v2";
@@ -14,7 +28,23 @@ import ../../../make-test.nix (
     tags = [ "ci" ];
     testScriptJobs = 6;
 
-    machines.cgv2 = common.mkMachine { cgroupsVersion = 2; };
+    machines = {
+      # Keep the existing 6.18-only quota/cpuset semantics on unstable.
+      cgv2 = common.mkMachine { cgroupsVersion = 2; };
+      stable = common.mkMachine {
+        cgroupsVersion = 2;
+        extraConfig =
+          { lib, ... }:
+          {
+            system.vpsadminos.enableUnstable = lib.mkForce false;
+            boot.qemu.extraQemuOptions = [
+              "-machine"
+              "smp.cpus=8,smp.maxcpus=128,smp.cores=128,smp.threads=1,smp.sockets=1"
+            ];
+            services.live-patches.enable = lib.mkForce false;
+          };
+      };
+    };
     testScripts.cpu-view-cgroups-v2 = scripts.cpu-view-cgroups-v2;
   }
 )

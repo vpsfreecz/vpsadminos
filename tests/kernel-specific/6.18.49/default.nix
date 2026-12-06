@@ -5,7 +5,6 @@
   # check with the pair that implements it and retire it with that pair.
   runnerTests = [
     "kernel/cpu-view/cgroups-v1"
-    "kernel/cpu-view/cgroups-v2"
     "kernel/loadavg"
     "kernel/memory-view/cgroups-v1"
     "kernel/memory-view/cgroups-v2"
