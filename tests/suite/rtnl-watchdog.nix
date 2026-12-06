@@ -82,6 +82,7 @@ import ../make-test.nix (
         };
     };
 
-    testScript = builtins.readFile ./rtnl-watchdog/test.rb;
+    testScript =
+      import ../lib/stable-kernel-livepatch-ruby.nix + builtins.readFile ./rtnl-watchdog/test.rb;
   }
 )

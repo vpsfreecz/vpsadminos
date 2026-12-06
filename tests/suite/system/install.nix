@@ -81,7 +81,7 @@ import ../../make-test.nix (
 
     isoPath = "${isoSystem.config.system.build.isoImage}/iso/${isoSystem.config.isoImage.isoName}";
     installUnstable = isoSystem.config.system.vpsadminos.enableUnstable;
-    expectedKernelVersion = isoSystem.config.boot.kernelVersion;
+    expectedKernelVersion = isoSystem.config.boot.kernelPackage.modDirVersion;
 
     disks = [
       {
@@ -126,31 +126,12 @@ import ../../make-test.nix (
       };
     };
 
-    testScript = ''
+    testScript = import ../../lib/stable-kernel-livepatch-ruby.nix + ''
       require 'fileutils'
       require 'json'
 
       def assert_selected_kernel(machine)
-        expected = '${expectedKernelVersion}'
-        release = machine.succeeds('uname -r')[1].strip
-        return if release == expected
-
-        # A loaded livepatch changes uname, but not the selected base kernel.
-        # Accept only the configured patch identity, with a settled live module.
-        metadata = JSON.parse(machine.succeeds('cat /etc/vpsadminos/livepatch-monitor.json')[1])
-        version = metadata.fetch('patchVersion')
-        unless metadata.fetch('kernelVersion') == expected && version.is_a?(Integer) && version.positive?
-          raise "unexpected kernel/livepatch identity: #{release}, #{metadata.inspect}"
-        end
-        mod = "livepatch_#{version}"
-        unless release == "#{expected}.#{version}" && metadata.fetch('module') == mod
-          raise "unexpected kernel release: #{release}, expected #{expected} or #{expected}.#{version}"
-        end
-        machine.wait_until_succeeds(
-          "test \"$(cat /sys/kernel/livepatch/#{mod}/enabled)\" = 1 && " \
-          "test \"$(cat /sys/kernel/livepatch/#{mod}/transition)\" = 0",
-          timeout: 60
-        )
+        assert_stable_kernel_livepatch(machine, '${expectedKernelVersion}')
       end
 
       def append_nix_config(machine, path, text)

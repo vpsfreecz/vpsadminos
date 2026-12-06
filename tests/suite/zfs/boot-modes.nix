@@ -41,22 +41,22 @@ import ../../make-test.nix (
       };
     };
 
-    testScript = ''
+    testScript = import ../../lib/stable-kernel-livepatch-ruby.nix + ''
       describe 'default-kernel ZFS packaging' do
         { builtin: builtin_zfs, external: external_zfs }.each do |mode, host|
           it "boots and preserves data through ZFS operations with the #{mode} ZFS package" do
             host.start
             host.wait_for_osctl_pool('tank')
+            base_release = host.succeeds('cat /etc/zfs-boot-mode-kernel-release')[1].strip
+            kernel_state = assert_stable_kernel_livepatch(host, base_release)
             host.succeeds('test -d /sys/module/zfs/parameters')
             # The retained default kernel supplies loadable in-tree ZFS.
             # Check configured resolver provenance; this does not identify the
             # bytes of the already-loaded module.
             host.succeeds("grep -q '^zfs ' /proc/modules")
-            _, provenance = host.succeeds(<<~'SH')
+            _, provenance = host.succeeds("release=#{Shellwords.escape(kernel_state.fetch(:base_release))}\n" + <<~'SH')
               set -eu
               package=$(cat /etc/zfs-boot-mode-module-package)
-              release=$(cat /etc/zfs-boot-mode-kernel-release)
-              test "$(uname -r)" = "$release"
               test "$(readlink -f -- "$package")" = "$package"
               module_dir="$package/lib/modules/$release"
               test -d "$module_dir"
