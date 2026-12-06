@@ -1,3 +1,4 @@
+require 'cgi'
 require 'fileutils'
 
 module VpsadminosFailureLogs
@@ -179,13 +180,16 @@ module VpsadminosFailureLogs
   end
 end
 
-TestRunner::Hook.subscribe(:after_test_script_run) do |script_result:, machines:, state_dir:, **|
+TestRunner::Hook.subscribe(:after_test_script_run) do |script:, script_result:, machines:, state_dir:, **|
   next unless script_result.unexpected_result?
 
   machines.each_value do |machine|
     next unless machine.running? && machine.can_execute?
 
-    path = File.join(state_dir, "#{machine.name}-failure-diagnostics.log")
+    # Keep singleton filenames stable; named scripts may fail concurrently.
+    name = CGI.escape(machine.name)
+    name += "-#{CGI.escape(script.name)}" unless script.singleton?
+    path = File.join(state_dir, "#{name}-failure-diagnostics.log")
     VpsadminosFailureLogs.collect(machine, path)
   end
 end
