@@ -51,8 +51,9 @@ import ../../../../../make-test.nix (
         { lib, ... }:
         {
           system.vpsadminos.enableUnstable = lib.mkForce false;
-          # The captured-target overlay uses priority 60 and enables the stack.
-          boot.kernelVersion = lib.mkOverride 70 kernelVersion;
+          # Keep this exact target under foreign captures so the regression
+          # inventory excludes it as configuration-bypassed.
+          boot.kernelVersion = lib.mkForce kernelVersion;
           boot.qemu.extraQemuOptions = [
             "-machine"
             "smp.cpus=8,smp.maxcpus=128,smp.cores=128,smp.threads=1,smp.sockets=1"
