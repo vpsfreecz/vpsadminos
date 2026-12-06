@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'open3'
+require 'timeout'
 require 'spec_helper'
 require_relative '../../../tests/runner/extensions/vpsadminos_logs'
 
@@ -9,16 +10,17 @@ RSpec.describe VpsadminosFailureLogs do
     instance_spy(OsVm::Machine, name: 'machine', running?: true, can_execute?: true)
   end
   let(:script_result) { instance_double(TestRunner::TestScriptResult, unexpected_result?: true) }
+  let(:script) { instance_double(TestRunner::TestScript, name: 'ubuntu-go', singleton?: false) }
 
   before do
     allow(machine).to receive(:shells).and_return(OsVm::ShellCollection.new(machine, {}))
     load File.join(REPO_ROOT, 'tests/runner/extensions/vpsadminos_logs.rb')
   end
 
-  def collect_failure(directory)
+  def collect_failure(directory, test_script = script)
     TestRunner::Hook.call(
       :after_test_script_run,
-      kwargs: { script_result:, machines: { machine: }, state_dir: directory }
+      kwargs: { script: test_script, script_result:, machines: { machine: }, state_dir: directory }
     )
   end
 
@@ -148,8 +150,74 @@ RSpec.describe VpsadminosFailureLogs do
     with_tmpdir do |directory|
       collect_failure(directory)
       expect(machine).to have_received(:execute).with(described_class.diagnostics_script, timeout: 300, shell: nil)
-      expect(File.read(File.join(directory, 'machine-failure-diagnostics.log')))
+      expect(File.read(File.join(directory, 'machine-ubuntu-go-failure-diagnostics.log')))
         .to include("machine: machine\nstatus: 0", 'guest snapshot')
+    end
+  end
+
+  it 'preserves both diagnostic snapshots when named scripts fail concurrently in one guest' do
+    scripts = %w[ubuntu-go arch-node].map do |name|
+      instance_double(TestRunner::TestScript, name:, singleton?: false)
+    end
+    ready = Queue.new
+    release = Queue.new
+    allow(machine).to receive(:execute) do
+      index = Thread.current[OsVm::Machine::SHELL_INDEX_KEY]
+      ready << true
+      release.pop
+      [index, "snapshot from worker #{index}\n"]
+    end
+
+    with_tmpdir do |directory|
+      threads = scripts.each_with_index.map do |test_script, index|
+        Thread.new do
+          OsVm::Machine.with_shell(index) { collect_failure(directory, test_script) }
+        end
+      end
+
+      begin
+        Timeout.timeout(5) { scripts.length.times { ready.pop } }
+      ensure
+        scripts.length.times { release << true }
+        threads.each(&:join)
+      end
+      threads.each(&:value)
+
+      scripts.each_with_index do |test_script, index|
+        path = File.join(directory, "machine-#{test_script.name}-failure-diagnostics.log")
+        expect(File.read(path)).to eq("machine: machine\nstatus: #{index}\n\nsnapshot from worker #{index}\n")
+      end
+      expect(Dir.children(directory).length).to eq(2)
+    end
+  end
+
+  it 'keeps the legacy filename for a singleton test' do
+    allow(script).to receive(:singleton?).and_return(true)
+    allow(machine).to receive(:execute).and_return([0, 'singleton snapshot'])
+
+    with_tmpdir do |directory|
+      collect_failure(directory)
+      expect(Dir.children(directory)).to eq(['machine-failure-diagnostics.log'])
+      expect(File.read(File.join(directory, 'machine-failure-diagnostics.log')))
+        .to include('singleton snapshot')
+    end
+  end
+
+  it 'keeps distinct unsafe script names inside the output directory without losing snapshots' do
+    allow(machine).to receive(:name).and_return('../../machine')
+    names = ['../ubuntu/go', '.._ubuntu_go', '/absolute/script', '../ubuntu%2Fgo']
+
+    with_tmpdir do |directory|
+      names.each do |name|
+        test_script = instance_double(TestRunner::TestScript, name:, singleton?: false)
+        allow(machine).to receive(:execute).and_return([0, "snapshot for #{name}"])
+        collect_failure(directory, test_script)
+      end
+
+      files = Dir.children(directory).map { |name| File.join(directory, name) }
+      expect(files.length).to eq(names.length)
+      expect(files.map { |path| File.dirname(File.realpath(path)) }.uniq).to eq([File.realpath(directory)])
+      expect(files.map { |path| File.read(path).lines.last }).to match_array(names.map { |name| "snapshot for #{name}" })
     end
   end
 
@@ -164,7 +232,7 @@ RSpec.describe VpsadminosFailureLogs do
       collect_failure(directory)
       expect(machine).to have_received(:execute)
         .with(described_class.diagnostics_script, timeout: 300, shell: :diagnostics)
-      expect(File.read(File.join(directory, 'machine-failure-diagnostics.log')))
+      expect(File.read(File.join(directory, 'machine-ubuntu-go-failure-diagnostics.log')))
         .to include("machine: machine\nstatus: 0", 'reserved snapshot')
     end
   end
@@ -194,7 +262,7 @@ RSpec.describe VpsadminosFailureLogs do
 
     with_tmpdir do |directory|
       expect { collect_failure(directory) }.not_to raise_error
-      expect(File.read(File.join(directory, 'machine-failure-diagnostics.log')))
+      expect(File.read(File.join(directory, 'machine-ubuntu-go-failure-diagnostics.log')))
         .to include('diagnostic collection failed: RuntimeError: shell unavailable')
     end
   end
