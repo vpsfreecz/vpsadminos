@@ -16,7 +16,7 @@ let
       };
 in
 {
-  stableKernelVersion = "6.12.120";
+  stableKernelVersion = "6.12.121";
   unstableKernelVersion = "6.18.49";
   kernels = builtins.listToAttrs (map loadRecord (builtins.attrNames records));
 }
