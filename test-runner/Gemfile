@@ -8,5 +8,6 @@ group :development do
   gem 'md2man'
   gem 'rake'
   gem 'rspec', '~> 3.13'
+  gem 'tty-spinner', '~> 0.9.3'
   gem 'yard'
 end
