@@ -70,14 +70,23 @@ selected tests and reporting results.
 
     `--prebuild-memory-per-job-mib` *n*
       Positive memory estimate per local Nix preparation job, in MiB; defaults
-      to `8192`. Preparation jobs are usable startup host/cgroup headroom,
-      bounded by assigned capacity and `--max-memory-mib`, minus the memory
-      reserve, divided by this estimate and rounded down, capped at inherited
-      local Nix `max-jobs`. Runtime memory overcommit is not applied. Unknown
-      headroom needs an explicit usable maximum; insufficient memory fails.
-      Inherited `max-jobs=0` keeps remote-only/substitution behavior without
-      sizing remote memory. The estimate is a heuristic, not an RSS cap.
-      Nix `cores`, kernel parallelism and VM `--jobs` remain unchanged.
+      to `8192`. Before each instantiate/realize stage, fresh host/cgroup
+      headroom is bounded by assigned capacity and `--max-memory-mib`, minus
+      the reserve, with no runtime overcommit. Local jobs are this usable
+      capacity divided by the estimate, rounded down and capped at inherited
+      Nix `max-jobs`. Unknown headroom requires an explicit usable maximum;
+      insufficient memory fails. Nix `cores` and runtime `--jobs` are unchanged.
+      Separately, evaluator hard width is usable MiB divided by `2048`, rounded
+      down. All remaining configurations form one final slice if they fit within
+      that width plus one quarter of it (rounded down); otherwise the slice
+      takes the hard width. Logs distinguish hard width from actual count.
+      Unknown-memory singleton slices never spill. Each evaluator exits before its exact manifest derivation
+      realizes, and realization finishes before the next slice. All manifest
+      roots remain through runtime cleanup; the complete configuration union
+      must validate before any VM starts. Known capacity below `2048` MiB
+      refuses evaluation. Remote-only `max-jobs=0` remains zero; unknown local
+      headroom uses singleton slices in that mode. Neither estimate is a hard
+      RSS bound. A failed slice stops without automatic retry or bisection.
 
     `--max-memory-mib` *n*
       Maximum memory available to running test VMs, in MiB. Detected memory

@@ -438,7 +438,7 @@ RSpec.describe TestRunner::Cli::Command do
           json_path = '/nix/store/prepared-invalid-later-machine.json'
           root = File.join(dir, 'preparation.root')
           nix = instance_double(TestRunner::NixCli, local_max_jobs: 1)
-          pool = instance_double(TestRunner::ResourcePool, prebuild_memory_mib: 16_384, prebuild_memory_status: 'test')
+          pool = instance_double(TestRunner::ResourcePool, prebuild_memory_sample: [16_384, 'test'])
           gc_root = instance_double(TestRunner::GcRoot)
           machine = instance_double(OsVm::VpsadminosMachine, destroy_disks: nil)
           marker = File.join(dir, 'retained-disk.img')
@@ -447,11 +447,18 @@ RSpec.describe TestRunner::Cli::Command do
           allow(TestRunner::NixCli).to receive(:new).and_return(nix)
           allow(TestRunner::GcRoot).to receive(:new).and_return(gc_root)
           allow(gc_root).to receive(:open).and_yield(root)
-          allow(nix).to receive(:build_test_batch) do |requests, output, **_options|
-            File.write(output, JSON.generate([{ id: requests.first.fetch(:id), json: json_path }]))
+          selected_id = nil
+          drv = '/nix/store/preparation.drv'
+          allow(nix).to receive(:instantiate_test_batch) do |requests, _output, **_options|
+            selected_id = requests.first.fetch(:id)
+          end
+          allow(File).to receive(:realpath).with(root).and_return(drv)
+          allow(nix).to receive(:realize_test_batch) do |_drv, output, **_options|
+            File.write(output, JSON.generate([{ id: selected_id, json: json_path }]))
           end
           allow(File).to receive(:file?).and_call_original
           allow(File).to receive(:file?).with(json_path).and_return(true)
+          allow(File).to receive(:file?).with(drv).and_return(true)
           allow(File).to receive(:read).and_call_original
           allow(File).to receive(:read).with(json_path).and_return(JSON.generate(config_data))
           allow(TestRunner::Executor).to receive(:new).and_raise('Executor entered before validation')

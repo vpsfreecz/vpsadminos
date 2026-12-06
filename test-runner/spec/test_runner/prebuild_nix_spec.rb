@@ -133,4 +133,31 @@ RSpec.describe TestRunner::Prebuild do
       end
     end
   end
+
+  it 'preserves sliced manifest contexts and uses rooted instantiate then exact realization' do
+    with_tmpdir do |dir|
+      write_repository(dir, native: true, framework: true)
+      requests = [{ id: 'a', path: 'registered', testArgs: { value: 'sliced' } }, { id: 'b', path: 'template@a' }]
+      unsliced = evaluate_batch(dir, requests)
+      sliced = requests.map { |request| evaluate_batch(dir, [request]) }
+      expect(sliced.flat_map { |r| r.fetch('manifest') }).to eq(unsliced.fetch('manifest'))
+      expect(sliced.flat_map { |r| r.fetch('references') }.sort).to eq(unsliced.fetch('references').sort)
+      cli = TestRunner::NixCli.new(repo_root: dir)
+      requests.each do |request|
+        roots = File.join(dir, 'roots')
+        TestRunner::GcRoot.new(root_directory: roots).open do |output|
+          TestRunner::GcRoot.new(root_directory: roots).open do |drv_root|
+            cli.instantiate_test_batch([request], drv_root, max_jobs: 1, log_path: File.join(dir, 'build.log'))
+            drv = File.realpath(drv_root)
+            expect(drv).to match(%r{\A/nix/store/[^/]+\.drv\z})
+            cli.realize_test_batch(drv, output, max_jobs: 1, log_path: File.join(dir, 'build.log'))
+            expect(File.symlink?(output)).to be(true)
+            expect(JSON.parse(File.read(output))).to eq(unsliced.fetch('manifest').select { |x| x.fetch('id') == request.fetch(:id) })
+          end
+          expect(File.file?(output)).to be(true)
+        end
+        expect(Dir.glob(File.join(roots, '*.root'))).to be_empty
+      end
+    end
+  end
 end

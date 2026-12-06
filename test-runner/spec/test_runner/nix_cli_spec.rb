@@ -86,7 +86,7 @@ RSpec.describe TestRunner::NixCli do
     cli = described_class.new
     allow(cli).to receive(:run!)
     selected = [{ id: 'one', path: 'suite/example', testArgs: { value: 'argument' } }]
-    cli.build_test_batch(selected, '/tmp/root', max_jobs: 3, log_path: '/tmp/build.log')
+    cli.instantiate_test_batch(selected, '/tmp/root', max_jobs: 3, log_path: '/tmp/build.log')
     expect(cli).to have_received(:run!) do |*args, **options|
       expect(args).to include('testBatch', '--max-jobs', '3', 'selectedTestsJson', JSON.generate(selected))
       expect(args).not_to include('--cores', 'NIX_BUILD_CORES')
@@ -147,5 +147,67 @@ RSpec.describe TestRunner::NixCli do
         worker.kill if worker.alive?
       end
     end
+  end
+
+  it 'instantiates a single indirect derivation root before exact realization' do
+    cli = described_class.new
+    allow(cli).to receive(:run!)
+    cli.instantiate_test_batch([{ id: 'one', path: 'example' }], '/tmp/drv.root', max_jobs: 2, log_path: '/tmp/log')
+    expect(cli).to have_received(:run!) do |*args, **opts|
+      expect(args.first).to eq('nix-instantiate')
+      expect(args).to include('--add-root', '/tmp/drv.root', '--indirect', 'testBatch', '--max-jobs', '2')
+      expect(args).not_to include('--eval', '--cores', '--option')
+      expect(opts).to eq(log_path: '/tmp/log')
+    end
+    cli.realize_test_batch('/nix/store/exact.drv', '/tmp/output.root', max_jobs: 1, log_path: '/tmp/log')
+    expect(cli).to have_received(:run!).with(
+      'nix-store', '--realise', '/nix/store/exact.drv', '--add-root', '/tmp/output.root', '--indirect',
+      '--max-jobs', '1', log_path: '/tmp/log'
+    )
+  end
+
+  it 'keeps explicit exit137 distinct from an evaluator terminated by SIGKILL' do
+    expect { described_class.new.send(:run!, RbConfig.ruby, '-e', 'exit 137') }
+      .to raise_error(/failed \(137\)/)
+    expect { described_class.new.send(:run!, RbConfig.ruby, '-e', 'Process.kill("KILL", Process.pid)') }
+      .to raise_error(/failed \(signal 9 \(KILL\)\)/)
+  end
+
+  %w[TERM HUP].each do |signal|
+    it "reaps a direct client on #{signal} before returning cancellation" do
+      with_tmpdir do |dir|
+        marker = File.join(dir, 'pid')
+        code = "Signal.trap(#{signal.inspect}) { sleep 0.1; exit! }; File.write(#{marker.inspect}, Process.pid); sleep 30"
+        worker = Thread.new do
+          Thread.current.report_on_exception = false
+          described_class.new.send(:run!, RbConfig.ruby, '-e', code)
+        end
+        pid = nil
+        begin
+          Timeout.timeout(3) { sleep(0.01) until File.file?(marker) }
+          pid = Integer(File.read(marker))
+          worker.raise(SignalException.new(signal))
+          expect { Timeout.timeout(3) { worker.value } }.to raise_error(SignalException)
+          expect { Process.kill(0, pid) }.to raise_error(Errno::ESRCH)
+          expect { Process.kill(0, -pid) }.to raise_error(Errno::ESRCH)
+          expect { Process.waitpid(pid) }.to raise_error(Errno::ECHILD)
+        ensure
+          begin
+            Process.kill('KILL', -pid) if pid
+          rescue Errno::ESRCH
+            nil
+          end
+          worker.kill if worker.alive?
+        end
+      end
+    end
+  end
+
+  it 'handles cancellation after wait2 has reaped the direct evaluator' do
+    allow(Process).to receive(:wait2).and_wrap_original do |original, *args|
+      original.call(*args)
+      raise Interrupt
+    end
+    expect { described_class.new.send(:run!, RbConfig.ruby, '-e', 'exit 0') }.to raise_error(Interrupt)
   end
 end

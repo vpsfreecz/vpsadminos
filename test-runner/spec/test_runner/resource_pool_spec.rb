@@ -295,4 +295,29 @@ RSpec.describe TestRunner::ResourcePool do
     explicit = build_pool(max_memory_mib: 32_000, memory_reserve_mib: 8000)
     expect(explicit.prebuild_memory_mib).to eq(24_000)
   end
+
+  it 'samples fresh preparation headroom without changing startup or runtime monotonic capacity' do
+    pool = build_pool(
+      max_memory_mib: 40_000, memory_reserve_mib: 8000, memory_overcommit: 3,
+      resource_detector: resource_detector(memory_mib: [96_000, 32_000, 96_000],
+                                           memory_available_mib: [48_000, 16_000, 64_000])
+    )
+    runtime = pool.memory_mib
+    startup = pool.prebuild_memory_mib
+    first, status = pool.prebuild_memory_sample
+    expect(first).to eq(8000)
+    expect(status).to include('assigned=32000', 'available-now=16000')
+    expect(pool.prebuild_memory_sample.first).to eq(32_000)
+    expect(pool.memory_mib).to eq(runtime)
+    expect(pool.prebuild_memory_mib).to eq(startup)
+    expect(pool.prebuild_memory_status).to include('available-at-start=48000')
+  end
+
+  it 'preserves explicit-cap fallback and known-zero preparation samples' do
+    expect(build_pool(resource_detector: resource_detector(memory_mib: 96_000)).prebuild_memory_sample.first).to be_nil
+    expect(build_pool(max_memory_mib: 32_000, memory_reserve_mib: 8000).prebuild_memory_sample.first).to eq(24_000)
+    expect(build_pool(memory_reserve_mib: 8000,
+                      resource_detector: resource_detector(memory_mib: 96_000, memory_available_mib: 1000))
+           .prebuild_memory_sample.first).to eq(0)
+  end
 end

@@ -509,29 +509,48 @@ use the same test squashfs cache default and runtime resource scheduling.
 `debug` continues to prepare one test when it starts. CI enables prebuild for
 native tests; the manual `prebuild` boolean can disable it.
 
-Preparation snapshots VM capacity before building, then refreshes assigned
-limits before starting VMs. It chooses local Nix build jobs separately from
-`--jobs`, using available host/cgroup memory bounded by assigned capacity and
-`--max-memory-mib`. After subtracting `--memory-reserve-mib` (default 8192), it
-divides the usable memory by `--prebuild-memory-per-job-mib` (default 8192),
-rounds down, and caps the result at inherited local Nix `max-jobs`. The estimate
-must be positive. Unknown headroom requires an explicit usable maximum;
-insufficient capacity fails before any VM starts. Runtime memory overcommit is
-not applied to preparation sizing. Inherited `max-jobs=0` keeps remote-only or
-substitution behavior; local headroom does not size remote builders.
+Preparation processes consecutive slices of the selected configurations. Before
+both instantiation and realization, it samples current host/cgroup headroom,
+bounded by assigned capacity and `--max-memory-mib`, and subtracts
+`--memory-reserve-mib` (default 8192). Runtime overcommit is not applied, and
+these fresh samples do not change the runtime pool's startup or monotonic
+capacity. Assigned limits are refreshed again before starting VMs.
 
-The 8192 MiB estimate is an admission heuristic, not a derivation RSS limit.
-Preparation changes neither Nix `cores` nor kernel/compression CPU parallelism.
-Evaluation, substitution and daemon overhead, one unusually heavy derivation,
-and unrelated builds can exceed the estimate. CI sizing assumes one worker job
-per runner container without a competing test or build workload.
+Each evaluator has a hard slice width of usable MiB divided by 2048, rounded
+down. If all remaining configurations fit within that width plus one quarter
+of the width (rounded down), the runner takes them as a final slice to avoid a
+small extra evaluation. Otherwise it takes the hard width. The log records
+both the hard width and actual count. Widths of one, two or three cannot spill;
+unknown-memory singleton slices never spill. This internal sizing budget is
+independent of `--jobs` and the local builder estimate. The bounded final tail
+uses at least 1638.4 MiB per configuration. These are conservative heuristics,
+not measured per-test maxima or hard RSS limits. The evaluator exits after instantiating one rooted
+manifest derivation; only then does Nix realize that exact derivation. Its
+manifest and image closure remain rooted while the next slice runs and through
+all runtime cleanup. Full selection/manifest validation finishes before any
+selected VM or `--fresh` disk reset starts.
 
-Preparation errors are reported as infrastructure/build failures, with the
-selected identities, full build log path, and exit code or signal. They start
-zero selected VMs and do not fabricate script assertion results. Cancellation
-reaps the owned Nix client and releases its root; shared daemon work is not
-killed. Retrying the command reuses valid cached outputs. Disk reset through
-`--fresh` begins only after complete preparation succeeds.
+Local Nix build jobs are chosen separately for each stage: usable memory divided
+by `--prebuild-memory-per-job-mib` (default 8192), rounded down and capped at
+inherited local Nix `max-jobs`. The estimate must be positive. Unknown headroom
+requires an explicit usable maximum for local builds. Known capacity below
+2048 MiB cannot admit an evaluator; capacity below the build-job estimate
+cannot admit a local builder. Inherited `max-jobs=0` keeps remote-only or
+substitution behavior: known local headroom still sizes evaluation, while
+unknown headroom permits only one configuration per slice. Remote builders'
+memory is not sized locally. Nix `cores`, kernel/compression CPU parallelism,
+runtime `--jobs`, selection order and configured attempts are unchanged.
+
+Both estimates are admission heuristics. A heavy configuration, an IFD build,
+substitution/daemon overhead or unrelated work can still exhaust memory. There
+is no automatic split, retry or fallback after a failed slice. CI sizing assumes
+one worker job per runner container without a competing test or build workload.
+
+Preparation errors are infrastructure/build failures, with selected identities,
+numbered slice/stage capacity and width, full build log, and exit code or signal.
+They start zero selected VMs and do not fabricate script assertion results.
+Cancellation reaps the owned direct Nix client before releasing its roots;
+shared daemon work is not killed. An explicit rerun reuses valid cached outputs.
 
 ### Squashfs cache
 

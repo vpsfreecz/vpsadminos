@@ -34,10 +34,15 @@ module TestRunner
       run!(*build_cmd(mode: 'testJson', test_path: path, test_args:, out_link: out_link))
     end
 
-    def build_test_batch(selection, out_link, max_jobs:, log_path:)
-      cmd = build_cmd(mode: 'testBatch', test_path: nil, test_args: nil, out_link:)
+    def instantiate_test_batch(selection, root, max_jobs:, log_path:)
+      cmd = base_cmd('nix-instantiate', '--add-root', root, '--indirect', mode: 'testBatch')
       cmd += ['--argstr', 'selectedTestsJson', JSON.generate(selection), '--max-jobs', max_jobs.to_s]
       run!(*cmd, log_path:)
+    end
+
+    def realize_test_batch(drv, root, max_jobs:, log_path:)
+      run!('nix-store', '--realise', drv, '--add-root', root, '--indirect', '--max-jobs', max_jobs.to_s,
+           log_path:)
     end
 
     def local_max_jobs

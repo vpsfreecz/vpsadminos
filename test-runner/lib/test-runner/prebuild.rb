@@ -6,6 +6,9 @@ require 'test-runner/gc_root'
 module TestRunner
   class Prebuild
     DEFAULT_MEMORY_PER_JOB_MIB = 8192
+    # More than twice the observed aggregate 758 MiB/configuration, rounded
+    # up to whole GiB. This sizes evaluation breadth, not local build jobs.
+    EVALUATION_MEMORY_MIB = 2048
     ROOT_DIRECTORY = 'os-test-runner-prebuilds'.freeze
 
     attr_reader :log_path
@@ -38,15 +41,15 @@ module TestRunner
       end
       File.write(File.join(directory, 'selection.json'), JSON.pretty_generate(requests))
       File.write(log_path, "Preparation selection: #{JSON.generate(requests)}\n")
-      jobs = preparation_jobs
+      @inherited_jobs = @nix.local_max_jobs
       warn "Preparing #{requests.length} selected tests; build log: #{log_path}"
-      File.open(log_path, 'a') { |file| file.puts(@capacity_message) }
 
-      GcRoot.new(root_directory: @root_directory).open do |root|
-        with_cancellation do
-          @nix.build_test_batch(requests, root, max_jobs: jobs, log_path:)
+      prepare_slices(requests, selected, {}, 1) do |configs|
+        expected = selected.values.flatten
+        unless configs.length == expected.length && expected.all? { |test| configs.has_key?(test) }
+          raise 'Incomplete preparation configuration union'
         end
-        configs = load_manifest(root, selected)
+
         warn "Preparation complete: #{configs.length} test configurations; starting runtime"
         prepared = true
         yield(configs)
@@ -54,6 +57,7 @@ module TestRunner
     rescue StandardError => e
       raise if prepared
 
+      append_log("Preparation failed: #{e.message}") if log_path
       raise "Test preparation failed: #{e.message}#{log_path ? "; build log: #{log_path}" : ''}"
     end
 
@@ -63,31 +67,80 @@ module TestRunner
       Digest::SHA256.hexdigest(JSON.generate([test.path, test.test_args || {}, test.template_args || {}]))
     end
 
-    def preparation_jobs
-      inherited = @nix.local_max_jobs
-      available = @pool.prebuild_memory_mib
-      @capacity_message = "Preparation capacity: #{@pool.prebuild_memory_status}; " \
-                          "usable=#{available.inspect} MiB, estimate=#{@memory_per_job_mib} MiB/job, " \
-                          "inherited Nix local max-jobs=#{inherited}"
-      if inherited == 0
-        @capacity_message += '; max-jobs=0 (remote-only/substitution; remote memory is not sized)'
-        warn @capacity_message
-        return 0
+    def prepare_slices(requests, selected, configs, number, &runtime)
+      return runtime.call(configs) if requests.empty?
+
+      available, jobs = preparation_capacity(number, 'instantiate')
+      hard_width = available&.div(EVALUATION_MEMORY_MIB)
+      width = if hard_width.nil?
+                1
+              elsif requests.length <= hard_width || requests.length - hard_width <= hard_width.div(4)
+                requests.length
+              else
+                hard_width
+              end
+      slice = requests.take(width)
+      ids = slice.map { |request| request.fetch(:id) }
+      append_log("Preparation slice #{number}: hard width=#{hard_width.inspect}, width=#{width}, " \
+                 "identities=#{JSON.generate(ids)}")
+
+      # Nested existing root scopes retain every completed manifest through
+      # later slices and runtime cleanup, without keeping evaluator clients.
+      GcRoot.new(root_directory: @root_directory).open do |output_root|
+        GcRoot.new(root_directory: @root_directory).open do |drv_root|
+          with_cancellation do
+            @nix.instantiate_test_batch(slice, drv_root, max_jobs: jobs, log_path:)
+          end
+          drv = File.realpath(drv_root)
+          unless %r{\A/nix/store/[^/]+\.drv\z}.match?(drv) && File.file?(drv)
+            raise "Invalid preparation derivation root: #{drv_root}"
+          end
+
+          append_log("Preparation slice #{number} instantiate complete: #{drv}")
+
+          _available, jobs = preparation_capacity(number, 'realize')
+          with_cancellation do
+            @nix.realize_test_batch(drv, output_root, max_jobs: jobs, log_path:)
+          end
+          configs.merge!(load_manifest(output_root, selected.slice(*ids)))
+          append_log("Preparation slice #{number} realize and manifest validation complete")
+        end
+        prepare_slices(requests.drop(width), selected, configs, number + 1, &runtime)
+      end
+    end
+
+    def preparation_capacity(number, stage)
+      available, status = @pool.prebuild_memory_sample
+      message = "Preparation slice #{number} #{stage}: #{status}; usable=#{available.inspect} MiB, " \
+                "evaluator estimate=#{EVALUATION_MEMORY_MIB} MiB/config, " \
+                "build estimate=#{@memory_per_job_mib} MiB/job, inherited Nix local max-jobs=#{@inherited_jobs}"
+      if available && available < EVALUATION_MEMORY_MIB
+        raise "Insufficient preparation memory: #{message}"
       end
 
-      if available.nil?
-        raise 'Unable to detect preparation memory; set --max-memory-mib to a usable capacity'
-      end
+      if @inherited_jobs == 0
+        message += '; max-jobs=0 (remote-only/substitution; remote memory is not sized)'
+        message += '; unknown headroom: singleton evaluation' if available.nil?
+        jobs = 0
+      else
+        if available.nil?
+          raise 'Unable to detect preparation memory; set --max-memory-mib to a usable capacity'
+        end
 
-      jobs = [inherited, available / @memory_per_job_mib].min
-      if jobs <= 0
-        raise "Insufficient preparation memory: #{@capacity_message}; " \
-              'adjust capacity, reserve, or --prebuild-memory-per-job-mib'
+        jobs = [@inherited_jobs, available / @memory_per_job_mib].min
+        if jobs <= 0
+          raise "Insufficient preparation memory: #{message}; " \
+                'adjust capacity, reserve, or --prebuild-memory-per-job-mib'
+        end
       end
+      message += "; preparation max-jobs=#{jobs}"
+      append_log(message)
+      warn message
+      [available, jobs]
+    end
 
-      @capacity_message += "; preparation max-jobs=#{jobs}"
-      warn @capacity_message
-      jobs
+    def append_log(message)
+      File.open(log_path, 'a') { |file| file.puts(message) }
     end
 
     def load_manifest(path, selected)

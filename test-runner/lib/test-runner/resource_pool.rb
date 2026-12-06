@@ -47,6 +47,7 @@ module TestRunner
         @reserve = reserve
         @detector = detector
         @overcommit = overcommit
+        @available_detector = available_detector
         @initial_available = available_detector&.call
         @monotonic = monotonic
         @initialized = false
@@ -70,6 +71,18 @@ module TestRunner
         return nil if initial_available.nil? && max_value.nil?
 
         ResourcePool.capacity(limit(usable_detected), reserve)
+      end
+
+      # A fresh preparation sample must not change runtime's startup or
+      # monotonic capacity state, and never applies runtime overcommit.
+      def preparation_sample
+        assigned = @detector.call
+        available = @available_detector&.call
+        usable = [assigned, available, max_value].compact.min
+        usable = nil if available.nil? && max_value.nil?
+        status = "detected assigned=#{assigned.inspect} MiB, available-now=#{available.inspect} MiB, " \
+                 "configured maximum=#{max_value.inspect} MiB, reserve=#{reserve} MiB"
+        [ResourcePool.capacity(usable, reserve), status]
       end
 
       protected
@@ -427,6 +440,12 @@ module TestRunner
 
     def prebuild_memory_mib
       @memory_capacity ? @memory_capacity.preparation_capacity : memory_mib
+    end
+
+    def prebuild_memory_sample
+      return @memory_capacity.preparation_sample if @memory_capacity
+
+      [memory_mib, "explicit pool capacity=#{memory_mib.inspect} MiB"]
     end
 
     def prebuild_memory_status
