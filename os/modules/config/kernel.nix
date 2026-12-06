@@ -17,6 +17,7 @@ let
     inherit (config.boot) kernelVersion kernelBuildRevision;
   };
   kernelBuild = config.boot.kernelBuild;
+  runtimePerf = (import ../../overlays/packages.nix kernelBuild.pkgs kernelBuild.pkgs).perf;
 
   modprobeWrapper = pkgs.writeScript "kernel-modprobe-wrapper" ''
     #!${pkgs.runtimeShell}
@@ -40,6 +41,11 @@ let
   # we also need to override zfs/spl via linuxPackagesFor
   myLinuxPackages = (kernelBuild.pkgs.linuxPackagesFor origKernel).extend (
     self: super: {
+      perf =
+        assert super.perf.version == runtimePerf.version;
+        assert super.perf.src == runtimePerf.src;
+        runtimePerf;
+
       zfs =
         if (!zfsBuiltin) then
           (super.callPackage ../../packages/zfs {
