@@ -134,6 +134,25 @@ def dotnet_entry(runtime_id, host, required_major=None, exact=None):
     return {"id": runtime_id, "version": version, "tools": {"dotnet": host}, "version_output": output}
 
 
+def beam_entry():
+    tools = {name: tool(shutil.which(name)) for name in ("erl", "erlc")}
+    output = command([
+        tools["erl"], "-noshell", "-noinput", "-eval",
+        'io:format("~s~n~s~n~s~n", [erlang:system_info(version), '
+        'erlang:system_info(otp_release), code:root_dir()]), halt().',
+    ])
+    values = output.splitlines()
+    if len(values) != 3 or not all(values) or not Path(values[2]).is_absolute():
+        raise ValueError("BEAM did not report ERTS, OTP release and installed root")
+    erts_version, otp_release, root = values
+    # otp_release is only the major. A missing installed patch-version file
+    # must not turn that major or the ERTS version into an invented OTP patch.
+    version_file = Path(root) / "releases" / otp_release / "OTP_VERSION"
+    otp_full_version = (version_file.read_text().strip() or None) if version_file.is_file() else None
+    return {"id": "beam", "version": erts_version, "otp_release": otp_release,
+            "otp_full_version": otp_full_version, "tools": tools, "version_output": output}
+
+
 def os_release_receipt():
     release = platform.freedesktop_os_release()
     return {key: release.get(key) for key in ("ID", "VERSION_ID", "VERSION_CODENAME", "PRETTY_NAME")}
@@ -257,6 +276,8 @@ def install(distro, family, prefix):
         if ubuntu_compat and not version.startswith("go1.26."):
             raise ValueError("required Go 1.26 track not installed")
         runtimes.append({"id": "go", "version": version, "tools": {"go": executable}, "version_output": output})
+    elif family == "beam":
+        runtimes.append(beam_entry())
     elif family == "interfaces":
         executable = tool(shutil.which("cc"))
         output = command([executable, "--version"])

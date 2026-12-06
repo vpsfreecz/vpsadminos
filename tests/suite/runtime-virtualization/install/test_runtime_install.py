@@ -2,7 +2,9 @@
 
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -12,6 +14,76 @@ import runtime_install as installer
 
 
 class RuntimeInstallTest(unittest.TestCase):
+    def test_beam_dispatch_uses_minimal_distro_packages_and_full_arch_upgrade(self):
+        script_path = Path(__file__).resolve().parents[1] / "install.sh"
+        # Substitute only the test OS identity; execute the real shell dispatch
+        # with package-manager/helper stubs, never install on the test host.
+        source = script_path.read_text().replace('. /etc/os-release\n', '. "$B1_TEST_RELEASE"\n')
+        for distro, package in (("ubuntu", "erlang-base"), ("arch", "erlang-core")):
+            with self.subTest(distro=distro), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                commands = root / "commands"
+                bindir = root / "bin"
+                bindir.mkdir()
+                for name in ("apt-get", "pacman", "python3"):
+                    executable = bindir / name
+                    executable.write_text('#!/bin/sh\nprintf "%s\\t" "$0" "$@" >> "$B1_TEST_COMMANDS"\n'
+                                          'printf "\\n" >> "$B1_TEST_COMMANDS"\n')
+                    executable.chmod(0o755)
+                release = root / "os-release"
+                release.write_text(f'ID={distro}\nVERSION_ID=24.04\n')
+                environment = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+                               "B1_TEST_RELEASE": str(release), "B1_TEST_COMMANDS": str(commands)}
+                subprocess.run(["bash", "-c", source, str(script_path), distro, "beam", str(root / "prefix")],
+                               env=environment, check=True, capture_output=True, text=True)
+                calls = [line.rstrip("\t").split("\t") for line in commands.read_text().splitlines()]
+                install = next(argv for argv in calls if package in argv)
+                if distro == "ubuntu":
+                    self.assertIn("install", install)
+                    self.assertIn("--no-install-recommends", install)
+                    self.assertTrue(any("update" in argv for argv in calls))
+                else:
+                    self.assertIn("-Syu", install)
+                    self.assertIn("--needed", install)
+                    self.assertEqual(len([argv for argv in calls if Path(argv[0]).name == "pacman"]), 1)
+                self.assertNotIn("erlang", install)
+                self.assertNotIn("erlang-nox", install)
+                self.assertEqual(calls[-1][-3:], [distro, "beam", str(root / "prefix")])
+
+    def test_beam_receipt_resolves_tools_and_distinguishes_erts_from_otp(self):
+        for full_version in ("27.3.4.6", None):
+            with self.subTest(otp_full_version=full_version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                bindir = root / "bin"
+                bindir.mkdir()
+                installed = root / "installed"
+                installed.mkdir()
+                for name in ("erl", "erlc"):
+                    executable = installed / name
+                    executable.write_text("#!/bin/sh\nexit 0\n")
+                    executable.chmod(0o755)
+                    (bindir / name).symlink_to(executable)
+                if full_version is not None:
+                    version_file = installed / "releases/27/OTP_VERSION"
+                    version_file.parent.mkdir(parents=True)
+                    version_file.write_text(full_version + "\n")
+                output = f"15.2.7.4\n27\n{installed}"
+                with patch.dict(os.environ, {"PATH": str(bindir)}), \
+                        patch.object(installer, "command", return_value=output) as query:
+                    entry = installer.beam_entry()
+                self.assertEqual(entry["id"], "beam")
+                self.assertEqual(entry["version"], "15.2.7.4")
+                self.assertEqual(entry["otp_release"], "27")
+                self.assertEqual(entry["otp_full_version"], full_version)
+                self.assertEqual(entry["version_output"], output)
+                self.assertEqual(entry["tools"], {name: str(installed / name) for name in ("erl", "erlc")})
+                argv = query.call_args.args[0]
+                self.assertEqual(argv[1:4], ["-noshell", "-noinput", "-eval"])
+                self.assertIn("erlang:system_info(version)", argv[4])
+                self.assertIn("erlang:system_info(otp_release)", argv[4])
+                receipt = installer.make_receipt("ubuntu", "beam", root, [entry], {"ID": "ubuntu"})
+                self.assertEqual(json.loads(json.dumps(receipt))["runtimes"], [entry])
+
     def test_node_selects_latest_patch_in_required_lts_track(self):
         releases = [
             {"version": "v27.0.0-alpha.1", "lts": False, "files": ["linux-x64"]},
