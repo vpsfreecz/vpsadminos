@@ -23,6 +23,18 @@ self: super: {
 
   prometheus-ebpf-exporter = super.callPackage ../packages/prometheus-ebpf-exporter { };
 
+  # This unmerged v15 review patch targets perf 7.3.7's map-array code.
+  # Fail instead of carrying it across a perf update without revalidation.
+  perf = super.perf.overrideAttrs (
+    oldAttrs:
+    assert oldAttrs.version == "7.3.7";
+    {
+      patches = (oldAttrs.patches or [ ]) ++ [
+        ../packages/perf/0001-perf-maps-fix-index-lookup-and-removal.patch
+      ];
+    }
+  );
+
   rtnl-watchdog = super.callPackage ../packages/rtnl-watchdog { };
 
   lxc =

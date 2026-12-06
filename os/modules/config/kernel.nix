@@ -36,6 +36,11 @@ let
   # we also need to override zfs/spl via linuxPackagesFor
   myLinuxPackages = (pkgs.linuxPackagesFor origKernel).extend (
     self: super: {
+      perf =
+        assert super.perf.version == pkgs.perf.version;
+        assert super.perf.src == pkgs.perf.src;
+        pkgs.perf;
+
       zfs =
         if (!zfsBuiltin) then
           (super.callPackage ../../packages/zfs {
