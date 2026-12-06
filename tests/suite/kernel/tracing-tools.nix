@@ -2094,7 +2094,7 @@ import ../../make-test.nix (
       '';
     };
 
-    mkTracingContainer = kernel: tracingPackages: {
+    mkTracingContainer = kernel: tracingPackages: extraDependencies: {
       user = "testuser";
 
       shareStore = true;
@@ -2113,6 +2113,8 @@ import ../../make-test.nix (
         {
           documentation.enable = false;
           documentation.nixos.enable = false;
+
+          system.extraDependencies = extraDependencies;
 
           environment.systemPackages = tracingPackages ++ [
             pkgs.coreutils
@@ -2878,8 +2880,13 @@ import ../../make-test.nix (
             };
 
             containers = {
-              trace-tools = mkTracingContainer kernel tracingPackages;
-              trace-peer = mkTracingContainer kernel tracingPackages;
+              trace-tools = mkTracingContainer kernel tracingPackages [
+                pkgs.gdb
+                pkgs.binutils-unwrapped
+                perf.debug
+                perf.src
+              ];
+              trace-peer = mkTracingContainer kernel tracingPackages [ ];
             };
           };
         };
@@ -3649,16 +3656,22 @@ import ../../make-test.nix (
                 test "$perf_binary" = ${perf}/bin/.perf-wrapped
                 test "$tracework_binary" = ${tracework}/bin/tracework
                 test -x "$perf_shell"
+                printf 'perf_gdb_prerequisite=gdb path=%s\n' "$gdb"
                 test -x "$gdb"
+                printf 'perf_gdb_prerequisite=readelf path=%s\n' "$readelf"
+                test -x "$readelf"
+                printf 'perf_gdb_prerequisite=source path=%s\n' ${perf.src}
                 test -f ${perf.src}
 
                 perf_sha256=$(sha256sum "$perf_binary" | awk '{print $1}')
                 build_id=$("$readelf" -n "$perf_binary" \
                   | awk '/Build ID:/ { print $3; exit }')
+                printf 'perf_gdb_prerequisite=build_id value=%s\n' "$build_id"
                 test -n "$build_id"
                 debug_prefix=$(printf '%s' "$build_id" | cut -c1-2)
                 debug_tail=$(printf '%s' "$build_id" | cut -c3-)
                 debug_file=${perf.debug}/lib/debug/.build-id/$debug_prefix/$debug_tail.debug
+                printf 'perf_gdb_prerequisite=debug path=%s\n' "$debug_file"
                 test -f "$debug_file"
                 printf 'perf_gdb_binary path=%s sha256=%s build_id=%s\n' \
                   "$perf_binary" "$perf_sha256" "$build_id"
