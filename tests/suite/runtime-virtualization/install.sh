@@ -16,7 +16,7 @@ case "$distro:$ID" in
 esac
 
 case "$family" in
-  interfaces|dotnet|hotspot|graal-jvm|native-image|go|node) ;;
+  interfaces|dotnet|hotspot|graal-jvm|native-image|go|node|beam) ;;
   dotnet-regression)
     [[ $distro == ubuntu && ${VERSION_ID:-} == 24.04 ]] || {
       echo 'historical .NET requires Ubuntu 24.04' >&2; exit 2;
@@ -32,6 +32,7 @@ if [[ $distro == ubuntu ]]; then
   case "$family" in
     dotnet|dotnet-regression) packages+=(dotnet-sdk-10.0) ;;
     hotspot) packages+=(openjdk-21-jdk-headless openjdk-25-jdk-headless) ;;
+    beam) packages+=(erlang-base) ;;
     native-image) packages+=(build-essential zlib1g-dev) ;;
     go)
       if [[ ${VERSION_ID:-} == 24.04 ]]; then
@@ -51,6 +52,7 @@ else
   case "$family" in
     dotnet) packages+=(dotnet-sdk) ;;
     hotspot) packages+=(jdk-openjdk) ;;
+    beam) packages+=(erlang-core) ;;
     native-image) packages+=(base-devel zlib) ;;
     go) packages+=(go) ;;
     node) packages+=(nodejs) ;;
