@@ -1,0 +1,198 @@
+From 243846693169adda697bd0c1661aa52b80affa2f Mon Sep 17 00:00:00 2001
+From: Jakub Skokan <jakub.skokan@havefun.cz>
+Date: Sun, 6 Dec 2026 00:50:28 +0100
+Subject: [PATCH] [vpsAdminOS] Accept fitting virtual affinity buffers for
+ userspace v2
+
+A container can expose fewer possible CPU IDs than the host nr_cpu_ids.
+The userspace sched_getaffinity wrappers currently reject a buffer sized
+from that virtual view before obtaining the task's virtual affinity.
+Callers using the advertised CPU width cannot read an otherwise fitting
+mask, including runtimes which size their GC affinity query dynamically.
+
+Add a length-aware userspace helper for the native and compat wrappers.
+Keep the existing sched_getaffinity helper and in-kernel success contract
+unchanged. Host-sized requests still use that helper. A genuine short
+request performs one PID-namespace lookup and scheduler-security check,
+then takes one fake-affinity snapshot under the task pi lock. Only a fake
+snapshot whose highest valid bit fits may succeed; do not truncate sparse
+masks or substitute the quota-derived possible mask for stored affinity.
+
+Retain unsigned length classification, ABI-specific early alignment, full
+zeroed mask allocation, capped copy/return lengths and compat conversion.
+Short lookup, authorization, nonvirtual, allocation and high-bit failures
+remain EINVAL without copying. A short query can now invoke the security
+hook internally, but denial reveals neither task existence nor fake state.
+
+This is a downstream-only payload for the numbered 6.12.113 livepatch,
+based on 1dfea587406b7dd79973831d1677fb2418e5e9aa. Native kpatch syscall
+wrappers and a scoped compat-body rename preserve x86 argument handling;
+scoped no-sibling-call options retain replacement frames. The new helper
+is appended; its identical external forward declarations are local to the
+two C translation units. Blank lines are balanced to preserve unrelated
+source positions. Keep the shared scheduler header byte-identical to avoid
+rebuilding unrelated objects skipped by the fixed livepatch producer. No
+topology, setaffinity, persistent state or boot pin changes.
+
+Source inspection preserves the old helper and copy/error contracts.
+Configured artifact closure, compat execution and live transition checks
+remain required before this candidate can be considered for activation.
+
+Development history:
+- v1: add the length-aware helper, native/compat wrappers and error contract.
+- v2: confine matching helper declarations to the two consuming C files;
+  leave the shared scheduler header unchanged to avoid unrelated rebuilds.
+
+Signed-off-by: Jakub Skokan <jakub.skokan@havefun.cz>
+---
+ kernel/compat.c         | 18 +++++++-------
+ kernel/sched/syscalls.c | 53 ++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 53 insertions(+), 18 deletions(-)
+
+diff --git a/kernel/compat.c b/kernel/compat.c
+index fb50f29d9b361db607391c0228c9ee9a6f713b38..fb4af4e3565e6a35bda46869b72613ddc631176e 100644
+--- a/kernel/compat.c
++++ b/kernel/compat.c
+@@ -25,7 +25,7 @@
+ #include <linux/gfp.h>
+ 
+ #include <linux/uaccess.h>
+-
++long sched_getaffinity_user(pid_t pid, struct cpumask *mask, unsigned int len);
+ #ifdef __ARCH_WANT_SYS_SIGPROCMASK
+ 
+ /*
+@@ -141,21 +141,19 @@ out:
+ 	return retval;
+ }
+ 
++#pragma GCC push_options
++#pragma GCC optimize("-fno-optimize-sibling-calls")
++#define __do_compat_sys_sched_getaffinity __kpatch_do_compat_sys_sched_getaffinity
+ COMPAT_SYSCALL_DEFINE3(sched_getaffinity, compat_pid_t,  pid, unsigned int, len,
+ 		       compat_ulong_t __user *, user_mask_ptr)
+ {
+ 	int ret;
+ 	cpumask_var_t mask;
+-
+-	if ((len * BITS_PER_BYTE) < nr_cpu_ids)
+-		return -EINVAL;
+-	if (len & (sizeof(compat_ulong_t)-1))
++	if (!len || (len & (sizeof(compat_ulong_t)-1)))
+ 		return -EINVAL;
+-
+ 	if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
+-		return -ENOMEM;
+-
+-	ret = sched_getaffinity(pid, mask);
++		return (len * BITS_PER_BYTE) < nr_cpu_ids ? -EINVAL : -ENOMEM;
++	ret = sched_getaffinity_user(pid, mask, len);
+ 	if (ret == 0) {
+ 		unsigned int retlen = min(len, cpumask_size());
+ 
+@@ -168,6 +166,8 @@ COMPAT_SYSCALL_DEFINE3(sched_getaffinity, compat_pid_t,  pid, unsigned int, len,
+ 
+ 	return ret;
+ }
++#undef __do_compat_sys_sched_getaffinity
++#pragma GCC pop_options
+ 
+ /*
+  * We currently only need the following fields from the sigevent
+diff --git a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c
+index 3c93c4aeabc6c1ed727d2da82a2e6e72ae475333..b4ed6ecd06d68ae4f16f7d8f07fea294cb15fbdb 100644
+--- a/kernel/sched/syscalls.c
++++ b/kernel/sched/syscalls.c
+@@ -11,12 +11,12 @@
+ #include <linux/cpuset.h>
+ #include <linux/sched/debug.h>
+ #include <linux/vpsadminos.h>
+-
++#include "kpatch-syscall.h"
+ #include <uapi/linux/sched/types.h>
+ 
+ #include "sched.h"
+ #include "autogroup.h"
+-
++long sched_getaffinity_user(pid_t pid, struct cpumask *mask, unsigned int len);
+ static inline int __normal_prio(int policy, int rt_prio, int nice)
+ {
+ 	int prio;
+@@ -1390,21 +1390,20 @@ long sched_getaffinity(pid_t pid, struct cpumask *mask)
+  * Return: size of CPU mask copied to user_mask_ptr on success. An
+  * error code otherwise.
+  */
+-SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
++#pragma GCC push_options
++#pragma GCC optimize("-fno-optimize-sibling-calls")
++KPATCH_SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
+ 		unsigned long __user *, user_mask_ptr)
+ {
+ 	int ret;
+ 	cpumask_var_t mask;
+-
+-	if ((len * BITS_PER_BYTE) < nr_cpu_ids)
+-		return -EINVAL;
+-	if (len & (sizeof(unsigned long)-1))
++	if (!len || (len & (sizeof(unsigned long)-1)))
+ 		return -EINVAL;
+ 
+ 	if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
+-		return -ENOMEM;
++		return (len * BITS_PER_BYTE) < nr_cpu_ids ? -EINVAL : -ENOMEM;
+ 
+-	ret = sched_getaffinity(pid, mask);
++	ret = sched_getaffinity_user(pid, mask, len);
+ 	if (ret == 0) {
+ 		unsigned int retlen = min(len, cpumask_size());
+ 
+@@ -1417,6 +1416,7 @@ SYSCALL_DEFINE3(sched_getaffinity, pid_t, pid, unsigned int, len,
+ 
+ 	return ret;
+ }
++#pragma GCC pop_options
+ 
+ static void do_sched_yield(void)
+ {
+@@ -1661,3 +1661,38 @@ SYSCALL_DEFINE2(sched_rr_get_interval_time32, pid_t, pid,
+ 	return retval;
+ }
+ #endif
++
++/* Userspace-only length handling; keep sched_getaffinity() unchanged. */
++long sched_getaffinity_user(pid_t pid, struct cpumask *mask, unsigned int len)
++{
++	struct task_struct *p;
++	bool fake;
++
++	/* Keep the original unsigned-expression classification, including wrap. */
++	if (!((len * BITS_PER_BYTE) < nr_cpu_ids))
++		return sched_getaffinity(pid, mask);
++
++	/* Only genuinely short lengths may take the virtual-affinity exception. */
++	if (!len || len >= DIV_ROUND_UP(nr_cpu_ids, BITS_PER_BYTE))
++		return -EINVAL;
++
++	{
++		guard(rcu)();
++		p = find_process_by_pid(pid);
++		if (!p || security_task_getscheduler(p))
++			return -EINVAL;
++
++		guard(raw_spinlock_irqsave)(&p->pi_lock);
++		fake = fake_affinity_cpumask(p, mask);
++	}
++
++	if (!fake)
++		return -EINVAL;
++
++	/* Check actual IDs, not weight: never truncate a sparse virtual mask. */
++	if (find_next_bit(cpumask_bits(mask), nr_cpu_ids,
++			  len * BITS_PER_BYTE) < nr_cpu_ids)
++		return -EINVAL;
++
++	return 0;
++}
+-- 
+2.54.0
+
