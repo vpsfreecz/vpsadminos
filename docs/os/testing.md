@@ -220,6 +220,10 @@ import ../make-test.nix ({ pkgs }: {
 ```
 
 ## Running tests
+
+For distro-installed .NET, Java/GraalVM, Go and Node resource tests, see
+the [runtime virtualization suite](https://github.com/vpsfreecz/vpsadminos/blob/staging/tests/suite/runtime-virtualization/README.md).
+
 To run the entire test suite, use:
 
 ```

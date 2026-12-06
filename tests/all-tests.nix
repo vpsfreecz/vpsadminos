@@ -232,6 +232,29 @@ let
           "osctl/pool/export-cleanup"
           "osctl-exportfs/mount"
           "rtnl-watchdog"
+          "runtime-virtualization/cgroups-v1"
+          "runtime-virtualization/cgroups-v2"
+          {
+            template = "runtime-virtualization/native-image";
+            instances = [
+              {
+                distro = "ubuntu-24_04";
+                cgroupVersion = 1;
+              }
+              {
+                distro = "ubuntu-24_04";
+                cgroupVersion = 2;
+              }
+              {
+                distro = "ubuntu-lts";
+                cgroupVersion = 2;
+              }
+              {
+                distro = "arch";
+                cgroupVersion = 2;
+              }
+            ];
+          }
           "osctld/resilience"
           "osctld/restart"
           "osctld/switch-user-prlimits"
