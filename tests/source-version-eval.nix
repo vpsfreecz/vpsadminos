@@ -60,6 +60,11 @@ let
   ordinaryGitMetadata =
     source: sourceInfo: overrides:
     let
+      evidenceKernel = {
+        modDirVersion = "fixture";
+        configfile = "/kernel.config";
+        src = null;
+      };
       realVersion =
         config: options:
         import ../os/modules/misc/version.nix {
@@ -68,10 +73,8 @@ let
           config = config // {
             boot = {
               kernelVersion = "fixture";
-              kernelPackages.kernel = {
-                modDirVersion = "fixture";
-                configfile = "/kernel.config";
-              };
+              kernelPackage = evidenceKernel;
+              kernelPackages.kernel = evidenceKernel;
               kernel.sysctl = { };
             };
             system = config.system // {
@@ -144,26 +147,18 @@ let
       dirty = null;
     }
   ) { };
-  # Read metadata through the real OS test constructor without building it.
-  machineMetadata =
-    framework: overrides:
+  # Read the normal machine's lazy kernel parameters, without forcing its
+  # system toplevel or changing make-test's result schema.
+  observationPrefix = "source-version-eval=";
+  machineObservation =
+    framework: module:
     let
       test =
         import ./make-test.nix
           ({ pkgs }: {
             name = "source-version";
             description = "source version module evaluation";
-            machine.config =
-              {
-                config,
-                ...
-              }:
-              {
-                system.vpsadminos = overrides;
-                system.systemBuilderArgs.passthru.sourceVersion = {
-                  inherit (config.system.vpsadminos) revision revisionDirty versionSuffix;
-                };
-              };
+            machine.config = module;
             testScript = "";
           })
           {
@@ -171,7 +166,30 @@ let
             testFramework = framework;
           };
     in
-    test.config.machines.machine.toplevel.sourceVersion;
+    builtins.fromJSON (
+      builtins.unsafeDiscardStringContext (
+        lib.removePrefix observationPrefix (
+          lib.findFirst (lib.hasPrefix observationPrefix) (throw "Missing source-version observation")
+            test.config.machines.machine.kernelParams
+        )
+      )
+    );
+  machineMetadata =
+    framework: overrides:
+    machineObservation framework (
+      { config, ... }:
+      {
+        system.vpsadminos = overrides;
+        boot.kernelParams = [
+          (
+            observationPrefix
+            + builtins.toJSON {
+              inherit (config.system.vpsadminos) revision revisionDirty versionSuffix;
+            }
+          )
+        ];
+      }
+    );
   framework = flake.lib.testFramework // {
     sourceVersionModule = import ../os/lib/source-version.nix {
       source = provider;
