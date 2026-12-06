@@ -144,8 +144,8 @@ Independently assign one livepatch-suitability result:
   proceed to the generic process;
 - `conditional`: a named prerequisite or source/applicability question must be
   resolved or included with the fix;
-- `native_update`: the security fix is relevant but should be delivered by a
-  native kernel update;
+- `native_update`: a native kernel update is separately selected by the user or
+  an explicit delivery policy, rather than inferred from a failed safety gate;
 - `unsafe_or_unsupported`: the fix cannot satisfy the existing livepatch
   safety or reversal contract; or
 - `unassessed`: source or target evidence is not yet sufficient for a
@@ -160,13 +160,19 @@ drop an otherwise suitable livepatch fix merely because no advisory is being
 prepared.
 
 Treat the number of changed functions and hot-path reach as reasons for closer
-assessment, not evidence that a fix is unsafe to livepatch. For an important
-applicable fix, trace the target's active-object and old/new transition
-invariants before recommending a native-only response. If that assessment is
-incomplete, record a `conditional` or `unassessed` result and name the missing
-evidence. Use `unsafe_or_unsupported` only for an identified compatibility,
-transition or artifact limitation, and describe it. Source assessment does not
-replace artifact qualification.
+assessment, not evidence that a fix is unsafe to livepatch. Fold each fix's
+[shared-data assessment](process.md#mixed-version-data-compatibility) into the
+existing source review. Use a short rationale where source review establishes
+compatibility; investigate changed or uncertain contracts at the depth needed
+to resolve the identified question.
+If that assessment is incomplete, record a `conditional` or `unassessed` result
+and name the missing evidence. Use `unsafe_or_unsupported` only for an identified
+compatibility, transition or artifact limitation, and describe it. In either
+case, warn the user and exclude the fix from the proposed livepatch batch by
+default. The user may explicitly grant an exception under the generic
+[compatibility gate](process.md#mixed-version-data-compatibility); preserve its
+scope and the unresolved limitations in the selection record. Source assessment
+does not replace artifact qualification.
 
 ## KVM default delivery and opt-in feasibility
 
@@ -335,13 +341,16 @@ until its response is complete or a later reviewed proposal supersedes it.
 | Not member-relevant after review | Preserve the assessed result, or use `unassessed` when no suitability review was performed | `exclude`; record the concrete scope reason and why title or score does not change it |
 | Relevance or target applicability unresolved | `unassessed`, or `conditional` when a named condition can resolve the question | `defer`; identify the missing primary, source or configuration evidence and its owner |
 | A required dependency lies outside the range or materially changes semantics | `conditional` | Select `conditional` or include the complete group; do not select the visible correction alone |
-| Emitted closure, lineage, artifact admission, platform safety or reversal cannot meet the generic process | `unsafe_or_unsupported` | `exclude` from livepatching or select a native update; recommend further engineering when appropriate |
-| Security-relevant but suitable only for a native kernel update | `native_update` | Select a native update; preserve residual exposure and any separately considered advisory response |
+| Shared-data compatibility or transition safety is not established | `conditional` or `unassessed` | `exclude` by default; warn the user, identify the missing evidence and state the protection left out; record any explicit user exception under the generic compatibility gate |
+| Emitted closure, lineage, shared-data compatibility, artifact admission, platform safety or reversal cannot meet the generic process | `unsafe_or_unsupported` | `exclude` by default; warn the user and explain the limitation and residual exposure; an explicit user exception does not bypass artifact or kernel admission checks |
+| Native delivery is separately selected by the user or an explicit delivery policy | `native_update` | Keep it outside the livepatch batch; preserve residual exposure and the separate authorization for any native-update work |
 | Intentionally postponed with material residual exposure | Preserve the assessed `candidate` or `conditional` result | `defer`; escalate the severity, evidence, affected scope and interim protection to the user, with a dated or event-bound next decision |
 
 A relevant vulnerability that cannot be safely livepatched stays in the result
-with the required native kernel update and reboot, its residual risk and any
-supported interim response.
+as an explicit exclusion by default, with a warning and its residual risk.
+Record an explicit user exception without presenting the fix as proved safe.
+Failure of the livepatch safety gate does not automatically select a native
+kernel update or reboot, or authorize work on that alternative.
 
 Loading a preventive livepatch is not recovery for a system that has already
 hit the failure. The generic process and target page own activation, rollback

@@ -191,6 +191,18 @@ For an overlapped function, name the exact predecessor owner and describe how
 the successor implements the inherited and new semantics. List every inherited
 and new oracle.
 
+### Mixed-version data compatibility
+
+Summarize the [source assessment](process.md#mixed-version-data-compatibility)
+with the existing fix review. Use a short rationale for fixes whose shared-data
+and lifetime contracts are unchanged; a grouped rationale must name every
+fix it covers. For changed or uncertain contracts, describe the affected
+old/new interactions and why they are safe. Link compiled evidence when the
+argument depends on layout or generated accesses. Include these conclusions in
+the existing independent batch review, without a separate per-fix report.
+Record any explicit user exception with its fix IDs, approved scope and accepted
+risks or missing evidence; do not describe the exception as proof of safety.
+
 ### Livepatch-safety qualification
 
 - **Catalog and producer inspection:** <status/evidence>
@@ -276,6 +288,13 @@ preventive and is not recovery for a boot that already hit the failure.
 - Same-function overlap has an explicit semantic-union successor.
 - Backport provenance, source review, target applicability and expected emitted
   closure are separate from livepatch-safety qualification.
+- Every included fix has a source-grounded compatibility conclusion assessed
+  in the existing batch review. Detail follows the identified risk; compiled
+  evidence is required when the argument depends on layout or generated
+  accesses. An empty `oracleIds` list does not waive source assessment.
+- Unsafe or unproved fixes are excluded by default with a user warning
+  explaining the missing protection. Any explicit user exception records its
+  fix IDs, scope and accepted limitations; dependent fixes are reassessed.
 - Livepatch safety covers the four generic profiles on AMD and Intel/KVM,
   including representative busy operation, release-selected aging,
   activation/convergence and failure handling without fatal kernel noise. It

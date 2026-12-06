@@ -264,6 +264,59 @@ progress on AMD and Intel. Targeted rows add affected-path evidence where the
 criteria above are met, while ordinary CI remains the broad regression gate.
 A fix without a targeted profile has no affected-path runtime claim.
 
+### Mixed-version data compatibility
+
+Linux livepatch transitions tasks separately; replacing a producer and its
+consumer in the same module does not switch them atomically. Objects created
+before a transition can remain reachable after convergence.
+
+Fold this assessment into the existing source and batch review:
+
+1. For each fix, inspect the diff and relevant surrounding code for changes to
+   shared-object layout, initialization, field meaning, ownership, references,
+   locking or lifetime. Include deferred consumers and stack objects passed to
+   another task or callback. Patch size and keyword searches do not establish
+   compatibility.
+2. When source review shows those contracts are unchanged, record a short
+   rationale with the fix ID. A local arithmetic or bounds correction can take
+   this path when its surrounding code supports that conclusion. Group fixes
+   only when the same rationale applies to each named fix. Do not create a
+   separate report or an inventory of inapplicable categories.
+3. For a changed or uncertain contract, trace the affected producers, consumers
+   and surviving objects. Explain reachable old/new combinations during
+   activation, supported removal and cancellation for the intended running
+   builds and predecessors, including unpatched users. Identify why each is
+   safe or cannot occur. Inspect DWARF/BTF layouts or disassembly when that
+   argument depends on compiled layout or generated accesses. Reuse the existing
+   exact-target artifacts and inspection; this does not require another build
+   per fix. Normal artifact and emitted-closure checks still apply to all fixes.
+
+The existing independent batch review checks these conclusions and examines
+flagged compatibility questions in detail. Keep the rationale beside the fix's
+existing source review and link evidence where needed. This gate alone adds no
+separate reviewer pass, custom test infrastructure or longer qualification
+campaign. Existing ordinary workload profiles support the analysis; they do not
+replace it. Successful compilation, function coverage, normal convergence or a
+clean soak cannot settle an unresolved compatibility question. An empty
+`oracleIds` list does not waive source assessment.
+
+By default, exclude a fix with a clear source-level incompatibility before
+building. Bound deeper work to the identified compatibility question. If it is
+unsafe or remains
+unresolved after source and relevant artifact review, warn the user and exclude
+the fix from the candidate by default. Name the fix, the limitation or missing
+evidence and the protection left out. Reassess dependent fixes before including
+them. Do not automatically start an open-ended investigation or adaptation,
+prescribe a native kernel update or reboot, or expand the task into that work.
+
+The user may explicitly grant an exception for a named fix or fix group,
+authorizing further work or inclusion despite the stated limitations. Record
+the approval, its scope and the accepted risks or missing evidence in the
+existing release evidence. Keep the compatibility assessment truthful: an
+exception does not establish safety, bypass artifact or kernel admission checks,
+or authorize rollout. Without that exception, unresolved compatibility prevents
+inclusion even when runtime qualification passes.
+
 <a id="preserve-a-supported-boot-target"></a>
 ## Configured kernel and running boot
 
@@ -311,7 +364,8 @@ tree.
 3. Record authoritative provenance, prerequisites and affected functions in
    each fix descriptor. Review the complete source change and its transitive
    emitted-function closure; do not infer the livepatch closure from the source
-   function named in a commit message.
+   function named in a commit message. Include the proportional
+   [shared-data assessment](#mixed-version-data-compatibility) in that review.
 4. Put every payload in `patches/` and declare the one application order in
    `series.nix`. Check descriptor/series ownership and patch IDs in both
    directions.
@@ -327,7 +381,8 @@ tree.
 7. Compare the manifest, inspection and closure. Review every emitted
    replacement, symbol position, livepatch relocation, import, callback,
    changed object and generated release-level function. Missing, extra or
-   ambiguous entries fail the candidate.
+   ambiguous entries fail the candidate. Resolve any shared-data question that
+   depends on compiled layout or accesses using the same artifact inspection.
 8. Before batch readiness, compare the target page's coverage index and release
    section with the final fix descriptors and ordered payload ownership. They
    must identify the same immutable fix, source and payload mapping. An
