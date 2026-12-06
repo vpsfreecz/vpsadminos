@@ -16,10 +16,11 @@ Run from the repository root:
 ./test-runner.sh test 'runtime-virtualization/native-image@arch-v2#arch-native-image'
 ```
 
-Use a separate `--state-dir` for independent runs. The full selection has 30
+Use a separate `--state-dir` for independent runs. The full selection has 34
 script instances in six VMs. Each VM has four CPUs, 16 GiB RAM and a 32 GiB sparse
-pool disk. Two ordinary registrations run two scripts concurrently. Four Native
-Image registrations each run one script in a separate VM. `--jobs 1` runs the six
+pool disk. The ordinary v1 and v2 registrations have 8 and 22 scripts,
+respectively, and run two scripts concurrently. Four Native Image registrations
+each run one script in a separate VM. `--jobs 1` runs the six
 VMs sequentially. Leave stop-on-failure disabled when collecting the full matrix.
 
 Each script creates its own container, DHCP identity, installation, compiler
@@ -32,7 +33,7 @@ can remove old packages; these receipts identify an execution without promising
 byte-identical replay.
 
 Script prefixes are `ubuntu-lts`, `ubuntu-24_04` and `arch`. Suffixes are
-`interfaces`, `dotnet`, `hotspot`, `graal-jvm`, `native-image`, `go` and `node`.
+`interfaces`, `dotnet`, `hotspot`, `graal-jvm`, `native-image`, `go`, `node` and `beam`.
 Only `ubuntu-24_04` also has `dotnet-regression`, for exact .NET 10.0.11 and 10.0.12.
 Every script can be selected independently.
 
@@ -43,6 +44,11 @@ Every script can be selected independently.
 | Graal JVM / Native Image | Independently install current stable Graal CE for Java 25 in each script. Native Image compiles inside that distro with compatibility ISA; builder heap options do not set runtime heap policy. |
 | Go | Explicit Ubuntu 24.04 uses Go 1.26; latest Ubuntu LTS and Arch use their current distro defaults. Record actual GOMAXPROCS, GC and memory policy. Unlimited and finite default GOMEMLIMIT policies remain visible; a separate 96 MiB control checks the explicit setting. |
 | Node | Explicit Ubuntu 24.04 selects upstream Node 24 LTS with release-key/checksum verification. Latest Ubuntu LTS and Arch use distro defaults. Record V8/libuv identity, CPU and memory queries, heap limits and two explicit Workers. |
+| Erlang / BEAM | Install current `erlang-base` on Ubuntu or `erlang-core` on Arch through the normal distro repositories. Record exact ERTS and separate OTP versions, online/created schedulers, logical CPU visibility, GC progress and process memory/heap words. Defaults and a named `+S 1:1` control have separate examples. `max_heap_size` is a per-process policy in words, not a VM-wide heap cap. |
+
+BEAM covers Ubuntu 24.04 on cgroups v1/v2, latest Ubuntu LTS on v2 and Arch
+on v2. Each fresh installation records its resolved versions. Local source
+checks do not establish distro or kernel compatibility.
 
 ## Limits, controls and failures
 

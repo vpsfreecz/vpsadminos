@@ -40,6 +40,7 @@ let
         ./node
         ./dotnet
         ./java
+        ./beam
       ];
     in
     lib.foldl' (a: b: a // b) {
