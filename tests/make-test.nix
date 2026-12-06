@@ -36,6 +36,14 @@ let
       builtins.intersectAttrs osInputNames effectiveTestFramework.sourceInputs
     else
       { };
+  vpsadminosExtraArgs =
+    (
+      if effectiveTestFramework != null && effectiveTestFramework ? sourceInputs then
+        builtins.intersectAttrs { vpsadminosRetained39f = null; } effectiveTestFramework.sourceInputs
+      else
+        { }
+    )
+    // extraArgs;
   nixpkgs = import pkgs {
     inherit system;
     config = { };
@@ -118,9 +126,9 @@ let
       {
         inherit
           pkgs
-          extraArgs
           system
           ;
+        extraArgs = vpsadminosExtraArgs;
         configuration = effectiveConfiguration;
         modules =
           modules

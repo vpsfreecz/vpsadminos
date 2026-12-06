@@ -60,6 +60,11 @@ let
   ordinaryGitMetadata =
     source: sourceInfo: overrides:
     let
+      evidenceKernel = {
+        modDirVersion = "fixture";
+        configfile = "/kernel.config";
+        src = null;
+      };
       realVersion =
         config: options:
         import ../os/modules/misc/version.nix {
@@ -68,10 +73,8 @@ let
           config = config // {
             boot = {
               kernelVersion = "fixture";
-              kernelPackages.kernel = {
-                modDirVersion = "fixture";
-                configfile = "/kernel.config";
-              };
+              kernelPackage = evidenceKernel;
+              kernelPackages.kernel = evidenceKernel;
               kernel.sysctl = { };
             };
             system = config.system // {
@@ -144,34 +147,158 @@ let
       dirty = null;
     }
   ) { };
-  # Read metadata through the real OS test constructor without building it.
-  machineMetadata =
-    framework: overrides:
+  # Read the normal machine's lazy kernel parameters, without forcing its
+  # system toplevel or changing make-test's result schema.
+  observationPrefix = "source-version-eval=";
+  machineObservation =
+    framework: extraArgs: module:
     let
       test =
         import ./make-test.nix
           ({ pkgs }: {
             name = "source-version";
             description = "source version module evaluation";
-            machine.config =
-              {
-                config,
-                ...
-              }:
-              {
-                system.vpsadminos = overrides;
-                system.systemBuilderArgs.passthru.sourceVersion = {
-                  inherit (config.system.vpsadminos) revision revisionDirty versionSuffix;
-                };
-              };
+            machine.config = module;
             testScript = "";
           })
           {
             pkgs = flake.inputs.nixpkgs.outPath;
             testFramework = framework;
+            inherit extraArgs;
           };
     in
-    test.config.machines.machine.toplevel.sourceVersion;
+    builtins.fromJSON (
+      builtins.unsafeDiscardStringContext (
+        lib.removePrefix observationPrefix (
+          lib.findFirst (lib.hasPrefix observationPrefix) (throw "Missing source-version observation")
+            test.config.machines.machine.kernelParams
+        )
+      )
+    );
+  machineMetadata =
+    framework: overrides:
+    machineObservation framework { } (
+      { config, ... }:
+      {
+        system.vpsadminos = overrides;
+        boot.kernelParams = [
+          (
+            observationPrefix
+            + builtins.toJSON {
+              inherit (config.system.vpsadminos) revision revisionDirty versionSuffix;
+            }
+          )
+        ];
+      }
+    );
+  sourceArgument =
+    specialArgs:
+    let
+      retained = specialArgs.vpsadminosRetained39f or null;
+    in
+    {
+      available = specialArgs ? vpsadminosRetained39f;
+      isNull = retained == null;
+      exactInput = retained == flake.inputs.vpsadminosRetained39f;
+      revision = if retained == null then null else retained.rev;
+      sourcePath = if retained == null then null else toString retained.outPath;
+      narHash = if retained == null then null else retained.narHash;
+    };
+  machineSourceArgument =
+    framework: extraArgs:
+    machineObservation framework extraArgs (
+      { specialArgs, ... }:
+      {
+        boot.kernelParams = [ (observationPrefix + builtins.toJSON (sourceArgument specialArgs)) ];
+      }
+    );
+  missingInputFramework = flake.lib.testFramework // {
+    sourceInputs = builtins.removeAttrs flake.lib.testFramework.sourceInputs [
+      "vpsadminosRetained39f"
+    ];
+  };
+  forwardedSource = machineSourceArgument flake.lib.testFramework { };
+  missingSource = machineSourceArgument missingInputFramework { };
+  legacySource = machineSourceArgument null { };
+  callerNullSource = machineSourceArgument flake.lib.testFramework { vpsadminosRetained39f = null; };
+  callerSource = machineSourceArgument flake.lib.testFramework {
+    vpsadminosRetained39f = {
+      rev = "caller-retained-revision";
+      outPath = "/caller-retained-source";
+      narHash = "caller-retained-nar";
+    };
+  };
+  retainedIdentity =
+    config:
+    let
+      binding = config.boot.kernelBuild;
+      packageSource = binding.packageSource;
+      releases =
+        map
+          (
+            ordinal:
+            let
+              release = "6.12.113.${toString ordinal}";
+              producer = config.system.build.livePatchModules.${release};
+            in
+            {
+              inherit release;
+              producerDrv = producer.drvPath;
+              producerOut = producer.outPath;
+              moduleName = producer.batch.moduleName;
+              modulePath = "${producer}/${producer.batch.manifest.installPath}";
+              inputDigest = producer.batch.inputDigest;
+              target = producer.kernelTarget;
+              targetIdentity = producer.targetIdentity;
+            }
+          )
+          [
+            1
+            2
+          ];
+    in
+    {
+      kernelVersion = config.boot.kernelVersion;
+      inherit (binding) revision;
+      recipe = binding.definition.recipe;
+      recipeSource = toString binding.recipeSource;
+      packageSetSource = toString binding.pkgs.path;
+      kernelDrv = config.boot.kernelPackage.drvPath;
+      kernelOut = config.boot.kernelPackage.outPath;
+      packageSource = {
+        inherit (packageSource) revision narHash;
+        sourcePath = toString packageSource.sourcePath;
+        actualPath = toString packageSource.actualPath;
+        normalCompiler = toString packageSource.normalCompiler;
+      };
+      inherit releases;
+    };
+  retainedModule = {
+    boot.kernelVersion = "6.12.113";
+    boot.kernelBuildRevision = 2;
+  };
+  machineRetainedIdentity =
+    framework: extraArgs:
+    machineObservation framework extraArgs (
+      { config, ... }:
+      {
+        imports = [ retainedModule ];
+        boot.kernelParams = [ (observationPrefix + builtins.toJSON (retainedIdentity config)) ];
+      }
+    );
+  normalRetained = machineRetainedIdentity flake.lib.testFramework { };
+  publicRetained =
+    retainedIdentity
+      (flake.lib.vpsadminosSystem {
+        system = "x86_64-linux";
+        modules = [
+          ../os/configs/qemu.nix
+          retainedModule
+        ];
+      }).config;
+  retainedRejected =
+    framework: extraArgs:
+    !(builtins.tryEval (builtins.deepSeq (machineRetainedIdentity framework extraArgs) true)).success;
   framework = flake.lib.testFramework // {
     sourceVersionModule = import ../os/lib/source-version.nix {
       source = provider;
@@ -233,4 +360,33 @@ assert
   };
 assert ordinaryAbsent.evidence.revision == provider.rev && ordinaryAbsent.evidence.revisionDirty;
 assert ordinaryUnknown == ordinaryAbsent;
+assert
+  builtins.attrNames flake.lib.testFramework.sourceInputs == [
+    "netlinkrb"
+    "ruby-lxc"
+    "vpsadminosRetained39f"
+  ];
+assert forwardedSource.available && !forwardedSource.isNull && forwardedSource.exactInput;
+assert forwardedSource.revision == flake.inputs.vpsadminosRetained39f.rev;
+assert forwardedSource.sourcePath == toString flake.inputs.vpsadminosRetained39f.outPath;
+assert forwardedSource.narHash == flake.inputs.vpsadminosRetained39f.narHash;
+assert !missingSource.available && missingSource.isNull && !missingSource.exactInput;
+assert legacySource == missingSource;
+assert callerNullSource == (missingSource // { available = true; });
+assert
+  callerSource == {
+    available = true;
+    isNull = false;
+    exactInput = false;
+    revision = "caller-retained-revision";
+    sourcePath = "/caller-retained-source";
+    narHash = "caller-retained-nar";
+  };
+assert normalRetained == publicRetained;
+assert normalRetained.kernelVersion == "6.12.113" && normalRetained.revision == 2;
+assert normalRetained.recipe == "retained-39f";
+assert normalRetained.recipeSource == "/nix/store/34pqc5fibag77lfi0h1gpxvjr9rnkmkr-source";
+assert retainedRejected missingInputFramework { };
+assert retainedRejected null { };
+assert retainedRejected flake.lib.testFramework { vpsadminosRetained39f = null; };
 "source identity preserves provider, snapshot and explicit metadata\n"

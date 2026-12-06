@@ -98,7 +98,7 @@ let
         nixpkgsPath = nixpkgs.outPath;
         nixpkgsRevision = if nixpkgs ? rev then nixpkgs.rev else null;
         sourceInputs = {
-          inherit (inputs) netlinkrb ruby-lxc;
+          inherit (inputs) netlinkrb ruby-lxc vpsadminosRetained39f;
         };
 
         makeTest = testFn: args: import (sourcePath + "/tests/make-test.nix") testFn args;
