@@ -289,12 +289,18 @@ RSpec.describe TestRunner::TestEvaluator do
           exec "${args[@]}"
         fi
         [ "$#" = 6 ] && [ "$1" = ct ] && [ "$2" = ps ] && [ "$3" = -H ] && [ "$4" = -o ] && [ "$5" = pid,ctpid ] || exit 98
+        #{'sleep 2.5' if fault == :mapping_delay}
         exec ruby #{Shellwords.join([native_source, proc_root, pid_file, id, fault.to_s, Process.pid.to_s])} "$6"
       SH
       File.write(File.join(bin, 'osctl'), shim)
       File.write(File.join(bin, 'cat'), <<~SH)
         #!/usr/bin/env bash
         set -eu
+        if [ "$#" = 0 ] && [ #{Shellwords.escape(fault.to_s)} = reap_delay ]; then
+          #{real_cat}
+          sleep 2.5
+          exit 0
+        fi
         [ "$#" != 0 ] || exec #{real_cat}
         if [ "$1" = /proc/#{Process.pid}/cgroup ]; then exec #{real_cat} "$@"; fi
         if [[ "$1" = /proc/*/cgroup ]]; then
@@ -325,6 +331,12 @@ RSpec.describe TestRunner::TestEvaluator do
         fi
         exec #{real_awk} "$@"
       SH
+      real_rm = ENV.fetch('PATH').split(':').map { |path| File.join(path, 'rm') }.find { |path| File.executable?(path) }
+      File.write(File.join(bin, 'rm'), <<~SH)
+        #!/usr/bin/env bash
+        #{'sleep 2.5' if fault == :cleanup_delay}
+        exec #{real_rm} "$@"
+      SH
       FileUtils.chmod(0o755, Dir[File.join(bin, '*')])
       guest = <<~SH
         printf '%s\\n' "$$" > #{Shellwords.escape(pid_file)}
@@ -332,16 +344,21 @@ RSpec.describe TestRunner::TestEvaluator do
         #{'exit 7' if fault == :early_exit}
         #{"printf 'native fixture warning' >&2" if fault == :stderr}
         #{"printf 'capture_surprise\\tunknown\\n'" if fault == :unknown_record}
+        #{"printf 'capture_phase\\tunknown\\tentry\\tbash_seconds_elapsed_coarse\\t0\\tunavailable\\n'" if fault == :unknown_phase}
+        #{"printf 'capture_phase\\tmapping\\texit\\tbash_seconds_elapsed_coarse\\tbogus\\t0\\n'" if fault == :malformed_phase}
         #{'exec 0<&-' if fault == :eof}
         #{'sleep 2' if fault == :guest_timeout}
         #{"printf 'capture_guest_pid\\\\t999\\\\n'" if fault == :malformed}
       SH
       # This read is synchronous while the exact shell PID is still alive.
       capture = <<~SH
+        #{'printf() { case "$1" in capture_phase*) return 9;; *) builtin printf "$@";; esac; }' if fault == :diagnostic_failure}
         capture() {
           kill -0 "$(#{real_cat} #{pid_file})" || return 1
-          #{'echo original-controller-read-error >&2; return 7' if fault == :read}
+          #{'echo original-controller-read-error >&2; return 7' if %i[read diagnostic_failure].include?(fault)}
+          #{'kill -TERM "$$"' if fault == :signal_read}
           #{'sleep 2' if fault == :host_timeout}
+          #{'sleep 2.5' if fault == :physical_read_delay}
           printf 'held\\t%s\\n' "$(#{real_cat} #{pid_file})"
         }
       SH
@@ -370,10 +387,18 @@ RSpec.describe TestRunner::TestEvaluator do
           [status.exitstatus || (128 + status.termsig), output]
         end
       end
+      # Leave enough time for the real Ruby producer to load before injecting a
+      # late phase. These test deadlines do not change production 30/45/60s.
+      host_seconds = if %i[mapping_delay physical_read_delay reap_delay cleanup_delay].include?(fault)
+                       2
+                     else
+                       fault == :host_timeout ? 0.2 : 6
+                     end
       begin
         result = context.runtime_capture(guest, capture, { 'unified' => { 'root' => '/owned/payload', 'private_root' => directory } },
                                          fields: [], init_pid: Process.pid, init_ticks:, init_membership:, pid_namespace: pid_ns,
-                                         namespace: cgroup_ns, guest_seconds: fault == :guest_timeout ? 0.2 : 4, host_seconds: fault == :host_timeout ? 0.2 : 6, outer_seconds: 8)
+                                         namespace: cgroup_ns, guest_seconds: fault == :guest_timeout ? 0.2 : 4,
+                                         host_seconds:, outer_seconds: 8)
         yield(result, nil, output, cancellation)
       rescue StandardError, Interrupt => e
         yield(nil, e, output, cancellation)
@@ -389,6 +414,34 @@ RSpec.describe TestRunner::TestEvaluator do
   end
 
   describe 'same-live-exec physical capture' do
+    %i[mapping_delay physical_read_delay reap_delay cleanup_delay].each do |fault|
+      it "rejects a host timeout at #{fault} without confusing reaping with success" do
+        local_capture(fault) do |result, error, output, _cancel|
+          expect(result).to be_nil
+          expect(error.message).to include('native controller capture failed (124)')
+          expect(error.message).to include(output)
+          expect(output).to include("capture_reaped\t1\n")
+          phase = { mapping_delay: 'mapping', physical_read_delay: 'physical_read', reap_delay: 'release_reap', cleanup_delay: 'final_cleanup' }.fetch(fault)
+          markers = output.lines.grep(/^capture_phase\t/).map { |line| line.chomp.split("\t") }
+          expect(markers.map { |row| row[1, 2] }).to include([phase, 'entry'], %w[finish entry], %w[finish exit])
+          expect(markers.map { |row| row[4].to_i }).to eq(markers.map { |row| row[4].to_i }.sort)
+          expect(output).not_to include("capture_phase\t#{phase}\texit") if %i[mapping_delay physical_read_delay].include?(fault)
+          if %i[reap_delay cleanup_delay].include?(fault)
+            expect(output).to match(/capture_guest_exit\t\d+\t0\n/)
+            expect(output).to include("capture_status\t0\n", "capture_mapping_outcome\tmatched\n")
+            expect(markers.last.values_at(1, 2, 5)).to eq(%w[finish exit 0])
+          end
+          expect(context.instance_variable_get(:@runtime_capture_failure)).to be_nil
+          expect(machine.instance_variable_get(:@runtime_virtualization_cleanup_failure)).to be_nil
+          allow(machine).to receive(:succeeds).and_return([0, 'peer ran'])
+          peer = context.clone
+          peer.instance_variable_set(:@runtime_ct, 'healthy-peer')
+          expect(peer.runtime_exec(['true'])).to eq('peer ran')
+          expect { context.runtime_limits(:setup) }.not_to raise_error
+        end
+      end
+    end
+
     it 'holds the same shell through physical read then releases and reaps both processes' do
       local_capture do |result, error, output, _cancel|
         expect(error).to be_nil
@@ -401,6 +454,18 @@ RSpec.describe TestRunner::TestEvaluator do
         expect(proof.fetch('capture_mapping_status')).to eq(['0'])
         expect(proof.fetch('capture_mapping_outcome')).to eq(['matched'])
         expect(output).to include("capture_reaped\t1")
+        phases = output.lines.grep(/^capture_phase\t/).map { |line| line.chomp.split("\t") }
+        expected_phases = [
+          %w[mapping entry], %w[mapping exit], %w[physical_read entry], %w[physical_read exit],
+          %w[release_reap entry], %w[finish entry], %w[release_reap exit],
+          %w[final_cleanup entry], %w[final_cleanup exit], %w[finish exit]
+        ]
+        expect(phases.map { |row| row[1, 2] }).to eq(expected_phases)
+        expect(phases.map { |row| row[3] }.uniq).to eq(['bash_seconds_elapsed_coarse'])
+        expect(phases.map { |row| row[4].to_i }).to eq(phases.map { |row| row[4].to_i }.sort)
+        expect(phases.last.last).to eq('0')
+        expect(records).not_to include('capture_phase')
+        expect(proof).not_to have_key('capture_phase')
       end
     end
 
@@ -421,13 +486,18 @@ RSpec.describe TestRunner::TestEvaluator do
       end
     end
 
-    %i[early_exit eof absent duplicate wrong_pid nested_namespace mapping_malformed mapping_zero mapping_zero_ct mapping_status malformed unknown_record startticks membership namespace read guest_timeout host_timeout cancel].each do |fault|
+    %i[early_exit eof absent duplicate wrong_pid nested_namespace mapping_malformed mapping_zero mapping_zero_ct mapping_status malformed unknown_record unknown_phase malformed_phase startticks membership namespace read diagnostic_failure signal_read guest_timeout host_timeout cancel].each do |fault|
       it "preserves #{fault} failure and reaps its exact owned pipe/processes" do
         local_capture(fault) do |_result, error, output, cancellation|
           expect(error).not_to be_nil
           expect(error).to equal(cancellation) if fault == :cancel
-          if fault == :read
+          if %i[read diagnostic_failure].include?(fault)
             expect(error.message).to include('original-controller-read-error', 'native controller capture failed (7)')
+          end
+          expect(output).not_to include("capture_phase\t") if fault == :diagnostic_failure
+          if %i[read mapping_status].include?(fault)
+            code = fault == :read ? 7 : 19
+            expect(output).to match(/capture_phase\tfinish\texit\tbash_seconds_elapsed_coarse\t\d+\t#{code}\n/)
           end
           expect(error.message).to include('native task mapping missing') if fault == :absent
           expect(error.message).to include('native task mapping duplicate') if fault == :duplicate
@@ -436,6 +506,12 @@ RSpec.describe TestRunner::TestEvaluator do
           expect(error.message).to include('capture identity changed') if %i[startticks membership namespace wrong_pid nested_namespace].include?(fault)
           expect(error.message).to include('capture ended before ready') if %i[early_exit guest_timeout].include?(fault)
           expect(error.message).to include('unknown capture receipt') if fault == :unknown_record
+          expect(error.message).to include('malformed capture phase diagnostic') if %i[unknown_phase malformed_phase].include?(fault)
+          if fault == :signal_read
+            expect(error.message).to include('native controller capture failed (143)')
+            expect(output).to match(/capture_phase\ttrap_TERM\tentry\tbash_seconds_elapsed_coarse\t\d+\t143\n/)
+            expect(output).to match(/capture_phase\tfinish\texit\tbash_seconds_elapsed_coarse\t\d+\t143\n/)
+          end
           expect(output).to include("capture_guest_exit\t") unless fault == :cancel
           expect(output).to include('capture_status')
           if %i[absent duplicate mapping_malformed mapping_zero mapping_zero_ct mapping_status nested_namespace].include?(fault)
