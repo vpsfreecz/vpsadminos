@@ -17,6 +17,7 @@ import ../make-test.nix (
   in
   {
     name = "declarative-containers";
+    schedulingCost = 1;
 
     description = ''
       Test declarative containers

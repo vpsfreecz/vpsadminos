@@ -5,10 +5,6 @@
       "targetId": "configured-6-12-48-4f21727cba98",
       "exclusions": [
         {
-          "path": "kernel/misc#misc-attrs",
-          "reason": "target-prerequisite:native-idmapped-file-attributes"
-        },
-        {
           "path": "kernel/vpsadminos#misc-attrs",
           "reason": "target-prerequisite:native-idmapped-file-attributes"
         },

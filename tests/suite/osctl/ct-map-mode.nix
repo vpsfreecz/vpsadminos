@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-map-mode";
+    schedulingCost = 5;
 
     description = ''
       Test osctl ct map mode

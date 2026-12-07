@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-mounts-races";
+    schedulingCost = 1;
 
     description = ''
       Adversarial live-mount activation: container init death and

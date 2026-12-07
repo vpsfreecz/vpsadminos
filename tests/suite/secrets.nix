@@ -2,6 +2,7 @@ import ../make-test.nix (
   { pkgs }:
   {
     name = "secrets";
+    schedulingCost = 1;
 
     description = ''
       Test secrets passed through `system.secretsDir`

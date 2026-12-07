@@ -332,6 +332,7 @@ import ../../make-test.nix (
   in
   {
     name = "zfs-large-folios";
+    schedulingCost = 1;
 
     description = ''
       Verify that ZFS advertises and actually receives large page-cache folios.

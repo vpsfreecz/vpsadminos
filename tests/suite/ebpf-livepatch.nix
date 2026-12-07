@@ -38,6 +38,7 @@ import ../make-test.nix (
   in
   {
     name = "ebpf-livepatch";
+    schedulingCost = 1;
 
     description = ''
       Test eBPF livepatch program registry and kernel version rules

@@ -49,6 +49,7 @@ import ../../make-test.nix (
   in
   {
     name = "crashdump-default";
+    schedulingCost = 1;
 
     description = ''
       Test that the default crashdump initrd stays lean and the crash kernel can

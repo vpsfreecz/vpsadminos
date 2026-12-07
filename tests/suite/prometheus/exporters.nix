@@ -91,6 +91,7 @@ import ../../make-test.nix (
   in
   {
     name = "prometheus-exporters";
+    schedulingCost = 1;
 
     description = ''
       Test Prometheus exporters

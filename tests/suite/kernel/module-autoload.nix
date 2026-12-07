@@ -14,6 +14,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-module-autoload";
+    schedulingCost = 5;
 
     description = ''
       Test kernel module autoloading from containers

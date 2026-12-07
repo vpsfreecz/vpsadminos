@@ -619,8 +619,8 @@ needed.
 Ordinary CI uses `kernel/vpsadminos` for `misc-attrs`, `misc-mknod`, `misc-nice`,
 `misc-oom-kill`, `misc-proc`, `tmpfs-cgroups-v1`, `tmpfs-cgroups-v2` and `uptime`.
 The duplicate split tests remain available as direct diagnostics without the
-`ci` tag, for example `./test-runner.sh test kernel/misc`. In a workflow dispatch
-that applies `-t ci`, select the umbrella script instead, such as
+`ci` tag, for example `./test-runner.sh test 'kernel/misc#*'`. In a workflow
+dispatch that applies `-t ci`, select the umbrella script instead, such as
 `kernel/vpsadminos#misc-attrs`; the split selector does not match that tag.
 Unique CPU-view-v2 stable/unstable affinity, syslogns and release-specific tests
 keep their existing selectors and coverage.

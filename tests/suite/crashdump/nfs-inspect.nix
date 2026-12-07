@@ -12,6 +12,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "crashdump-nfs-inspect";
+    schedulingCost = 5;
 
     description = ''
       Test that the crash initrd can mount a ZFS sharenfs NFSv4 export and

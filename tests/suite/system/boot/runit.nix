@@ -10,6 +10,7 @@ import ../../../make-test.nix (
   in
   {
     name = "system-boot-runit";
+    schedulingCost = 1;
 
     description = ''
       Test runit service generation

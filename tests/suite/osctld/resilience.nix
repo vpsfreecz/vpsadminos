@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctld-resilience";
+    schedulingCost = 20;
 
     description = ''
       Test osctld resilience to unexpected container state

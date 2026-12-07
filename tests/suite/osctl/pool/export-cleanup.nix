@@ -2,6 +2,7 @@ import ../../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-pool-export-cleanup";
+    schedulingCost = 1;
 
     description = ''
       Test that users/groups/containers are removed on pool export

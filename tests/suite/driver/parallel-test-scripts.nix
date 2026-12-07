@@ -24,6 +24,7 @@ import ../../make-test.nix (
   in
   {
     name = "driver-parallel-test-scripts";
+    schedulingCost = 1;
 
     description = ''
       Test that test scripts can be run in parallel

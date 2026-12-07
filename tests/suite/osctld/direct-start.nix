@@ -21,6 +21,7 @@ import ../../make-test.nix (
   in
   {
     name = "osctld-direct-start";
+    schedulingCost = 5;
     description = "Trusted legacy hooks support direct lxc-start without run identity environment";
     tags = [ "ci" ];
     machine = import ../../machines/vpsadminos/with-tank.nix {

@@ -98,6 +98,7 @@ import ../../make-test.nix (
   in
   {
     name = testName;
+    schedulingCost = 20;
 
     description = ''
       Test vpsAdminOS installation from ISO and management using vpsAdminOS tools

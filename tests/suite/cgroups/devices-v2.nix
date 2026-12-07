@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "cgroups-devices-v2";
+    schedulingCost = 5;
 
     description = ''
       Test device access on cgroupv2

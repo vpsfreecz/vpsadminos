@@ -5,12 +5,13 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-misc";
+    schedulingCost = 5;
 
     description = ''
       Test miscellaneous vpsAdminOS kernel behavior
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
     testScriptJobs = 6;
 
     machines.cgv2 = common.mkMachine { cgroupsVersion = 2; };

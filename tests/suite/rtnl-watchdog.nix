@@ -7,6 +7,7 @@ import ../make-test.nix (
   in
   {
     name = "rtnl-watchdog";
+    schedulingCost = 5;
     description = "RTNL request responsiveness and guarded oomd actions";
     tags = [ "ci" ];
 

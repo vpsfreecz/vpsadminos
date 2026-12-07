@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "zfs-ugidmap";
+    schedulingCost = 1;
 
     description = ''
       Test ZFS UID/GID mapping patch

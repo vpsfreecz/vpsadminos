@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "zfs-mmap-write-truncate";
+    schedulingCost = 1;
 
     description = ''
       Verify faulted mmap-source writes finish and release their range locks.

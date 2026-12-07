@@ -1,5 +1,6 @@
 {
   distribution,
+  schedulingCost ? 10,
   tests,
 }:
 import ../../make-test.nix (
@@ -434,6 +435,7 @@ import ../../make-test.nix (
   in
   {
     name = "podman-${distribution}";
+    inherit schedulingCost;
 
     description = ''
       Test Podman on ${distribution}

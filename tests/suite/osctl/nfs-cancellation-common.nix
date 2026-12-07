@@ -82,6 +82,7 @@ let
 in
 {
   inherit name description;
+  schedulingCost = 50;
   tags = [ "ci" ];
   machine = machine // {
     modules = (machine.modules or [ ]) ++ [

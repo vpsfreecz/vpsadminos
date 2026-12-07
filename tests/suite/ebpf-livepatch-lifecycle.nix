@@ -30,6 +30,7 @@ import ../make-test.nix (
   in
   {
     name = "ebpf-livepatch-lifecycle";
+    schedulingCost = 1;
 
     description = ''
       Test eBPF livepatch reconciliation across configuration switches

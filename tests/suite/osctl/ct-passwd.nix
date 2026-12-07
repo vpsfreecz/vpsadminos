@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-passwd";
+    schedulingCost = 1;
 
     description = ''
       Test osctl ct passwd

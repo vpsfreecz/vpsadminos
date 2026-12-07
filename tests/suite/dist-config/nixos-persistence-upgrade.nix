@@ -353,6 +353,7 @@ import ../../make-test.nix (
   in
   {
     name = "dist-config-nixos-persistence-upgrade";
+    schedulingCost = 50;
     description = "Pinned old-to-new NixOS persistence input adoption with real legacy allocation";
     tags = [ "ci" ];
     machine = import ../../machines/vpsadminos/with-tank.nix {

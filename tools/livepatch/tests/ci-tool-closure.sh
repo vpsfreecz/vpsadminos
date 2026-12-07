@@ -275,10 +275,6 @@ jq -e '
   and .targets[0].targetId == "configured-6-12-48-4f21727cba98"
   and .targets[0].exclusions == [
     {
-      path: "kernel/misc#misc-attrs",
-      reason: "target-prerequisite:native-idmapped-file-attributes"
-    },
-    {
       path: "kernel/vpsadminos#misc-attrs",
       reason: "target-prerequisite:native-idmapped-file-attributes"
     },
@@ -306,7 +302,6 @@ jq -n '{
   }]
 }' >"$compatibility_capture"
 jq -n '[
-  {path: "kernel/misc#misc-attrs", status: "eligible", reason: "eligible"},
   {path: "kernel/vpsadminos#misc-attrs", status: "eligible", reason: "eligible"},
   {path: "zfs/mmap-write-truncate", status: "eligible", reason: "eligible"},
   {path: "zfs/block-cloning-corruption", status: "eligible", reason: "eligible"}
@@ -316,8 +311,8 @@ jq -n '[
   path: "synthetic/excluded-\(.)", status: "excluded", reason: "no-vpsadminos"
 }]' >"$compatibility_inventory"
 jq -e '
-  length == 319
-  and ([.[] | select(.status == "eligible")] | length) == 291
+  length == 318
+  and ([.[] | select(.status == "eligible")] | length) == 290
   and ([.[] | select(.status == "excluded")] | length) == 28
 ' "$compatibility_inventory" >/dev/null
 env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
@@ -327,14 +322,9 @@ env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_tra
   --registry "$target_compatibility_registry" \
   --output "$compatibility_output"
 jq -e '
-  length == 319
+  length == 318
   and ([.[] | select(.status == "eligible")] | length) == 287
-  and ([.[] | select(.status == "excluded")] | length) == 32
-  and ([.[] | select(
-    .path == "kernel/misc#misc-attrs"
-    and .status == "excluded"
-    and .reason == "target-prerequisite:native-idmapped-file-attributes"
-  )] | length) == 1
+  and ([.[] | select(.status == "excluded")] | length) == 31
   and ([.[] | select(
     .path == "kernel/vpsadminos#misc-attrs"
     and .status == "excluded"
@@ -443,12 +433,12 @@ expect_compatibility_refusal duplicate-inventory-path \
 expect_compatibility_refusal missing-inventory-path \
   "$compatibility_capture" \
   "$(mutated_json missing-inventory-path \
-    'map(select(.path != "kernel/misc#misc-attrs"))' "$compatibility_inventory")" \
+    'map(select(.path != "kernel/vpsadminos#misc-attrs"))' "$compatibility_inventory")" \
   "$target_compatibility_registry"
 expect_compatibility_refusal ineligible-mapped-path \
   "$compatibility_capture" \
   "$(mutated_json ineligible-mapped-path \
-    'map(if .path == "kernel/misc#misc-attrs" then .status = "excluded" | .reason = "no-vpsadminos" else . end)' \
+    'map(if .path == "kernel/vpsadminos#misc-attrs" then .status = "excluded" | .reason = "no-vpsadminos" else . end)' \
     "$compatibility_inventory")" \
   "$target_compatibility_registry"
 expect_compatibility_refusal malformed-inventory-row \

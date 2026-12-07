@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs, distributions }:
   {
     name = "dist-config-start-stop";
+    schedulingCost = 20;
 
     description = ''
       Test that containers can be started/stopped

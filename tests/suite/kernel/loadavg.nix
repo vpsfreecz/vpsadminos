@@ -6,6 +6,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-loadavg";
+    schedulingCost = 20;
 
     description = ''
       Test load average virtualization

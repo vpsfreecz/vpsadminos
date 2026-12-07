@@ -5,12 +5,13 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-uptime";
+    schedulingCost = 5;
 
     description = ''
       Test container uptime virtualization
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
     testScriptJobs = 6;
 
     machines.cgv2 = common.mkMachine { cgroupsVersion = 2; };

@@ -184,6 +184,7 @@ import ../../make-test.nix (
   in
   {
     name = "osctl-ct-console";
+    schedulingCost = 1;
 
     description = ''
       Test osctl ct console

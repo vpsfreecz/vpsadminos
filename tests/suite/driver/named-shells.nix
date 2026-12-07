@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "driver-named-shells";
+    schedulingCost = 1;
 
     description = ''
       Test named machine shells

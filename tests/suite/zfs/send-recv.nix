@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "zfs-send-recv";
+    schedulingCost = 5;
     description = "Two-hop full and incremental ZFS sends across equal and different ashifts";
     tags = [
       "ci"

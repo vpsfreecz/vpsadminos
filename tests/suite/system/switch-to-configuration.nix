@@ -88,6 +88,7 @@ import ../../make-test.nix (
   in
   {
     name = "system-switch-to-configuration";
+    schedulingCost = 1;
 
     description = ''
       Test switch-to-configuration service restart decisions

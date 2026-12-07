@@ -2,6 +2,7 @@ import ../make-test.nix (
   { pkgs }:
   {
     name = "defaults";
+    schedulingCost = 1;
 
     description = ''
       Test expected default vpsAdminOS configuration

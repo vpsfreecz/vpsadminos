@@ -2,6 +2,7 @@ import ../../../make-test.nix (
   { pkgs }:
   {
     name = "system-boot-stage-2";
+    schedulingCost = 1;
 
     description = ''
       Test vpsAdminOS stage 2 boot initialization

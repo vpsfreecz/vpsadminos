@@ -19,6 +19,7 @@ import ../../make-test.nix (
   in
   {
     name = "driver-disk-preservation";
+    schedulingCost = 5;
     description = "Verify disk preservation and explicit resets on both VM drivers";
     tags = [ "ci" ];
 

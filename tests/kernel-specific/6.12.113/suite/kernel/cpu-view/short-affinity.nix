@@ -16,6 +16,7 @@ import ../../../../../make-test.nix (
   in
   {
     name = "kernel-cpu-view-short-affinity";
+    schedulingCost = 1;
     description = "Native and livepatched short-buffer CPU affinity on 6.12.113";
     tags = [ "ci" ];
 

@@ -1,8 +1,13 @@
-{ name, config }:
+{
+  name,
+  config,
+  schedulingCost ? 10,
+}:
 import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-exec-${name}";
+    inherit schedulingCost;
 
     description = ''
       Test osctl ct exec
