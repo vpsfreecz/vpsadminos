@@ -11,6 +11,7 @@ RSpec.describe TestRunner::Test do
       attempts: 2,
       expect_failure: true,
       test_script_jobs: 3,
+      scheduling_cost: 20,
       resources: {
         'machines' => 2,
         'memoryMiB' => 16 * 1024,
@@ -28,6 +29,7 @@ RSpec.describe TestRunner::Test do
     expect(test.attempts).to eq(2)
     expect(test.expect_failure).to be(true)
     expect(test.test_script_jobs).to eq(3)
+    expect(test.scheduling_cost).to eq(20)
     expect(test.resources.machines).to eq(2)
     expect(test.resources.memory_mib).to eq(16 * 1024)
     expect(test.resources.shm_mib).to eq(16 * 1024)
@@ -35,6 +37,18 @@ RSpec.describe TestRunner::Test do
     expect(test.resources.cpus).to eq(8)
     expect(test.tags).to eq(['smoke'])
     expect(test.labels).to eq('tier' => '1')
+  end
+
+  it 'defaults missing legacy scheduling metadata to the middle rank' do
+    expect(described_class.new(path: 'suite/legacy', test_scripts: {}).scheduling_cost).to eq(10)
+  end
+
+  [nil, 0, -1, 1.5, '20', true].each do |cost|
+    it "rejects an explicit invalid scheduling cost #{cost.inspect}" do
+      expect do
+        build_test(path: 'suite/invalid', scheduling_cost: cost)
+      end.to raise_error(ArgumentError, %r{suite/invalid.*schedulingCost must be a positive integer})
+    end
   end
 
   it 'collapses a lone default script to a singleton path' do

@@ -18,6 +18,31 @@ RSpec.describe TestRunner::Cli::App do
     expect(description).not_to include('memory admission')
   end
 
+  [[], ['--test-order', 'random']].each do |flags|
+    it "parses parent test ordering #{flags.inspect}" do
+      selected = nil
+      allow(TestRunner::Cli::Command).to receive(:run).and_call_original
+      allow(TestRunner::Cli::Command).to receive(:run).with(:test).and_return(
+        proc { |_global, opts, _args| selected = opts }
+      )
+
+      expect(described_class.get.run(['test', *flags])).to eq(0)
+      expect(selected.fetch('test-order')).to eq(flags.empty? ? 'cost-random' : 'random')
+    end
+  end
+
+  it 'rejects unknown parent test ordering before running tests' do
+    entered = false
+    action = proc { entered = true }
+    allow(TestRunner::Cli::Command).to receive(:run).and_call_original
+    allow(TestRunner::Cli::Command).to receive(:run).with(:test).and_return(action)
+
+    capture_stderr do
+      expect(described_class.get.run(['test', '--test-order', 'invalid'])).not_to eq(0)
+    end
+    expect(entered).to be(false)
+  end
+
   [[], ['--prebuild'], ['--no-prebuild']].each do |flags|
     it "parses prebuild selection #{flags.inspect} with an opt-in default" do
       selected = nil

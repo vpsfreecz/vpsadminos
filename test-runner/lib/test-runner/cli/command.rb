@@ -36,6 +36,7 @@ module TestRunner
         state_dir:,
         jobs: test_jobs(test_scripts),
         jobs_auto: jobs_auto?,
+        test_order: opts.fetch('test-order', 'cost-random'),
         max_memory_mib: opts['max-memory-mib'],
         max_shm_mib: opts['max-shm-mib'],
         max_cpus: opts['max-cpus'],

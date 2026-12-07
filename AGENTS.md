@@ -60,6 +60,11 @@
   release or module ABI from the stable selector and selected kernel package,
   not a version literal or the guest's `uname`. See
   [Stable-kernel NFS cancellation CI](docs/os/testing.md#stable-kernel-nfs-cancellation-ci).
+- Review the whole-parent `schedulingCost` when adding tests or changing their
+  runtime behavior. Use the shared bands and completed CI evidence described in
+  [Maintaining scheduling costs](docs/os/testing.md#maintaining-scheduling-costs);
+  unknown tests default to `10`. Preserve equal-cost random groups and test
+  resources, assertions and timeouts.
 - Pin only when stable cannot exercise an exact-target livepatch or a
   release-specific regression. Explain the target and why stable is insufficient
   in the owning registration. Keep private test files together in

@@ -27,6 +27,7 @@ module TestRunner
     # @option opts [String] :state_dir
     # @option opts [Integer] :jobs
     # @option opts [Boolean] :jobs_auto
+    # @option opts [String] :test_order cost-random or random
     # @option opts [Integer] :default_timeout
     # @option opts [Boolean] :stop_on_failure
     # @option opts [Boolean] :destructive
@@ -38,6 +39,11 @@ module TestRunner
     def initialize(test_scripts, **opts)
       @test_scripts = test_scripts
       @opts = opts
+      @test_order = opts.fetch(:test_order, 'cost-random')
+      unless %w[cost-random random].include?(@test_order)
+        raise ArgumentError, 'test-order must be cost-random or random'
+      end
+
       @workers = []
       @pending = []
       @results = []
@@ -70,6 +76,7 @@ module TestRunner
       )
       log("Resource detection: #{resource_pool.capacity_status}")
       log("Resource limits: #{resource_pool.status}")
+      log("Test order: #{test_order}")
       log("State directory is #{state_dir}")
       t1 = Time.now
 
@@ -154,6 +161,7 @@ module TestRunner
                 :resource_monitor_cv,
                 :running_tests,
                 :status_interval,
+                :test_order,
                 :status_monitor_mutex,
                 :status_monitor_cv
 
@@ -165,7 +173,15 @@ module TestRunner
         tests[ts.test] << ts
       end
 
-      tests.to_a.shuffle!.each_with_index do |(test, scripts), i|
+      ordered_tests = if test_order == 'random'
+                        tests.to_a.shuffle
+                      else
+                        tests.group_by { |test, _scripts| test.scheduling_cost }
+                             .sort_by { |cost, _group| -cost }
+                             .flat_map { |_cost, group| group.shuffle }
+                      end
+
+      ordered_tests.each_with_index do |(test, scripts), i|
         @pending << [i, test, scripts.shuffle!]
       end
 

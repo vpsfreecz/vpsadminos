@@ -22,6 +22,7 @@ RSpec.describe TestRunner::TestList do
           'attempts' => 1,
           'expectFailure' => false,
           'testScriptJobs' => 2,
+          'schedulingCost' => 50,
           'resources' => {
             'machines' => 1,
             'memoryMiB' => 2048,
@@ -40,6 +41,7 @@ RSpec.describe TestRunner::TestList do
 
     expect(tests.map(&:path)).to eq(['suite/a'])
     expect(tests.first.test_script_jobs).to eq(2)
+    expect(tests.first.scheduling_cost).to eq(50)
     expect(tests.first.resources.memory_mib).to eq(2048)
   end
 
@@ -63,6 +65,17 @@ RSpec.describe TestRunner::TestList do
     test = described_class.new.by_path('suite/a')
 
     expect(test.path).to eq('suite/a')
+    expect(test.scheduling_cost).to eq(10)
+  end
+
+  it 'rejects explicit invalid scheduling metadata during discovery' do
+    allow(nix).to receive(:eval_test_meta).with('suite/invalid').and_return(
+      JSON.dump('schedulingCost' => nil)
+    )
+
+    expect do
+      described_class.new.by_path('suite/invalid')
+    end.to raise_error(ArgumentError, %r{suite/invalid.*schedulingCost})
   end
 
   it 'filters tests with the given block' do

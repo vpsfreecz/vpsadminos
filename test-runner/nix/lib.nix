@@ -119,6 +119,7 @@ let
           labels
           ;
         testScriptJobs = t.test.config.testScriptJobs or 1;
+        schedulingCost = t.test.config.schedulingCost or 10;
         resources = testResources t.test.config;
         testScripts = testScriptsMeta t.test.config;
       }
@@ -134,6 +135,7 @@ let
           labels
           ;
         testScriptJobs = t.test.config.testScriptJobs or 1;
+        schedulingCost = t.test.config.schedulingCost or 10;
         resources = testResources t.test.config;
         testScripts = testScriptsMeta t.test.config;
       }
