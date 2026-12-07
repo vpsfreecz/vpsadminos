@@ -283,7 +283,7 @@ if [[ -n "$changed_paths" ]]; then
         tests/make-test.nix|tests/test-configs/ci.nix|tests/test-configs/livepatch-regression.nix|\
         tests/configs/vpsadminos/base.nix|tests/configs/vpsadminos/livepatch*.nix|tests/machines/vpsadminos/*|\
         tests/suite/kernel/livepatch*.nix|tests/suite/kernel/livepatch*/*|\
-        tests/suite/upgrade/impermanence-from-2abbe3cc1c10.nix|tools/livepatch/*)
+        tools/livepatch/*)
           shared=true
           ;;
       esac
