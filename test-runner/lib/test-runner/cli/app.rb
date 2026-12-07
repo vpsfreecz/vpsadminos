@@ -58,6 +58,9 @@ module TestRunner::Cli
         c.desc 'How many tests to run in parallel, or auto'
         c.flag %w[j jobs], default_value: '1'
 
+        c.desc 'Parent test order: descending cost with random ties, or uniform random'
+        c.flag 'test-order', default_value: 'cost-random', must_match: %w[cost-random random]
+
         c.desc 'Build selected test images before starting VMs; disabling keeps the test cache and runtime resource scheduling'
         c.switch 'prebuild', default_value: false
 

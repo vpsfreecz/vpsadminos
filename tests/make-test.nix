@@ -77,6 +77,14 @@ let
   ];
 
   testAttrs = testFn ({ pkgs = nixpkgs; } // forwardedArgs // effectiveTestArgs);
+  schedulingCost =
+    let
+      cost = testAttrs.schedulingCost or 10;
+    in
+    if builtins.isInt cost && cost > 0 then
+      cost
+    else
+      throw "Test '${testAttrs.name}' schedulingCost must be a positive integer";
   livepatchRegressionEnabled = testConfig.livepatchRegression.enable or false;
   livepatchRegressionFixture = (testAttrs.labels or { }).livepatchRegressionFixture or null;
   livepatchAutoloadReadinessEnabled = testConfig.livepatchAutoloadReadiness.enable or false;
@@ -434,7 +442,7 @@ let
     inherit (testAttrs) name description;
     expectFailure = testAttrs.expectFailure or false;
     attempts = testAttrs.attempts or 1;
-    inherit testScriptJobs;
+    inherit testScriptJobs schedulingCost;
     machines = machineTestConfigs;
     tags = testAttrs.tags or [ ];
     labels =

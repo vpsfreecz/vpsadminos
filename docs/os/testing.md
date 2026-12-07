@@ -565,10 +565,65 @@ setting.
 
 ### Runtime resource scheduling
 
+Parents are queued in descending `schedulingCost` groups, with uniform random
+order within each equal-cost group. The order is chosen once per invocation;
+resource waits and retries do not reshuffle it. Scripts within a parent and
+their examples retain their own random ordering. Use
+`./test-runner.sh test --test-order random` to restore uniform parent ordering.
+
 The scheduler budgets RAM, `/dev/shm` and CPUs across concurrent tests. If no
 pending test fits and no test is running, it warns and runs one test alone,
 even when that test exceeds a budget. Guest memory, CPU counts and shared-memory
 requests are unchanged. The test may exhaust the host or fail from OOM.
+
+The scheduler starts the first pending parent that fits. A lower-cost parent
+can therefore start while a higher-cost parent waits for resources; a cost
+group is not a barrier. Image preparation and its memory admission are unchanged.
+
+#### Maintaining scheduling costs
+
+Set `schedulingCost` on the parent test definition when its usual execution is
+shorter or longer than the default. It must be a positive integer and defaults
+to `10`, including for metadata from older frameworks. It is an ordinal rank;
+ratios have no meaning and the value does not change resources or timeouts.
+
+| Cost | Typical successful whole-parent execution |
+| ---: | --- |
+| 1 | At most 2 minutes |
+| 5 | Over 2 through 5 minutes |
+| 10 (default) | Over 5 through 15 minutes, or not yet measured |
+| 20 | Over 15 through 30 minutes |
+| 50 | Over 30 minutes |
+
+These bands guide manual classification, not pass/fail duration limits. Keep
+substantial equal-cost groups so tests of comparable length retain random
+order. A focused script selection keeps the parent's rank; do not multiply it
+by scripts, examples, protocol variants, cycles or retry attempts.
+
+Review the cost when adding a test or changing its fixture, setup, scripts,
+repetitions or other runtime-relevant behavior. Use existing completed CI
+parent results, excluding queue and image-preparation time. Prefer several
+comparable successful full-parent runs and a typical value; do not sum concurrent
+script times. A cheap focused subset does not establish a cheap full parent.
+Fixture changes and different runner capacities can invalidate older timings.
+
+Record the run/attempt, source revision, full-parent coverage, observed execution
+range and classification reason in normal change-review evidence. Unknown tests
+remain at `10`; do not launch an expensive run solely to assign a rank when
+existing evidence suffices. Do not alter VM resources, deadlines or assertions
+to reach a preferred rank. No runtime-duration registry or automatic updater is
+needed.
+
+### Kernel diagnostic selectors
+
+Ordinary CI uses `kernel/vpsadminos` for `misc-attrs`, `misc-mknod`, `misc-nice`,
+`misc-oom-kill`, `misc-proc`, `tmpfs-cgroups-v1`, `tmpfs-cgroups-v2` and `uptime`.
+The duplicate split tests remain available as direct diagnostics without the
+`ci` tag, for example `./test-runner.sh test kernel/misc`. In a workflow dispatch
+that applies `-t ci`, select the umbrella script instead, such as
+`kernel/vpsadminos#misc-attrs`; the split selector does not match that tag.
+Unique CPU-view-v2 stable/unstable affinity, syslogns and release-specific tests
+keep their existing selectors and coverage.
 
 ## Expected failure
 A test can be expected to fail. The failure is shown, but it does not result

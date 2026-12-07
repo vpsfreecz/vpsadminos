@@ -30,6 +30,9 @@ module TestRunner
     # @return [Integer]
     attr_reader :test_script_jobs
 
+    # @return [Integer] whole-test scheduling rank
+    attr_reader :scheduling_cost
+
     # @return [TestResources]
     attr_reader :resources
 
@@ -54,6 +57,11 @@ module TestRunner
       @attempts = opts[:attempts]
       @expect_failure = opts[:expect_failure]
       @test_script_jobs = opts[:test_script_jobs] || 1
+      @scheduling_cost = opts.fetch(:scheduling_cost, 10)
+      unless @scheduling_cost.is_a?(Integer) && @scheduling_cost > 0
+        raise ArgumentError, "Test #{path.inspect} schedulingCost must be a positive integer"
+      end
+
       @resources = TestResources.from_h(opts[:resources])
       @tags = opts[:tags]
       @labels = opts[:labels]

@@ -58,6 +58,16 @@ selected tests and reporting results.
       runner starts enough scheduler workers for all selected tests and lets
       resource reservations decide how many VMs can actually run.
 
+    `--test-order` `cost-random`|`random`
+      Parent test ordering; defaults to `cost-random`. Queue tests in descending
+      `schedulingCost` groups, uniformly shuffling each equal-cost group once.
+      Missing metadata defaults to rank `10`; explicit costs must be positive
+      integers. `random` restores uniform parent ordering. Scripts within a
+      parent retain their random order. Focused script selections keep their
+      parent's rank. Resource admission may backfill a lower-cost fitting test
+      while a higher-cost one waits; costs do not change resource reservations,
+      image preparation, timeouts or retry behavior.
+
     `--prebuild`, `--no-prebuild`
       Build selected test JSON and image closures before starting any selected
       VM. Runtime and retries load the exact prepared configurations without

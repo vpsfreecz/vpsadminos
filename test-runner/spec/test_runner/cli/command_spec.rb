@@ -72,6 +72,7 @@ RSpec.describe TestRunner::Cli::Command do
       state_dir: File.join(ENV['TMPDIR'] || '/tmp', 'os-test-runner'),
       jobs: 2,
       jobs_auto: false,
+      test_order: 'cost-random',
       max_memory_mib: nil,
       max_shm_mib: nil,
       max_cpus: nil,
@@ -131,6 +132,31 @@ RSpec.describe TestRunner::Cli::Command do
       scripts,
       hash_including(status_interval: '60', verbose: true)
     )
+  end
+
+  [false, true].each do |prebuild|
+    it "passes uniform ordering without changing selection or preparation (prebuild=#{prebuild})" do
+      scripts = [build_test_script]
+      executor = instance_double(TestRunner::Executor, run: [])
+      stub_test_script_list(scripts)
+      allow(TestRunner::Executor).to receive(:new).and_return(executor)
+      if prebuild
+        preparation = instance_double(TestRunner::Prebuild)
+        pool = instance_double(TestRunner::ResourcePool, refresh_capacity: false)
+        allow(TestRunner::ResourcePool).to receive(:from_options).and_return(pool)
+        allow(TestRunner::Prebuild).to receive(:new).and_return(preparation)
+        allow(preparation).to receive(:open).and_yield({})
+      end
+
+      described_class.new({}, opts.merge('test-order' => 'random', 'prebuild' => prebuild), []).test
+
+      expect(TestRunner::Executor).to have_received(:new).with(scripts, hash_including(test_order: 'random'))
+      if prebuild
+        expect(TestRunner::Prebuild).to have_received(:new).with(
+          scripts, hash_excluding(:test_order)
+        )
+      end
+    end
   end
 
   [false, true].each do |fresh|

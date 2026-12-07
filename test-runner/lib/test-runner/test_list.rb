@@ -57,6 +57,7 @@ module TestRunner
         attempts: data['attempts'],
         expect_failure: data['expectFailure'],
         test_script_jobs: data['testScriptJobs'],
+        scheduling_cost: data.fetch('schedulingCost', 10),
         resources: data['resources'],
         tags: data['tags'],
         labels: data['labels'],

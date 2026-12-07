@@ -192,6 +192,65 @@ RSpec.describe TestRunner::Executor do
     )
   end
 
+  describe 'parent ordering' do
+    def seeded_executor(scripts, seed:, **opts)
+      previous_seed = srand(seed)
+      build_executor(scripts, **opts)
+    ensure
+      srand(previous_seed)
+    end
+
+    let(:ranked_tests) do
+      [5, 50, 20, 10, 50, 20, 20].each_with_index.map do |cost, index|
+        build_test(path: "suite/#{index}", scheduling_cost: cost)
+      end
+    end
+
+    it 'orders exact cost groups descending and uniformly shuffles each group once' do
+      scripts = ranked_tests.map { |test| build_test_script(test) }
+      random = Random.new(1234)
+      expected = [50, 20, 10, 5].flat_map do |cost|
+        ranked_tests.select { |test| test.scheduling_cost == cost }.shuffle(random:)
+      end
+      executor = seeded_executor(scripts, seed: 1234)
+      queued = executor.send(:pending).map { |_index, test, _scripts| test }
+
+      expect(queued).to eq(expected)
+      expect(queued.map(&:scheduling_cost)).to eq([50, 50, 20, 20, 20, 10, 5])
+      orders = (0...6).map do |seed|
+        seeded_executor(scripts, seed:).send(:pending).map { |_index, test, _scripts| test.path }
+      end
+      expect(orders.uniq.length).to be > 1
+    end
+
+    it 'restores uniform parent ordering when requested' do
+      scripts = ranked_tests.map { |test| build_test_script(test) }
+      executor = seeded_executor(scripts, seed: 1234, test_order: 'random')
+      queued = executor.send(:pending).map { |_index, test, _scripts| test }
+
+      expect(queued).to eq(ranked_tests.shuffle(random: Random.new(1234)))
+      expect(queued.map(&:scheduling_cost)).not_to eq([50, 50, 20, 20, 20, 10, 5])
+    end
+
+    it 'keeps one whole-parent rank for a focused script subset' do
+      parent = build_test(
+        scheduling_cost: 50,
+        scripts: { 'first' => {}, 'selected' => {}, 'last' => {} }
+      )
+      script = parent.test_scripts.fetch('selected')
+      executor = build_executor([script])
+
+      expect(executor.send(:pending)).to eq([[0, parent, [script]]])
+      expect(parent.scheduling_cost).to eq(50)
+    end
+
+    it 'rejects unknown ordering modes' do
+      expect do
+        build_executor([], test_order: 'invalid')
+      end.to raise_error(ArgumentError, /test-order must be cost-random or random/)
+    end
+  end
+
   it 'starts the configured number of workers during a run' do
     test = build_test
     executor = build_executor([test.test_scripts['default']], jobs: 3)
@@ -407,6 +466,7 @@ RSpec.describe TestRunner::Executor do
   it 'runs a smaller pending test when the first pending test does not fit resources' do
     large = build_test(
       path: 'suite/large',
+      scheduling_cost: 50,
       resources: {
         'machines' => 2,
         'memoryMiB' => 12_000,
@@ -417,6 +477,7 @@ RSpec.describe TestRunner::Executor do
     )
     small = build_test(
       path: 'suite/small',
+      scheduling_cost: 1,
       resources: {
         'machines' => 1,
         'memoryMiB' => 1000,
@@ -434,13 +495,7 @@ RSpec.describe TestRunner::Executor do
     )
     pool = executor.send(:resource_pool)
     pool.reserve(TestRunner::TestResources.new(memory_mib: 9000, shm_mib: 9000))
-    executor.instance_variable_set(
-      :@pending,
-      [
-        [0, large, [large.test_scripts['default']]],
-        [1, small, [small.test_scripts['default']]]
-      ]
-    )
+    expect(executor.send(:pending).map { |_i, test, _scripts| test }).to eq([large, small])
     allow(executor).to receive(:log)
 
     _i, test, = executor.send(:reserve_next_test)
