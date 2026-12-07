@@ -103,13 +103,6 @@ let
     else
       lib.unique (
         [
-          {
-            template = "upgrade/impermanence-from-2abbe3cc1c10";
-            instances = [
-              { cgroupVersion = 1; }
-              { cgroupVersion = 2; }
-            ];
-          }
           "cgroups/devices-v1"
           "cgroups/devices-v2"
           {

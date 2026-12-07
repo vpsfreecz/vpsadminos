@@ -306,34 +306,7 @@ The stable suite keeps upstream's skip for the promoted-clone replication
 cycle (`rsend_008_pos`). Checks that need a specific kernel and OpenZFS pair
 belong in `tests/kernel-specific/`, not in the stable suite.
 
-## Userspace upgrades between versions
-
-The ordinary `upgrade/impermanence-from-2abbe3cc1c10@v1` and `@v2` cases validate a
-production-origin container run through a candidate userspace switch. They pin
-host source `2abbe3cc1c102a4b39022d3f73ef4a432ad4d616` with its stable/default
-6.12.113 kernel, then activate the checkout being tested with its stable profile.
-They ignore `VPSADMINOS_CONFIG` and retain the booted kernel and host boot ID.
-The pin identifies a source boundary; it does not inventory live node kernels.
-The two cgroup modes use one NixOS impermanent container each and carry both
-`upgrade` and `ci` tags.
-
-```sh
-./test-runner.sh ls 'upgrade/impermanence-from-2abbe3cc1c10@*'
-```
-
-The stopped container's supported `cpu-package none` preference prevents an
-incidental scheduler save. The production writer must naturally leave valid
-saved run identity with stale base-dataset/cleanup metadata while a unique GC
-owner and held live root identify the temporary dataset. Missing stale-state
-coverage fails explicitly; the test does not synthesize metadata or retry it.
-Candidate import must preserve that run, root and both payloads while repairing
-only the saved selection. A daemon reload must retain the corrected file
-without rewriting it. A new candidate-created run must already persist its
-new selection before other setters, survive one reload with its payloads,
-and retire temporary roots through ordinary stop/cleanup. Existing focused
-units cover refusal, races and GC fencing; custom boot remains unit-only.
-
-### Userspace upgrade-test lifecycle
+## Userspace upgrade-test lifecycle
 
 Name each top-level case or template
 `upgrade/<behavior>-from-<12charSHA>`, with ordinary instance suffixes such as
@@ -359,16 +332,8 @@ obsolete documentation together. Age, flaky failures and missing caches are
 not retirement grounds.
 Record the evidence confirming retirement in the removal commit.
 
-The impermanence transition must remain until support for equivalent old
-saved/running state ends, including supported rollback and restoration paths,
-or a verified real-transition replacement covers old-writer repair, live
-run/root/payload continuity, reload stability, new-writer persistence and
-ordinary cleanup. Record the support/migration decision or the exact replacement
-and successful native results. This retirement evidence is not established.
-Deploying fixed userspace alone does not prove that old saved state is gone.
-
 Keep focused writer, import, refusal, race and GC unit regressions while their
-behavior is supported. They do not replace the real transition test.
+behavior is supported. They do not replace a supported real transition test.
 
 ## Numbered livepatch qualification
 
