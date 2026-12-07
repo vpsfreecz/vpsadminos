@@ -1076,6 +1076,113 @@ RSpec.describe TestRunner::TestEvaluator do
     evaluator
   end
 
+  context 'with the actual Go family release version assertions' do
+    # These are synthetic observer/installation records, not guest qualification.
+    # The real script, common success assertions and all three examples execute;
+    # only setup/build/workload transport is replaced, not their asserted fields.
+    def run_go_family(version, receipt_version: version, build_version: version, data_changes: {}, result_changes: {})
+      outcomes = []
+      runs = []
+      builds = []
+      receipt_runtime = { 'id' => 'go', 'version' => receipt_version, 'tools' => { 'go' => '/installed/go' } }
+      with_tmpdir do |directory|
+        body = File.read(File.join(REPO_ROOT, 'tests/suite/runtime-virtualization/go/script.rb')).gsub('@DISTRO@', 'arch')
+        evaluator = actual_evaluator(directory, { 'arch-go' => body })
+        evaluator.define_singleton_method(:runtime_setup) do |distro:, family:|
+          raise 'wrong Go setup identity' unless distro == 'arch' && family == 'go'
+
+          { 'runtimes' => [receipt_runtime] }
+        end
+        evaluator.define_singleton_method(:runtime_build) { |argv, **options| builds << [argv, options] }
+        evaluator.define_singleton_method(:runtime_run) do |argv, runtime:, mode:, label:, environment: {}|
+          cpus = mode == :unlimited ? 4 : 2
+          data = {
+            'runtime' => 'go', 'version' => version, 'build_version' => build_version,
+            'cpu_count' => cpus, 'gomaxprocs' => cpus, 'workers' => 2, 'rounds' => 64,
+            'allocated_bytes' => 134_217_728, 'checksum' => 93_754_461_528, 'total_allocated' => 134_218_752,
+            'gc_before' => 0, 'gc_after_work' => 2, 'gc_after_forced' => 3, 'heap_allocated' => 8_388_608,
+            'gc_percent' => '', 'gomaxprocs_override' => '', 'godebug' => '',
+            'memory_override' => environment.fetch('GOMEMLIMIT', ''),
+            'memory_limit' => environment.empty? ? 9_223_372_036_854_775_807 : 100_663_296,
+            'completed' => true
+          }.merge(data_changes)
+          result = {
+            'status' => 0, 'timed_out' => false, 'runaway' => false, 'memory_exceeded' => false,
+            'truncated' => false, 'cancelled' => false, 'task_peak' => 8, 'task_limit' => 128,
+            'failure_count_before' => 0, 'failure_count_after' => 0, 'base_memory' => { 'failure_delta' => 0 },
+            'kernel_delta' => '', 'stdout' => JSON.generate(data), 'stderr' => '', 'json' => data, 'runtime' => runtime
+          }.merge(result_changes)
+          runs << { argv: argv, mode: mode, label: label, environment: environment, result: result }
+          result
+        end
+        capture_output do
+          evaluator.send(:test_script, 'arch-go') { |event| outcomes << event.fetch(:result) if event[:type] == :example }
+        rescue RuntimeError => e
+          raise unless e.message == 'One or more examples failed'
+        end
+      end
+      expect(outcomes.length).to eq(3)
+      expect(runs.map { |run| run.fetch(:mode) }.sort).to eq(%i[constrained constrained unlimited])
+      control = runs.find { |run| run.fetch(:label) == 'go-gomemlimit-96mib' }
+      expect(control.fetch(:environment)).to eq('GOMEMLIMIT' => '96MiB')
+      expect(runs.reject { |run| run == control }.map { |run| run.fetch(:environment) }).to eq([{}, {}])
+      expect(runs.map { |run| run.fetch(:argv) }).to all(eq(['/opt/runtime-test/work/go-probe']))
+      expect(builds.length).to eq(1)
+      expect(builds.first.first).to include('/installed/go', 'GOTOOLCHAIN=local', 'GOPROXY=off', 'GOSUMDB=off')
+      outcomes
+    end
+
+    ['go1.26.8', 'go1.27.4-X:nodwarf5', 'go1.27.4-X:alpha2,beta3'].each do |version|
+      it "accepts verbatim #{version} across unlimited, constrained and named-control examples" do
+        expect(run_go_family(version)).to all(be_success)
+      end
+    end
+
+    # Multi-name positives are grammar fixtures, not a feature whitelist or a
+    # claim that these experiment combinations are shipped by any Go producer.
+    [
+      '', 'devel go1.28', 'go1.27', 'go1.27.4rc1', 'go1.27.4beta1', 'go1.27.4-rc1',
+      'go1.27.4-vendor', 'go1.27.4+metadata', 'go1.27.4-X:', 'go1.27.4-X:,alpha',
+      'go1.27.4-X:alpha,', 'go1.27.4-X:alpha,,beta', 'go1.27.4-X:alpha-X:beta',
+      'go1.27.4-X:Alpha', 'go1.27.4-X:2alpha', 'go1.27.4-X:alpha_beta',
+      'go1.27.4-X:alpha-beta', 'go1.27.4-X:alpha.beta', "go1.27.4-X:alph\u00e1",
+      ' go1.27.4', 'go1.27.4 ', "go1.27.4\n", "go1.27.4-X:alpha\n",
+      "go1.27.4-X:alpha\nbeta", "go1.27.4-X:alpha\tbeta", 'go1.27.4-X:alpha beta',
+      "go1.27.4-X:alpha\0", 'go1.27.4-X:alpha!'
+    ].each do |version|
+      it "rejects malformed release identity #{version.inspect} even when all identity fields agree" do
+        expect(run_go_family(version)).to all(be_failure)
+      end
+    end
+
+    [
+      ['go1.27.4-X:nodwarf5', 'go1.27.4-X:other'],
+      ['go1.27.4-X:alpha,beta', 'go1.27.4-X:beta,alpha'],
+      ['go1.27.4', 'go1.27.4-X:nodwarf5'],
+      ['go1.27.4-X:nodwarf5', 'go1.27.4']
+    ].each do |version, other|
+      it "rejects receipt identity #{other} differing from runtime #{version}" do
+        expect(run_go_family(version, receipt_version: other)).to all(be_failure)
+      end
+
+      it "rejects build identity #{other} differing from runtime #{version}" do
+        expect(run_go_family(version, build_version: other)).to all(be_failure)
+      end
+    end
+
+    { 'checksum' => 1, 'gomaxprocs' => 0, 'total_allocated' => 1 }.each do |field, value|
+      it "still rejects a bad #{field} after accepting the complete experiment version" do
+        outcomes = run_go_family('go1.27.4-X:nodwarf5', data_changes: { field => value })
+        expect(outcomes).to all(be_failure)
+        expect(outcomes.map(&:error).join).not_to include('to match', 'build_version')
+      end
+    end
+
+    it 'keeps the common task resource boundary strict for valid experiment identities' do
+      expect(run_go_family('go1.27.4-X:nodwarf5', result_changes: { 'task_peak' => 129 })).to all(be_failure)
+    end
+  end
+
   def prepare_guest(directory, commands, fault: nil, delete_error: nil)
     snapshots = {}.compare_by_identity
     archive = File.join(directory, 'empty.tar')
