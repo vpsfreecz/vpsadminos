@@ -137,6 +137,11 @@ let
             machine.start
             boot_off.start
             both_on.start
+
+            [machine, boot_off, both_on].each do |target|
+              target.wait_for_service('pool-tank')
+              target.wait_for_osctl_pool('tank')
+            end
           end
 
           it 'applies each boot policy after booted-system exists' do
