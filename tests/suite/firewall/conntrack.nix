@@ -192,6 +192,7 @@ import ../../make-test.nix (
   in
   {
     name = "firewall-conntrack";
+    schedulingCost = 5;
 
     description = ''
       Test vpsAdminOS firewall with and without init network namespace conntrack

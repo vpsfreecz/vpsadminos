@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "cgroups-system-v1";
+    schedulingCost = 1;
 
     description = ''
       Test cgroupv1 configuration

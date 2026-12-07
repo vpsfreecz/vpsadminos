@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-uid-gid";
+    schedulingCost = 1;
 
     description = ''
       Test osctl ct uid/gid commands

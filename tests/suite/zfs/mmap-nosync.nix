@@ -82,6 +82,7 @@ import ../../make-test.nix (
   in
   {
     name = "zfs-mmap-nosync";
+    schedulingCost = 5;
 
     description = ''
       Test that data written using mmap() without msync() are persisted

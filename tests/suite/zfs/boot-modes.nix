@@ -25,6 +25,7 @@ import ../../make-test.nix (
   in
   {
     name = "zfs-boot-modes";
+    schedulingCost = 1;
     description = "Default-kernel ZFS boot and data operations with builtin and external modules";
     tags = [ "ci" ];
 

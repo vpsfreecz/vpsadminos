@@ -6305,6 +6305,7 @@ import ../../make-test.nix (
   in
   {
     name = if includeBtfSystemd then "systemd-ebpf-btf" else "systemd-ebpf";
+    schedulingCost = 5;
 
     description = ''
       Test stock systemd eBPF resource-control features inside a container${lib.optionalString includeBtfSystemd ", including BTF-gated nsresourced coverage"}

@@ -83,6 +83,7 @@ import ../../make-test.nix (
   in
   {
     name = "zfs-block-cloning-corruption";
+    schedulingCost = 1;
 
     description = ''
       Reproduce block-cloning corruption with native userspace on ZFS

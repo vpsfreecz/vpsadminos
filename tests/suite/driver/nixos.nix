@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "driver-nixos";
+    schedulingCost = 1;
 
     description = ''
       Test the NixOS driver

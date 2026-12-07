@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs, distributions }:
   {
     name = "dist-config-nonsystemd-rundir";
+    schedulingCost = 5;
 
     description = ''
       Test presence or absence of /run before the container's init is started

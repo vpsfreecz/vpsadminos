@@ -1,4 +1,5 @@
 import ./base.nix {
+  schedulingCost = 5;
   distribution = "ubuntu";
   tests = [
     {

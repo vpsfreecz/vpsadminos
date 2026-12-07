@@ -103,6 +103,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-vpsadminos-selftests";
+    schedulingCost = 1;
 
     description = ''
       Run vpsAdminOS kernel selftests from tools/testing/selftests/vpsadminos

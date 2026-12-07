@@ -656,6 +656,7 @@ import ../../make-test.nix (
   in
   {
     name = testName;
+    schedulingCost = 1;
 
     description = ''
       Reproduce the ZFS fallocate/page-fault lock inversion.

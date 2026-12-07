@@ -159,6 +159,7 @@ import ../../make-test.nix (
   in
   {
     name = "osctl-image-repository-build-service";
+    schedulingCost = 1;
 
     description = ''
       Test build-vpsadminos-container-image-repository passes the vpsAdminOS

@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-cat";
+    schedulingCost = 1;
 
     description = ''
       Test osctl ct cat command

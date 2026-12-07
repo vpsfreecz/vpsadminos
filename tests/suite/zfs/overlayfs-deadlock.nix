@@ -20,6 +20,7 @@ import ../../make-test.nix (
   in
   {
     name = "zfs-overlayfs-deadlock";
+    schedulingCost = 5;
 
     description = ''
       Test that overlayfs mounts do not result in ZFS deadlock

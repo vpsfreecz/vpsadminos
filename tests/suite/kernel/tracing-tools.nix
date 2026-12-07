@@ -2140,6 +2140,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-tracing-tools";
+    schedulingCost = 5;
 
     description = ''
       Test vpsAdminOS tracing namespace tooling in containers

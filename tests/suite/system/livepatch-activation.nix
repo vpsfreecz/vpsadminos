@@ -74,6 +74,7 @@ let
     in
     {
       name = "system-livepatch-activation";
+      schedulingCost = 1;
 
       description = ''
         Test boot and live-switch livepatch activation policy

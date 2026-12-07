@@ -253,6 +253,7 @@ import ../../make-test.nix (
   assert builtins.length modes == builtins.length (pkgs.lib.unique modes);
   {
     name = testName;
+    schedulingCost = 5;
 
     description = ''
       Test how file capabilities behave after osctl ct chown in native and zfs map modes

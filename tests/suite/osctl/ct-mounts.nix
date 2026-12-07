@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-ct-mounts";
+    schedulingCost = 1;
 
     description = ''
       Test that mounts can be added to containers

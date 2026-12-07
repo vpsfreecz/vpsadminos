@@ -1,5 +1,6 @@
 {
   distribution,
+  schedulingCost ? 10,
   tests,
 }:
 import ../../make-test.nix (
@@ -351,6 +352,7 @@ import ../../make-test.nix (
   in
   {
     name = "docker-${distribution}";
+    inherit schedulingCost;
 
     description = ''
       Test Docker on ${distribution}

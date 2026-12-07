@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "dist-config-netif-bridge";
+    schedulingCost = 5;
     description = "Guest networkd owns static bridge addresses and default routes";
     tags = [ "ci" ];
     machine = import ../../machines/vpsadminos/tank.nix pkgs;

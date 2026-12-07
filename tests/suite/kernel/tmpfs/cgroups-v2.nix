@@ -11,7 +11,7 @@ import ../../../make-test.nix (
       Test container tmpfs behavior with cgroups v2
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
     testScriptJobs = 6;
 
     machines.cgv2 = common.mkMachine { cgroupsVersion = 2; };

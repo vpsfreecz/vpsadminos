@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs, distributions }:
   {
     name = "dist-config-netif-routed";
+    schedulingCost = 20;
 
     description = ''
       Test that routed network interface works in containers

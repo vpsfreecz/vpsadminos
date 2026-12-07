@@ -18,6 +18,7 @@ import ../../make-test.nix (
   in
   {
     name = "systemd-credentials";
+    schedulingCost = 1;
 
     description = ''
       Test systemd credentials inside a container

@@ -113,6 +113,7 @@ import ../../make-test.nix (
   in
   {
     name = "osctl-ct-image-fetch";
+    schedulingCost = 5;
 
     description = ''
       Test container image fetch retries and lookup errors

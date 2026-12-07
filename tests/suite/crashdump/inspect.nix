@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "crashdump-inspect";
+    schedulingCost = 5;
 
     description = ''
       Test that optional crash inspection adds the required initrd helpers,

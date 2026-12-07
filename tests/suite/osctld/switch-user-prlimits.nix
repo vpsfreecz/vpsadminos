@@ -120,6 +120,7 @@ import ../../make-test.nix (
   in
   {
     name = "osctld-switch-user-prlimits";
+    schedulingCost = 1;
     description = "Prepare inherited descriptors before applying container process limits";
     tags = [ "ci" ];
 

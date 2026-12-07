@@ -5,6 +5,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-syslogns";
+    schedulingCost = 1;
 
     description = ''
       Test syslog namespace behavior

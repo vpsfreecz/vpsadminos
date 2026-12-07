@@ -54,6 +54,7 @@ import ../../make-test.nix (
   in
   {
     name = "system-sysctl";
+    schedulingCost = 1;
     description = "Apply managed sysctls on boot and configuration changes";
     tags = [ "ci" ];
 

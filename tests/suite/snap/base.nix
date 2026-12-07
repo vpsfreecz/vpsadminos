@@ -1,5 +1,6 @@
 {
   distribution,
+  schedulingCost ? 10,
   tests,
 }:
 import ../../make-test.nix (
@@ -104,6 +105,7 @@ import ../../make-test.nix (
   in
   {
     name = "snap-${distribution}";
+    inherit schedulingCost;
 
     description = ''
       Test snap on ${distribution}

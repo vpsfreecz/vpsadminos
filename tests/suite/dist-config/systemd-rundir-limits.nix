@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "dist-config-systemd-rundir-limits";
+    schedulingCost = 5;
 
     description = ''
       Test that osctld-mounted /run in containers respects memory limits

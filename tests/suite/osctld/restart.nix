@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctld-restart";
+    schedulingCost = 5;
 
     description = ''
       Test osctld graceful restart with idle and active clients

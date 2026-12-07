@@ -546,6 +546,7 @@ let
     in
     {
       name = "kernel-livepatch-production-manager-stack";
+      schedulingCost = 5;
       description = "Production livepatch manager with a private three-batch stack";
       tags = [ "ci" ];
       labels.livepatchRegressionFixture = "production-manager";

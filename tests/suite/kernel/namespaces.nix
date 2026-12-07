@@ -52,6 +52,7 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-namespaces";
+    schedulingCost = 1;
 
     description = ''
       Test vpsAdminOS kernel namespaces used by LXC containers

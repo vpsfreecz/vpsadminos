@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "osctl-exportfs-mount";
+    schedulingCost = 5;
 
     description = ''
       Test osctl-exportfs exports and mounts

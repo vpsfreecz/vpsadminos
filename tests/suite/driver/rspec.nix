@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "driver-rspec";
+    schedulingCost = 1;
 
     description = ''
       Test RSpec example groups and expectations

@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "dist-config-nixos-resolvers";
+    schedulingCost = 5;
     description = "Resolver management on pinned NixOS guests without a guest rebuild";
     tags = [ "ci" ];
     machine = import ../../machines/vpsadminos/tank.nix pkgs;

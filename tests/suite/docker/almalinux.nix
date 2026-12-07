@@ -1,4 +1,5 @@
 import ./base.nix {
+  schedulingCost = 20;
   distribution = "almalinux";
   tests = [
     {

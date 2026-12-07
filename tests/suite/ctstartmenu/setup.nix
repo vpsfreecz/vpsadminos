@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs }:
   {
     name = "ctstartmenu-setup";
+    schedulingCost = 1;
 
     description = ''
       Test container start menu integration

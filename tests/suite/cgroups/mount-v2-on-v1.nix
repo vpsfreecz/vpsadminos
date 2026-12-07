@@ -2,6 +2,7 @@ import ../../make-test.nix (
   { pkgs, distributions }:
   {
     name = "cgroups-mount-v2-on-v1";
+    schedulingCost = 5;
 
     description = ''
       Test cgroupv2 controllers are mounted in containers on host with cgroups v1
