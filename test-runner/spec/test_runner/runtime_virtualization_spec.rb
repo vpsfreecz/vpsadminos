@@ -641,8 +641,77 @@ RSpec.describe TestRunner::TestEvaluator do
     expect(machine).not_to have_received(:succeeds).with(a_string_including('set memory'))
     expect(context).to have_received(:runtime_observe).with(
       ['env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin', 'HOME=/opt/runtime-test/work', 'LANG=C.UTF-8', '/installed/dotnet'],
-      timeout: 45, label: 'default', memory_guard: 2_147_483_648
+      timeout: 45, label: 'default', tasks: 128, memory_guard: 2_147_483_648
     )
+  end
+
+  context 'with the fixed runtime task watchdog' do
+    before do
+      context.extend(RSpec::Matchers)
+      allow(context).to receive_messages(runtime_limits: nil, runtime_snapshot: {}, runtime_verify_limits: nil,
+                                         runtime_save: nil, runtime_memory_accounting: { 'failure_count' => 0 })
+      allow(machine).to receive(:succeeds).with('dmesg').and_return([0, ''])
+      allow(machine).to receive(:execute).and_return([0, JSON.generate(successful_observation(1))])
+    end
+
+    def successful_observation(peak)
+      { 'status' => 0, 'timed_out' => false, 'runaway' => false, 'memory_exceeded' => false,
+        'truncated' => false, 'cancelled' => false, 'task_peak' => peak,
+        'failure_count_before' => 0, 'failure_count_after' => 0, 'stderr' => '',
+        'stdout' => JSON.generate('completed' => true, 'checksum' => 95_907_041_880, 'allocated_bytes' => 67_108_864) }
+    end
+
+    def run_with_task_peak(id, peak)
+      allow(machine).to receive(:execute).and_return([0, JSON.generate(successful_observation(peak))])
+      result = nil
+      expect do
+        result = context.runtime_run(['/installed/runtime'], runtime: { 'id' => id }, mode: :unlimited, label: 'task-policy')
+      end.to output.to_stdout
+      result
+    end
+
+    { 'beam' => 640, 'go' => 128, 'node' => 128, 'dotnet-current' => 128,
+      'hotspot-21' => 128, 'graal-jvm' => 128, 'native-image' => 128, 'beam-other' => 128 }.each do |id, limit|
+      it "carries #{id}'s fixed #{limit} through the native argv, saved result and success assertion" do
+        result = run_with_task_peak(id, limit)
+        expect(machine).to have_received(:execute).with(a_string_including("--supervise 2 45 #{limit} 2147483648"), timeout: 105)
+        expect(result.fetch('task_limit')).to eq(limit)
+        expect(context).to have_received(:runtime_save).with('result-1.json', a_string_including("\"task_limit\": #{limit}"))
+        expect(context.runtime_expect_success(result)).to include('completed' => true)
+        expect(context).not_to respond_to(:runtime_task_limit)
+      end
+    end
+
+    { 'peak above 640' => ->(r) { r['task_peak'] = 641 },
+      'missing limit' => ->(r) { r.delete('task_limit') },
+      'another family limit' => ->(r) { r['task_limit'] = 128 },
+      'arbitrary raised limit' => ->(r) { r['task_limit'] = 1024 },
+      'noninteger limit' => ->(r) { r['task_limit'] = 640.0 },
+      'missing runtime identity' => ->(r) { r.fetch('runtime').delete('id') },
+      'nonzero status' => ->(r) { r['status'] = 137 },
+      'base memory pressure' => ->(r) { r.fetch('base_memory')['failure_delta'] = 1 },
+      'kernel warning' => ->(r) { r['kernel_delta'] = 'WARNING: guard failure' } }.each do |name, change|
+      it "rejects #{name} even with a completed checksum at the BEAM boundary" do
+        result = run_with_task_peak('beam', 640)
+        change.call(result)
+        error = ['missing limit', 'missing runtime identity'].include?(name) ? KeyError : RSpec::Expectations::ExpectationNotMetError
+        expect { context.runtime_expect_success(result) }.to raise_error(error)
+      end
+    end
+
+    %w[timed_out runaway memory_exceeded truncated cancelled].each do |flag|
+      it "preserves sticky #{flag} failure despite exit zero and a correct checksum" do
+        result = run_with_task_peak('beam', 640)
+        result[flag] = true
+        expect { context.runtime_expect_success(result) }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
+      end
+    end
+
+    it 'keeps build supervision at 1024 and records its requested limit' do
+      result = context.runtime_build(['/installed/compiler'], timeout: 60, label: 'task-policy')
+      expect(machine).to have_received(:execute).with(a_string_including('--supervise 2 60 1024 0'), timeout: 120)
+      expect(result.fetch('task_limit')).to eq(1024)
+    end
   end
 
   it 'admits a heavy build only in its dedicated registration with verified 8GiB and no swap' do
@@ -1441,6 +1510,103 @@ RSpec.describe TestRunner::TestEvaluator do
       stdout, stderr, status = Open3.capture3(parser, path)
       expect(status).to be_success, stderr
       expect(JSON.parse(stdout)).to eq([0, 1])
+    end
+
+    it 'counts same-group main/helper threads at N and N+1, excludes a peer, and reaps TERM or KILL outcomes' do
+      fixture = File.join(probe_directory, 'task-fixture')
+      # Three threads in the main process plus one child = four OS tasks.
+      # No proc redirection: the production supervisor samples real Threads.
+      source = <<~'C'
+        #include <fcntl.h>
+        #include <pthread.h>
+        #include <signal.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <sys/wait.h>
+        #include <unistd.h>
+        static volatile sig_atomic_t stopped;
+        static int marker, ignore_term;
+        static void term(int signal) {
+          (void)signal;
+          ssize_t written = write(marker, "TERM\n", 5);
+          (void)written;
+          if (!ignore_term) stopped = 1;
+        }
+        static void *thread(void *unused) {
+          (void)unused;
+          while (!stopped) usleep(1000);
+          return NULL;
+        }
+        int main(int argc, char **argv) {
+          if (argc != 4) return 2;
+          ignore_term = atoi(argv[3]);
+          marker = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          if (marker < 0) return 2;
+          pid_t child = fork();
+          if (child < 0) return 2;
+          if (!child) {
+            if (ignore_term) signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+          }
+          signal(SIGTERM, term);
+          FILE *pids = fopen(argv[1], "w");
+          if (!pids) return 2;
+          fprintf(pids, "%ld %ld\n", (long)getpid(), (long)child);
+          fclose(pids);
+          pthread_t workers[2];
+          for (int i = 0; i < 2; ++i)
+            if (pthread_create(&workers[i], NULL, thread, NULL)) return 2;
+          if (ignore_term) {
+            while (!stopped) usleep(1000);
+          } else {
+            for (int i = 0; i < 250 && !stopped; ++i) usleep(1000);
+          }
+          stopped = 1;
+          for (int i = 0; i < 2; ++i) pthread_join(workers[i], NULL);
+          kill(child, SIGTERM);
+          waitpid(child, NULL, 0);
+          puts("{\"completed\":true,\"checksum\":95907041880}");
+          return 0;
+        }
+      C
+      stdout, stderr, status = Open3.capture3('cc', '-O2', '-Wall', '-Wextra', '-Werror', '-pthread', '-x', 'c', '-', '-o', fixture, stdin_data: source)
+      expect(status).to be_success, stdout + stderr
+      peer = Process.spawn('sleep', '30', pgroup: true)
+      begin
+        # The exact-four case also proves the observer and unrelated peer are
+        # excluded. A TERM-cooperative zero exit must keep runaway sticky;
+        # ignoring TERM exercises the unchanged five-second KILL escalation.
+        [[4, false, 0], [3, false, 0], [3, true, 137]].each_with_index do |(limit, ignore_term, expected_status), i|
+          prefix = File.join(probe_directory, "tasks-#{i}")
+          pids = "#{prefix}.pids"
+          marker = "#{prefix}.term"
+          supervisor = Process.spawn(probe, '--supervise', '2', '12', limit.to_s, '0', prefix, probe_directory,
+                                     '--', fixture, pids, marker, ignore_term ? '1' : '0', out: "#{prefix}.json")
+          begin
+            _pid, status = Timeout.timeout(12) { Process.wait2(supervisor) }
+            supervisor = nil
+            expect(status).to be_success
+            result = JSON.parse(File.read("#{prefix}.json"))
+            expect(result).to include('status' => expected_status, 'task_peak' => 4, 'runaway' => (limit < 4),
+                                      'cancelled' => false, 'timed_out' => false, 'memory_exceeded' => false, 'truncated' => false)
+            expect(File.read(marker)).to eq(limit < 4 ? "TERM\n" : '')
+            expect(result.fetch('elapsed_seconds')).to be >= 5 if ignore_term
+            expect(JSON.parse(result.fetch('stdout'))).to include('completed' => true, 'checksum' => 95_907_041_880) unless ignore_term
+            File.read(pids).split.each { |pid| expect(File.exist?("/proc/#{pid}")).to be(false) }
+            expect(Process.getpgid(peer)).to eq(peer)
+            puts JSON.generate('native_task_limit' => limit, 'ignore_term' => ignore_term, 'result' => result,
+                               'owned_pids_absent' => true, 'peer_alive' => true)
+          ensure
+            if supervisor
+              Process.kill('TERM', supervisor)
+              Timeout.timeout(8) { Process.wait(supervisor) }
+            end
+          end
+        end
+      ensure
+        Process.kill('TERM', peer)
+        Process.wait(peer)
+      end
     end
 
     it 'handles TERM by terminating and reaping the actual child and grandchild before returning' do

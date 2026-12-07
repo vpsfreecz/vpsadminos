@@ -796,6 +796,7 @@ extend(Module.new do
     result['label'] = label
     result['argv'] = argv
     result['output_prefix'] = prefix
+    result['task_limit'] = tasks
     result['observer_accounting_scope'] = 'guest cgroup namespace root; configured base accounted separately'
     result
   end
@@ -831,7 +832,7 @@ extend(Module.new do
     clean = ['env', '-i', 'PATH=/usr/bin:/bin:/usr/sbin:/sbin', "HOME=#{runtime_work_dir}", 'LANG=C.UTF-8',
              *environment.map { |name, value| "#{name}=#{value}" }, *argv]
     kernel_before = machine.succeeds('dmesg')[1].lines
-    result = runtime_observe(clean, timeout: 45, label:, memory_guard: mode == :unlimited ? 2 * (1024**3) : 0)
+    result = runtime_observe(clean, timeout: 45, label:, tasks: runtime_task_limit(runtime), memory_guard: mode == :unlimited ? 2 * (1024**3) : 0)
     result['runtime'] = runtime
     result['environment'] = environment
     result['mode'] = mode.to_s
@@ -852,7 +853,9 @@ extend(Module.new do
   def runtime_expect_success(result)
     expect(result.fetch('status')).to eq(0), result.inspect
     expect(result.values_at('timed_out', 'runaway', 'memory_exceeded', 'truncated', 'cancelled')).to eq([false] * 5)
-    expect(result.fetch('task_peak')).to be <= 128
+    task_limit = runtime_task_limit(result.fetch('runtime'))
+    expect(result.fetch('task_limit')).to eql(task_limit)
+    expect(result.fetch('task_peak')).to be <= task_limit
     expect(result.fetch('failure_count_before')).to be >= 0
     expect(result.fetch('failure_count_after')).to eq(result.fetch('failure_count_before'))
     expect(result.fetch('base_memory')).not_to have_key('error')
@@ -921,6 +924,15 @@ extend(Module.new do
       end
       @runtime_ct = nil
     end
+  end
+
+  private
+
+  def runtime_task_limit(runtime)
+    # BEAM may create 2*256 scheduler-category threads despite only four online
+    # CPUs. Allow 128 other threads, not an adaptive allowance from observed peaks.
+    # The observer samples child-pgrp Threads; this is not a kernel task cap.
+    runtime.fetch('id') == 'beam' ? 640 : 128
   end
 
   protected
