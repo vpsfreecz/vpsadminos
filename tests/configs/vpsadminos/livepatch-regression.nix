@@ -53,7 +53,11 @@ let
   plannedReleases = map (member: member.release) plannedMembers;
   capturedReleases = map (member: member.release) capturedMembers;
   kernelMatches = config.boot.kernelVersion == qualificationSet.kernelVersion;
-  configuredModules = config.system.build.livePatchModules;
+  # Native test machines may disable livepatching and expose no module set.
+  configuredModulesAvailable = config.system.build ? livePatchModules;
+  configuredModules =
+    if configuredModulesAvailable then config.system.build.livePatchModules else { };
+  targetCandidate = kernelMatches && configuredModulesAvailable;
   configuredReleases = builtins.attrNames configuredModules;
   sameSortedStrings =
     left: right: lib.sort builtins.lessThan left == lib.sort builtins.lessThan right;
@@ -73,15 +77,18 @@ let
     release: configuredModules.${release}.kernelTarget.id or null
   ) plannedReleases;
   releaseValidation =
-    assert !kernelMatches || sameSortedStrings configuredReleases plannedReleases;
+    assert !targetCandidate || sameSortedStrings configuredReleases plannedReleases;
     true;
   configuredTargetValidation =
     assert
-      livepatchRegressionTest != null || !kernelMatches || allSameNonEmptyString configuredTargetIds;
+      livepatchRegressionTest != null || !targetCandidate || allSameNonEmptyString configuredTargetIds;
     true;
   targetMatches =
-    livepatchRegressionTest != null || builtins.head configuredTargetIds == capturedTargetId;
-  targetEligible = kernelMatches && releaseValidation && configuredTargetValidation && targetMatches;
+    !targetCandidate
+    || livepatchRegressionTest != null
+    || builtins.head configuredTargetIds == capturedTargetId;
+  targetEligible =
+    targetCandidate && releaseValidation && configuredTargetValidation && targetMatches;
   moduleMatchesCapture =
     index:
     let

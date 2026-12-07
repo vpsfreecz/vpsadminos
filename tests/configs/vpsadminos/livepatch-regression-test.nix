@@ -199,7 +199,7 @@ let
   automaticLoader = ''
     printf 'automatic-loader\n' >> ${runtimeRoot}/events
   '';
-  mergePostBoot =
+  mergeTarget =
     value:
     let
       selected = builtins.elemAt value.contents 1;
@@ -211,16 +211,30 @@ let
             default = "";
             type = lib.types.lines;
           };
+          options.environment.etc = lib.mkOption {
+            default = { };
+            type = lib.types.attrsOf lib.types.anything;
+          };
         }
         { config.boot.postBootCommands = automaticLoader; }
         {
           config = lib.mkIf selected.condition {
             boot.postBootCommands = selected.content.boot.postBootCommands;
+            environment.etc = selected.content.environment.etc;
           };
         }
       ];
-    }).config.boot.postBootCommands;
+    }).config;
+  mergePostBoot = value: (mergeTarget value).boot.postBootCommands;
   mergedPostBoot = mergePostBoot evaluated;
+  withoutModules = config // {
+    system.build = { };
+  };
+  missingModules = evaluateWith withoutModules capture setId;
+  missingModulesMerged = mergeTarget missingModules;
+  foreignWithoutModules = evaluateWith (
+    withoutModules // { boot.kernelVersion = "6.12.114"; }
+  ) capture setId;
   withoutFunctionMetadata = config // {
     system.build.livePatchModules = builtins.mapAttrs (
       _: module:
@@ -368,6 +382,15 @@ assert
     gateDefinition.content
   ];
 assert mergePostBoot ineligible == automaticLoader;
+assert (tryEvaluation missingModules).success;
+assert !(builtins.elemAt missingModules.contents 1).condition;
+assert missingModulesMerged.environment.etc == { };
+assert missingModulesMerged.boot.postBootCommands == automaticLoader;
+assert
+  !(builtins.elemAt missingModules.contents 2).content.services.live-patches.loadOnBoot.content;
+assert (tryEvaluation foreignWithoutModules).success;
+assert !(builtins.elemAt foreignWithoutModules.contents 1).condition;
+assert mergePostBoot foreignWithoutModules == automaticLoader;
 assert !(tryEvaluation unselectedConfigured).success;
 assert !(tryEvaluation (evaluate capture "6.12.113.9")).success;
 assert !(tryEvaluation (evaluate missingPredecessor setId)).success;
