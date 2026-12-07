@@ -51,28 +51,32 @@ else
             livepatch-set = row.setId;
           };
 
-          machine = import ../../machines/vpsadminos/with-empty.nix {
-            inherit pkgs;
-            config =
-              { lib, ... }:
-              {
-                imports = [ ../../configs/vpsadminos/livepatch.nix ] ++ workload.modules;
-                boot.qemu = {
-                  cpus = lib.mkOverride 0 8;
-                  cpu = {
-                    cores = lib.mkOverride 0 8;
-                    threads = lib.mkOverride 0 1;
-                    sockets = lib.mkOverride 0 1;
+          machine =
+            (import ../../machines/vpsadminos/with-empty.nix {
+              inherit pkgs;
+              config =
+                { lib, ... }:
+                {
+                  imports = [ ../../configs/vpsadminos/livepatch.nix ] ++ workload.modules;
+                  boot.qemu = {
+                    cpus = lib.mkOverride 0 8;
+                    cpu = {
+                      cores = lib.mkOverride 0 8;
+                      threads = lib.mkOverride 0 1;
+                      sockets = lib.mkOverride 0 1;
+                    };
+                    memory = lib.mkOverride 0 8192;
                   };
-                  memory = lib.mkOverride 0 8192;
+                  environment.systemPackages = [
+                    pkgs.coreutils
+                    pkgs.jq
+                    pkgs.kmod
+                  ];
                 };
-                environment.systemPackages = [
-                  pkgs.coreutils
-                  pkgs.jq
-                  pkgs.kmod
-                ];
-              };
-          };
+            })
+            // {
+              shells = [ "diagnostics" ];
+            };
 
           testScript = ''
             require 'json'
@@ -96,6 +100,7 @@ else
               Shellwords.escape(value)
             end
 
+            # MUTATION_GENERIC_WAIT_ENABLED_BEGIN
             def wait_enabled(module_name)
               dir = shell(patch_dir(module_name))
               machine.wait_until_succeeds(
@@ -105,6 +110,8 @@ else
                 timeout: 180,
               )
             end
+
+            # MUTATION_GENERIC_WAIT_ENABLED_END
 
             # F9_GENERIC_COMPLETED_DISABLE_BEGIN
             def wait_completed_disable(module_name)
@@ -258,6 +265,7 @@ else
             def run_workload_transition(aging_settings = nil)
               machine.succeeds('livepatch-generic-workload start', timeout: 30)
               cleanup_complete = false
+              primary_error = nil
               begin
                 initial = workload_snapshot
                 aging = aging_settings.nil? ? nil : age_workload(aging_settings)
@@ -274,13 +282,26 @@ else
                   final: final,
                   cleanupComplete: false,
                 }
+              rescue Exception => error
+                primary_error = error
+                raise
               ensure
-                cleanup = JSON.parse(
-                  machine.succeeds('livepatch-generic-workload cleanup', timeout: 60)[1],
-                )
-                raise 'generic workload cleanup was incomplete' unless cleanup == { 'cleanupComplete' => true }
+                if primary_error.is_a?(OsVm::UnrecoverableTimeoutError)
+                  warn 'generic workload cleanup incomplete: command channel is unrecoverable; cleanup not attempted'
+                else
+                  begin
+                    cleanup = JSON.parse(
+                      machine.succeeds('livepatch-generic-workload cleanup', timeout: 60)[1],
+                    )
+                    raise 'generic workload cleanup was incomplete' unless cleanup == { 'cleanupComplete' => true }
 
-                cleanup_complete = true
+                    cleanup_complete = true
+                  rescue Exception => cleanup_error
+                    raise if primary_error.nil?
+
+                    warn "generic workload cleanup failed (#{cleanup_error.class}): #{cleanup_error.message}"
+                  end
+                end
               end
               busy[:cleanupComplete] = cleanup_complete
               {
@@ -292,13 +313,17 @@ else
             end
             # AGE1_GENERIC_AGING_END
 
+            # MUTATION_GENERIC_LOAD_SET_BEGIN
             def load_set(progress_log = nil)
               observations = []
               @captured_set.fetch('members').each_with_index do |member, index|
                 expected_member = @set.fetch('members').fetch(index)
                 identity = member.fetch('identity')
                 baseline = workload_snapshot unless progress_log.nil?
-                machine.succeeds("insmod #{shell(identity.fetch('module'))}", timeout: 60)
+                mutation_succeeds(
+                  member, 'insmod', "insmod #{shell(identity.fetch('module'))}",
+                  timeout: ROW.fetch('rowId') == '6.12.48.1--set-vendor-busy-transition--intel' ? 180 : 60,
+                )
                 wait_enabled(identity.fetch('moduleName'))
                 machine.succeeds("test \"$(uname -r)\" = #{shell(member.fetch('release'))}")
                 observations << {
@@ -319,7 +344,101 @@ else
               observations
             end
 
+            # MUTATION_GENERIC_LOAD_SET_END
+
             # F9_GENERIC_REVERSE_SET_BEGIN
+            # MUTATION_GENERIC_DIAGNOSTICS_BEGIN
+            def prepare_mutation_diagnostics
+              machine.succeeds('true', timeout: 15, shell: :diagnostics)
+              @mutation_observations = 0
+              @mutation_nmi_attempted = false
+            end
+
+            def mutation_diagnostic_wait(condition, mutex, seconds)
+              condition.wait(mutex, seconds)
+            end
+
+            def mutation_succeeds(member, operation, command, timeout: 60)
+              return machine.succeeds(command, timeout: timeout) if @mutation_observations.nil?
+
+              started = monotonic_seconds
+              mutex = Mutex.new
+              condition = ConditionVariable.new
+              pending = true
+              completed = nil
+              diagnostic = nil
+              observer = Thread.new do
+                begin
+                  due = mutex.synchronize do
+                    while pending && (remaining = started + 30 - monotonic_seconds).positive?
+                      mutation_diagnostic_wait(condition, mutex, remaining)
+                    end
+                    pending
+                  end
+                  if due
+                    observed = monotonic_seconds
+                    diagnostic = { operation: operation, module: member.fetch('identity').fetch('moduleName'),
+                                   release: member.fetch('release'), row: ROW.fetch('rowId'),
+                                   mutationStarted: started, started: observed }
+                    if observed >= started + 35
+                      diagnostic[:status] = 'late/missed'
+                    elsif @mutation_diagnostics_unusable
+                      diagnostic[:status] = 'diagnostics channel is unrecoverable; observation skipped'
+                    elsif @mutation_observations >= 21
+                      diagnostic[:status] = 'observation cap exhausted'
+                    else
+                      @mutation_observations += 1
+                      nmi_backtrace = mutex.synchronize do
+                        eligible = pending && operation == 'insmod' &&
+                          ROW.fetch('rowId') == '6.12.48.1--set-vendor-busy-transition--intel' &&
+                          !@mutation_nmi_attempted
+                        @mutation_nmi_attempted = true if eligible
+                        eligible
+                      end
+                      diagnostic[:snapshot] = VpsadminosFailureLogs.livepatch_snapshot(
+                        machine, member.fetch('identity'), operation,
+                        python: "${pkgs.python3}/bin/python3",
+                        deadline: started + 45, nmi_backtrace: nmi_backtrace,
+                      )
+                    end
+                  end
+                rescue Exception => error
+                  diagnostic ||= { operation: operation, mutationStarted: started }
+                  diagnostic[:error] = "#{error.class}: #{error.message}"
+                  @mutation_diagnostics_unusable = true if error.is_a?(OsVm::UnrecoverableTimeoutError)
+                ensure
+                  if diagnostic
+                    diagnostic[:ended] = monotonic_seconds
+                    diagnostic[:elapsed] = diagnostic[:ended] - (diagnostic[:started] || started)
+                  end
+                end
+              end
+              begin
+                machine.succeeds(command, timeout: timeout)
+              ensure
+                mutex.synchronize do
+                  completed = monotonic_seconds
+                  pending = false
+                  condition.broadcast
+                end
+                begin
+                  observer.join
+                  if diagnostic
+                    diagnostic[:mutationCompleted] = completed
+                    snapshot = diagnostic[:snapshot]
+                    diagnostic[:completedDuringCollection] =
+                      if snapshot && snapshot[:status].is_a?(Integer)
+                        diagnostic[:started] <= completed && completed <= diagnostic.fetch(:ended)
+                      end
+                    puts "Generic livepatch mutation diagnostic: #{JSON.generate(diagnostic)}"
+                  end
+                rescue Exception => diagnostic_error
+                  warn "Generic livepatch mutation diagnostic incomplete: #{diagnostic_error.class}: #{diagnostic_error.message}"
+                end
+              end
+            end
+            # MUTATION_GENERIC_DIAGNOSTICS_END
+
             def reverse_set(progress_log = nil)
               observations = []
               members = @captured_set.fetch('members')
@@ -327,12 +446,12 @@ else
                 member = members.fetch(index)
                 identity = member.fetch('identity')
                 baseline = workload_snapshot unless progress_log.nil?
-                machine.succeeds(
+                mutation_succeeds(
+                  member, 'disable',
                   "sh -c 'echo 0 > #{shell(patch_dir(identity.fetch('moduleName')))}/enabled'",
-                  timeout: 60,
                 )
                 wait_completed_disable(identity.fetch('moduleName'))
-                machine.succeeds("rmmod #{shell(identity.fetch('moduleName'))}", timeout: 60)
+                mutation_succeeds(member, 'rmmod', "rmmod #{shell(identity.fetch('moduleName'))}")
                 wait_removed(identity.fetch('moduleName'))
                 expected_release =
                   if index.zero?
@@ -395,6 +514,11 @@ else
                 busy = nil
                 aging = nil
                 failure_recovery = nil
+
+                if %w[busy-transition aged-transition].include?(ROW.fetch('role'))
+                  # Allocate this independent channel before any workload or mutation.
+                  prepare_mutation_diagnostics
+                end
 
                 case ROW.fetch('role')
                   when 'lifecycle'

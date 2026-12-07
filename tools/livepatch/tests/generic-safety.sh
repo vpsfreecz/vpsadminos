@@ -1166,9 +1166,18 @@ extract_marked_body() {
 
 extract_marked_body AGE1_GENERIC_AGING_BEGIN AGE1_GENERIC_AGING_END \
   "$generic_template" "$work/aging-methods.rb"
+extract_marked_body MUTATION_GENERIC_DIAGNOSTICS_BEGIN MUTATION_GENERIC_DIAGNOSTICS_END \
+  "$generic_template" "$work/mutation-methods.rb"
+extract_marked_body MUTATION_GENERIC_WAIT_ENABLED_BEGIN MUTATION_GENERIC_WAIT_ENABLED_END \
+  "$generic_template" "$work/wait-enabled.rb"
+extract_marked_body MUTATION_GENERIC_LOAD_SET_BEGIN MUTATION_GENERIC_LOAD_SET_END \
+  "$generic_template" "$work/load-set.rb"
+extract_marked_body F9_GENERIC_REVERSE_SET_BEGIN F9_GENERIC_REVERSE_SET_END \
+  "$generic_template" "$work/reverse-set.rb"
 {
   cat <<'RUBY'
 require 'json'
+require ARGV.fetch(0)
 
 WORKLOAD_DIMENSIONS = %w[
   cpu scheduler forkExec cgroupMigration loopbackNetwork filesystemIntegrity
@@ -1177,23 +1186,35 @@ WORKLOAD_DIMENSIONS = %w[
 class SyntheticProgressFailure < StandardError
 end
 
+class SyntheticCleanupFailure < StandardError
+end
+
 class AgedConsumer
 RUBY
   cat "$work/aging-methods.rb"
+  cat "$work/mutation-methods.rb"
   cat <<'RUBY'
-  attr_reader :events
+  attr_reader :events, :warnings
 
-  def initialize(fail_progress_at: nil)
+  def initialize(fail_progress_at: nil, failure_stage: nil, primary_error: nil,
+                 cleanup_error: nil, cleanup_output: JSON.generate('cleanupComplete' => true))
     @events = []
+    @warnings = []
     @now = 0.0
     @progress_calls = 0
     @fail_progress_at = fail_progress_at
+    @failure_stage = failure_stage
+    @primary_error = primary_error
     @counters = WORKLOAD_DIMENSIONS.to_h { |dimension| [dimension, 1] }
-    @machine = FakeMachine.new(@events)
+    @machine = FakeMachine.new(@events, cleanup_error, cleanup_output)
   end
 
   def machine
     @machine
+  end
+
+  def warn(message)
+    @warnings << message
   end
 
   def monotonic_seconds
@@ -1208,11 +1229,15 @@ RUBY
   end
 
   def workload_snapshot
+    raise @primary_error if @failure_stage == :snapshot
+
     @events << :snapshot
     @counters.dup
   end
 
   def workload_progress(baseline)
+    raise @primary_error if @failure_stage == :progress
+
     @progress_calls += 1
     raise SyntheticProgressFailure, 'synthetic progress failure' if @progress_calls == @fail_progress_at
     raise 'progress baseline changed' unless baseline == @counters
@@ -1223,6 +1248,8 @@ RUBY
 
   def load_set(progress_log)
     @events << :forward
+    raise @primary_error if @failure_stage == :forward
+
     before = workload_snapshot
     after = workload_progress(before)
     progress_log << {release: '6.12.113.1', before: before, after: after}
@@ -1231,6 +1258,8 @@ RUBY
 
   def reverse_set(progress_log)
     @events << :reverse
+    raise @primary_error if @failure_stage == :reverse
+
     before = workload_snapshot
     after = workload_progress(before)
     progress_log << {
@@ -1244,11 +1273,17 @@ RUBY
 end
 
 class FakeMachine
-  def initialize(events)
+  attr_reader :commands
+
+  def initialize(events, cleanup_error, cleanup_output)
     @events = events
+    @commands = []
+    @cleanup_error = cleanup_error
+    @cleanup_output = cleanup_output
   end
 
   def succeeds(command, timeout:)
+    @commands << command
     case command
     when 'livepatch-generic-workload start'
       raise 'start timeout changed' unless timeout == 30
@@ -1259,7 +1294,9 @@ class FakeMachine
       raise 'cleanup timeout changed' unless timeout == 60
 
       @events << :cleanup
-      ['', JSON.generate('cleanupComplete' => true)]
+      raise @cleanup_error unless @cleanup_error.nil?
+
+      ['', @cleanup_output]
     else
       raise "unexpected machine command: #{command}"
     end
@@ -1310,12 +1347,251 @@ rescue SyntheticProgressFailure
   raise 'forward convergence ran after helper failure' if failing.events.include?(:forward)
 end
 
+assert_failure = lambda do |instance, aging_settings, expected|
+  backtrace = expected.backtrace.dup
+  message = expected.message.dup
+  begin
+    instance.run_workload_transition(aging_settings)
+    raise 'failed transition returned a success result'
+  rescue Exception => actual
+    raise 'primary exception object/class changed' unless actual.equal?(expected) && actual.class == expected.class
+    raise 'primary exception message changed' unless actual.message == message
+    raise 'primary exception backtrace changed' unless actual.backtrace == backtrace
+  end
+end
+
+exception = lambda do |type, message|
+  error = type.new(message)
+  error.set_backtrace(["original-transition.rb:17:in `transition'"])
+  error
+end
+
+[nil, settings].each do |aging_settings|
+  successful = AgedConsumer.new
+  value = successful.run_workload_transition(aging_settings)
+  raise 'successful cleanup was not recorded' unless value.dig(:busy, :cleanupComplete) == true
+  raise 'busy/aged selection changed' unless value.fetch(:aging).nil? == aging_settings.nil?
+  raise 'successful transition emitted cleanup warning' unless successful.warnings.empty?
+
+  [:snapshot, :progress, :forward, :reverse].each do |stage|
+    [SyntheticProgressFailure, OsVm::TimeoutError].each do |primary_class|
+      [nil, SyntheticCleanupFailure].each do |cleanup_class|
+        primary = exception.call(primary_class, "primary #{stage} failure")
+        secondary = cleanup_class.nil? ? nil : exception.call(cleanup_class, 'secondary cleanup failure')
+        instance = AgedConsumer.new(failure_stage: stage, primary_error: primary, cleanup_error: secondary)
+        assert_failure.call(instance, aging_settings, primary)
+        raise 'usable-channel cleanup was not attempted exactly once' unless instance.events.count(:cleanup) == 1
+        if secondary.nil?
+          raise 'successful cleanup emitted a warning' unless instance.warnings.empty?
+        else
+          raise 'secondary cleanup failure was not reported separately' unless instance.warnings == [
+            'generic workload cleanup failed (SyntheticCleanupFailure): secondary cleanup failure',
+          ]
+        end
+      end
+    end
+
+    primary = exception.call(OsVm::UnrecoverableTimeoutError, "unrecoverable #{stage} failure")
+    instance = AgedConsumer.new(failure_stage: stage, primary_error: primary)
+    assert_failure.call(instance, aging_settings, primary)
+    raise 'command sent after unrecoverable timeout' unless instance.machine.commands == [
+      'livepatch-generic-workload start',
+    ]
+    raise 'cleanup attempted on failed channel' if instance.events.include?(:cleanup)
+    raise 'incomplete cleanup was not reported' unless instance.warnings == [
+      'generic workload cleanup incomplete: command channel is unrecoverable; cleanup not attempted',
+    ]
+  end
+
+  cleanup_error = exception.call(SyntheticCleanupFailure, 'cleanup after successful body failed')
+  instance = AgedConsumer.new(cleanup_error: cleanup_error)
+  assert_failure.call(instance, aging_settings, cleanup_error)
+
+  ['not-json', '{}', '{"cleanupComplete":false}', '{"cleanupComplete":true,"extra":true}'].each do |output|
+    instance = AgedConsumer.new(cleanup_output: output)
+    begin
+      instance.run_workload_transition(aging_settings)
+      raise 'malformed/incomplete cleanup returned a success result'
+    rescue JSON::ParserError
+      raise 'unexpected JSON parsing failure' unless output == 'not-json'
+    rescue RuntimeError => error
+      raise unless error.message == 'generic workload cleanup was incomplete'
+    end
+    primary = exception.call(SyntheticProgressFailure, 'primary with malformed cleanup')
+    instance = AgedConsumer.new(failure_stage: :forward, primary_error: primary, cleanup_output: output)
+    assert_failure.call(instance, aging_settings, primary)
+    raise 'malformed cleanup did not report a secondary failure' unless instance.warnings.length == 1 &&
+      instance.warnings.first.start_with?('generic workload cleanup failed (')
+  end
+end
+
+# The extracted real wrapper remains an exact direct call when this row has
+# no busy/aged observer allocation; lifecycle/failure-recovery stay unchanged.
+context = AgedConsumer.new
+calls = []
+caller_thread = Thread.current
+fake = Object.new
+fake.define_singleton_method(:succeeds) do |command, timeout:|
+  raise 'mutation moved off the original calling thread' unless Thread.current.equal?(caller_thread)
+  calls << [command, timeout]
+  [0, command]
+end
+context.instance_variable_set(:@machine, fake)
+member = {'identity' => {'moduleName' => 'lp_selected'}, 'release' => '6.12.48.1'}
+['insmod /exact/module.ko', "sh -c 'echo 0 > /sys/kernel/livepatch/lp_selected/enabled'", 'rmmod lp_selected'].zip(
+  %w[insmod disable rmmod],
+).each do |command, operation|
+  raise 'direct mutation return changed' unless context.mutation_succeeds(member, operation, command) == [0, command]
+end
+raise 'mutation argv/60s changed' unless calls == [
+  ['insmod /exact/module.ko', 60],
+  ["sh -c 'echo 0 > /sys/kernel/livepatch/lp_selected/enabled'", 60],
+  ['rmmod lp_selected', 60],
+]
+puts 'generic actual mutation direct-call preservation matrix passed'
+
+RUBY
+  cat <<'RUBY'
+# Execute the real forward/reverse callers as well as both mutation branches.
+class ActualMutationConsumer < AgedConsumer
+  ROW = {}
+RUBY
+  cat "$work/wait-enabled.rb" "$work/load-set.rb" "$work/reverse-set.rb"
+  cat <<'RUBY'
+  attr_accessor :on_snapshot
+  attr_reader :messages, :calls, :snapshots
+
+  def initialize(observed:, consumed:, primary:)
+    super()
+    @mutation_observations = observed ? 0 : nil
+    @mutation_nmi_attempted = consumed
+    @messages, @calls, @snapshots = [], [], []
+    @ready = Queue.new
+    @captured_set = {'members' => [{'identity' => {
+      'moduleName' => 'lp_selected', 'module' => '/exact/module.ko',
+    }, 'release' => '6.12.48.1'}]}
+    @set = {'members' => [{'release' => '6.12.48.1'}], 'kernelVersion' => '6.12.48'}
+    @machine = Object.new
+    owner = self
+    @machine.define_singleton_method(:succeeds) do |command, timeout: nil|
+      owner.record_command(command, timeout, primary)
+    end
+    @machine.define_singleton_method(:wait_until_succeeds) do |command, timeout:|
+      owner.calls << [:convergence, command, timeout, owner.monotonic_seconds]
+    end
+  end
+
+  def record_command(command, timeout, primary)
+    @calls << [:command, command, timeout, @now]
+    return [0, ''] if command.start_with?('test ')
+
+    @ready.pop.join unless @mutation_observations.nil?
+    @now += timeout == 180 ? 75 : 45
+    raise primary unless primary.nil?
+
+    [0, 'primary result']
+  end
+
+  def mutation_diagnostic_wait(_condition, _mutex, seconds)
+    @now += seconds
+    @ready << Thread.current
+  end
+
+  def puts(message)
+    @messages << message
+  end
+
+  def shell(value)
+    value
+  end
+
+  def patch_dir(name)
+    "/sys/kernel/livepatch/#{name}"
+  end
+
+  def wait_completed_disable(_name); end
+  def wait_removed(_name); end
+
+  def expect(actual)
+    Object.new.tap do |matcher|
+      matcher.define_singleton_method(:to) { |expected| raise 'release mismatch' unless actual == expected }
+    end
+  end
+
+  def eq(expected)
+    expected
+  end
+end
+
+module VpsadminosFailureLogs
+  class << self
+    attr_accessor :consumer
+
+    def livepatch_snapshot(_machine, _identity, _operation, **options)
+      consumer.snapshots << options
+      consumer.on_snapshot&.call
+      {status: 0, output: 'snapshot'}
+    end
+  end
+end
+
+intel = '6.12.48.1--set-vendor-busy-transition--intel'
+[intel, '6.12.48.1--set-vendor-busy-transition--amd', "#{intel}-other"].each do |row|
+  [false, true].each do |observed|
+    [false, true].each do |consumed|
+      klass = ActualMutationConsumer
+      klass::ROW.replace('rowId' => row)
+      instance = klass.new(observed: observed, consumed: consumed, primary: nil)
+      VpsadminosFailureLogs.consumer = instance
+      instance.load_set
+      insertion = instance.calls.find { |call| call[1] == 'insmod /exact/module.ko' }
+      allowance = row == intel ? 180 : 60
+      raise 'exact insertion allowance changed' unless insertion[2] == allowance
+      convergence = instance.calls.find { |call| call.first == :convergence }
+      duration = allowance == 180 ? 75 : 45
+      raise 'convergence did not start separately after insertion' unless
+        convergence[2..] == [180, (observed ? 30 : 0) + duration]
+      raise 'observer count changed' unless instance.snapshots.length == (observed ? 1 : 0)
+      if observed
+        options = instance.snapshots.fetch(0)
+        raise 'observer deadline changed' unless options[:deadline] == 45
+        raise 'NMI consumption changed insertion selection' unless options[:nmi_backtrace] == (row == intel && !consumed)
+      end
+      instance.reverse_set
+      reverse = instance.calls.select { |call| call.first == :command && call[1].match?(/^(sh -c|rmmod)/) }
+      raise 'reverse default allowance changed' unless reverse.length == 2 && reverse.all? { |call| call[2] == 60 }
+      raise 'duplicate mutation observer' unless instance.snapshots.length == (observed ? 3 : 0)
+    end
+  end
+end
+
+# A secondary snapshot failure cannot replace a primary180s insertion timeout.
+[false, true].each do |observed|
+  klass = ActualMutationConsumer
+  klass::ROW.replace('rowId' => intel)
+  primary = exception.call(OsVm::TimeoutError, 'primary insertion timeout')
+  backtrace = primary.backtrace.dup
+  instance = klass.new(observed: observed, consumed: false, primary: primary)
+  instance.on_snapshot = -> { raise 'secondary snapshot error' }
+  VpsadminosFailureLogs.consumer = instance
+  begin
+    instance.load_set
+    raise 'failed insertion returned'
+  rescue OsVm::TimeoutError => actual
+    raise 'primary insertion exception changed' unless actual.equal?(primary) && actual.backtrace == backtrace
+  end
+  raise 'convergence followed failed insertion' if instance.calls.any? { |call| call.first == :convergence }
+  raise 'primary timeout allowance changed' unless instance.calls.first[2] == 180
+end
+puts 'generic actual exact-row insertion180/separate convergence180/reverse60 matrix passed'
+
+puts 'generic primary exception and strict cleanup busy/aged matrix passed'
 puts 'generic aged-transition helper and consumer matrix passed'
 RUBY
 } >"$work/aging-method-matrix.rb"
 
 "$ruby" -c "$work/aging-method-matrix.rb" >/dev/null
-"$ruby" "$work/aging-method-matrix.rb"
+"$ruby" "$work/aging-method-matrix.rb" "$repository_root/osvm/lib/osvm/exceptions.rb"
 
 make_marker() {
   local row_id=$1

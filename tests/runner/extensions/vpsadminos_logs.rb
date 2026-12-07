@@ -1,4 +1,5 @@
 require 'fileutils'
+require 'shellwords'
 
 module VpsadminosFailureLogs
   module_function
@@ -24,6 +25,397 @@ module VpsadminosFailureLogs
       f.puts("diagnostic collection failed: #{e.class}: #{e.message}")
       f.puts(e.backtrace.join("\n")) if e.backtrace
     end
+  end
+
+  # This is deliberately separate from the broad post-failure collector.
+  def livepatch_snapshot(machine, identity, operation, python:, deadline:, nmi_backtrace: false)
+    raise 'reserved diagnostics shell is missing' unless machine.shells.include?(:diagnostics)
+
+    command = livepatch_snapshot_script(identity, operation, python:, nmi_backtrace:)
+    now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    return { status: 'late/missed', partial: true } if now >= deadline - 10
+
+    timeout = [15, deadline - now].min
+    status, output = machine.execute(command, timeout:, deadline:, shell: :diagnostics)
+    bounded = output.byteslice(0, 256 * 1024).dup.force_encoding(Encoding::UTF_8)
+    bounded = bounded.scrub.byteslice(0, 256 * 1024).scrub('')
+    { status: status, output: bounded,
+      truncated: output.bytesize > 256 * 1024 || output.include?('outputTruncated=True'),
+      partial: status != 0 || output.include?('partial=True') }
+  end
+
+  def livepatch_snapshot_script(identity, operation, python:, nmi_backtrace: false)
+    name = identity.fetch('moduleName')
+    raise 'invalid selected module name' unless /\A[a-zA-Z0-9_]+\z/.match?(name)
+    raise 'invalid mutation operation' unless %w[insmod disable rmmod].include?(operation)
+    raise 'diagnostic Python must be absolute' unless python.start_with?('/')
+
+    argv = [python, '-', name, identity.fetch('module'), operation]
+    argv << 'nmi' if nmi_backtrace
+    argv = argv.map { |arg| Shellwords.escape(arg) }.join(' ')
+    "timeout -k 1 8 #{argv} <<'LIVEPATCH_SNAPSHOT'\n#{livepatch_snapshot_python}LIVEPATCH_SNAPSHOT\n"
+  end
+
+  def livepatch_snapshot_python
+    <<~'PYTHON'
+      import json
+      import os
+      import signal
+      import stat
+      import subprocess
+      import sys
+      import time
+
+      module, module_path, operation = sys.argv[1:4]
+      nmi_requested = sys.argv[4:] == ['nmi'] and operation == 'insmod'
+      nmi_started = time.monotonic()
+      nmi_attempted = False
+      dmesg_collected = False
+      tool_output_complete = False
+      dimensions = ('cpu', 'scheduler', 'forkExec', 'cgroupMigration',
+                    'loopbackNetwork', 'filesystemIntegrity')
+      reads = 0
+      written = 0
+      group_written = None
+      truncated = False
+      partial = False
+
+
+      def emit(label, value):
+          global written, group_written, truncated
+          data = (label + ': ' + str(value) + '\n').encode('utf-8', 'backslashreplace')
+          capacity = 256 * 1024 - 512 - written
+          if group_written is not None:
+              capacity = min(capacity, 8192 - 128 - group_written)
+          if len(data) > capacity:
+              data = data[:max(0, capacity)]
+              truncated = True
+          sys.stdout.buffer.write(data)
+          written += len(data)
+          if group_written is not None:
+              group_written += len(data)
+
+
+      def read_file(path, limit, directory=None):
+          global reads, partial
+          if reads >= 128:
+              partial = True
+              emit(path, 'missing: file-read cap exhausted')
+              return None
+          reads += 1
+          try:
+              fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+              try:
+                  if directory is not None and not stat.S_ISREG(os.fstat(fd).st_mode):
+                      raise ValueError('not a regular workload file')
+                  value = os.read(fd, limit)
+              finally:
+                  os.close(fd)
+              if len(value) >= limit:
+                  partial = True
+                  emit(path, 'possibly truncated')
+              return value[:limit]
+          except (OSError, ValueError) as error:
+              partial = True
+              emit(path, 'missing/raced: ' + str(error))
+              return None
+
+
+      def show_file(path, limit, directory=None):
+          value = read_file(path, limit, directory)
+          emit(path, repr(value))
+          return value
+
+
+      def process_identity(raw):
+          if raw is None:
+              return None
+          try:
+              prefix, fields = raw.rsplit(b')', 1)
+              fields = fields.split()
+              return dict(pid=int(prefix.split(b'(', 1)[0]), state=fields[0].decode(),
+                          pgid=int(fields[2]), startTime=int(fields[19]))
+          except (ValueError, IndexError, UnicodeError):
+              return None
+
+
+      def tool_tail(command, maximum, tail=False):
+          global tool_output_complete
+          result = subprocess.run(['sh', '-c', command + (' | tail -c ' if tail else ' | head -c ') + str(maximum)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+          tool_output_complete = result.returncode == 0 and len(result.stdout) < maximum
+          emit('bounded tool pipeline status', result.returncode)
+          if len(result.stdout) >= maximum:
+              emit('bounded tool output', 'possibly truncated')
+          return result.stdout[:maximum]
+
+
+      def matches_mutation(argv):
+          if not argv:
+              return False
+          executable = os.path.basename(argv[0])
+          if operation == 'insmod':
+              return (executable == b'insmod' and argv[1:] == [module_path.encode()]) or (
+                  executable == b'kmod' and argv[1:] == [b'insmod', module_path.encode()])
+          if operation == 'rmmod':
+              return (executable == b'rmmod' and argv[1:] == [module.encode()]) or (
+                  executable == b'kmod' and argv[1:] == [b'rmmod', module.encode()])
+          return executable == b'sh' and argv[1:] == [b'-c', ('echo 0 > /sys/kernel/livepatch/' + module + '/enabled').encode()]
+
+
+      class TaskTimeout(Exception):
+          pass
+
+
+      def task_alarm(_signum, _frame):
+          raise TaskTimeout('task group exceeded one second')
+
+
+      def collect_task(pid, tid, reason, recorded=None):
+          global group_written, partial
+          group_written = 0
+          observation = None
+          previous_handler = signal.signal(signal.SIGALRM, task_alarm)
+          try:
+              signal.setitimer(signal.ITIMER_REAL, 1)
+              emit('task group', dict(pid=pid, tid=tid, reason=reason, recorded=recorded))
+              before = show_file('/proc/%s/stat' % pid, 1024)
+              command = show_file('/proc/%s/cmdline' % pid, 2048)
+              stack = None
+              for field, limit in [('wchan', 512), ('stack', 3072), ('patch_state', 128)]:
+                  value = show_file('/proc/%s/task/%s/%s' % (pid, tid, field), limit)
+                  if field == 'stack':
+                      stack = value
+              after = show_file('/proc/%s/stat' % pid, 1024)
+              first, last = process_identity(before), process_identity(after)
+              state = 'observed'
+              if first is None or last is None:
+                  state = 'missing/exited/malformed'
+              elif first['startTime'] != last['startTime'] or first['pgid'] != last['pgid']:
+                  state = 'raced/reused'
+              elif last['state'] in ('Z', 'X', 'x'):
+                  state = 'exited'
+              elif recorded is not None:
+                  same = all(first[key] == last[key] == recorded[key] for key in ('pid', 'pgid', 'startTime'))
+                  state = 'recorded identity matches' if same else 'reused/identity mismatch'
+                  if not command or not all(token in command.split(b'\0') for token in (b'worker', reason.encode())):
+                      state += '; worker argv missing/mismatch'
+              emit('identity observation only, no ownership grant', dict(before=first, after=last, state=state))
+              if first and last and first['pid'] == last['pid'] == pid and all(
+                      first[key] == last[key] for key in ('pgid', 'startTime')):
+                  observation = dict(identity=last, before=first, argv=command, stack=stack)
+          except TaskTimeout as error:
+              partial = True
+              emit('task group partial', str(error))
+          finally:
+              signal.setitimer(signal.ITIMER_REAL, 0)
+              signal.signal(signal.SIGALRM, previous_handler)
+              group_written = None
+              # The reserved128 bytes keep this footer inside the8KiB bound.
+              emit('end task group', pid)
+          return observation
+
+
+      def loader_matches(observation):
+          if observation is None or observation['stack'] != b'':
+              return False
+          if observation['identity']['state'] != 'R' or observation['before']['state'] != 'R':
+              return False
+          command = observation['argv']
+          return (command is not None and len(command) < 2048 and command.endswith(b'\0') and
+                  matches_mutation(command.rstrip(b'\0').split(b'\0')))
+
+
+      def nmi_backtrace(observation):
+          global nmi_attempted, partial
+          # The task's one-second alarm has already been disarmed. NMI polling
+          # is guest kernel work; userspace timeout cannot promise to cancel it.
+          if nmi_attempted:
+              return
+          nmi_attempted = True
+          if not candidate_scan_complete:
+              emit('NMI backtrace skipped', 'candidate scan incomplete: table or cmdline/read budget uncertainty')
+              return
+          if len(mutation_tasks) != 1 or not loader_matches(observation):
+              emit('NMI backtrace skipped', 'ambiguous, non-running, raced or nonempty/missing stack')
+              return
+          identity = observation['identity']
+          pid = identity['pid']
+          online = read_file('/sys/devices/system/cpu/online', 256)
+          try:
+              if online is None or len(online) >= 256:
+                  raise ValueError('missing/truncated online CPU set')
+              cpus = set()
+              for item in online.decode('ascii').strip().split(','):
+                  parts = item.split('-')
+                  if len(parts) not in (1, 2) or not all(part.isdigit() for part in parts):
+                      raise ValueError('invalid online CPU set')
+                  low, high = int(parts[0]), int(parts[-1])
+                  if high < low or high - low >= 8:
+                      raise ValueError('online CPU set exceeds eight')
+                  cpus.update(range(low, high + 1))
+              if not cpus or len(cpus) > 8:
+                  raise ValueError('online CPU set exceeds eight')
+          except (ValueError, UnicodeError) as error:
+              emit('NMI backtrace skipped', str(error))
+              return
+          before = process_identity(read_file('/proc/%s/stat' % pid, 1024))
+          command = read_file('/proc/%s/cmdline' % pid, 2048)
+          if (before != identity or command != observation['argv'] or
+                  time.monotonic() - nmi_started >= 7):
+              emit('NMI backtrace skipped', dict(reason='late/exited/reused/argv race', identity=before))
+              return
+          record = dict(loader=identity, onlineCpus=sorted(cpus), monotonic=time.monotonic(),
+                        uptime=repr(read_file('/proc/uptime', 256)),
+                        frames='partial/coalesced/missing CPU or task frames possible; RIP is instantaneous')
+          emit('NMI backtrace request', record)
+          sys.stdout.buffer.flush()
+          fd = None
+          try:
+              fd = os.open('/proc/sysrq-trigger', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+              count = os.write(fd, b'l')
+              emit('NMI backtrace write', dict(bytes=count, monotonic=time.monotonic(),
+                                             completeCpuDump=False, insertionSuccess=False))
+              if count != 1:
+                  partial = True
+          except OSError as error:
+              partial = True
+              emit('NMI backtrace write error', str(error))
+          finally:
+              if fd is not None:
+                  os.close(fd)
+          after = process_identity(read_file('/proc/%s/stat' % pid, 1024))
+          emit('NMI backtrace post-request', dict(identity=after, sameIdentity=after == identity,
+                                                uptime=repr(read_file('/proc/uptime', 256)),
+                                                monotonic=time.monotonic()))
+          partial = True  # A write return cannot establish complete NMI delivery.
+
+
+      def collect_dmesg():
+          global dmesg_collected
+          if not dmesg_collected:
+              emit('dmesg tail', tool_tail('dmesg 2>&1', 65536, tail=True).decode('utf-8', 'backslashreplace'))
+              dmesg_collected = True
+              if nmi_attempted:
+                  emit('NMI backtrace frame coverage', 'unverified: coalesced, missing or truncated frames possible')
+
+
+      # MUTATION_SNAPSHOT_MAIN_BEGIN -- fake fixtures execute these same helpers.
+      for prefix, fields in [('/sys/kernel/livepatch/', ('enabled', 'transition', 'replace')),
+                             ('/sys/module/', ('initstate', 'refcnt', 'taint'))]:
+          for field in fields:
+              show_file(prefix + module + '/' + field, 512)
+      for path in ('/proc/uptime', '/proc/loadavg', '/proc/pressure/cpu', '/proc/pressure/io', '/proc/pressure/memory'):
+          show_file(path, 4096)
+
+      def collect_workload():
+          global partial
+          records = {}
+          state_dir = counters_dir = None
+          try:
+              state_dir = os.open('/run/livepatch-generic-workload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+              owner = show_file('owner.json', 4096, state_dir)
+              raw_records = show_file('pids.json', 4096, state_dir)
+              try:
+                  if raw_records is None or len(raw_records) >= 4096:
+                      raise ValueError('missing or truncated worker identity set')
+                  records = json.loads(raw_records)
+                  if not isinstance(records, dict) or set(records) != set(dimensions):
+                      raise ValueError('incomplete worker identity set')
+                  for entry in records.values():
+                      if not isinstance(entry, dict) or set(entry) != {'pid', 'pgid', 'startTime'} or not all(
+                              type(entry[key]) is int and entry[key] > 0 for key in entry):
+                          raise ValueError('malformed worker identity')
+              except (ValueError, TypeError) as error:
+                  partial = True
+                  emit('pids.json', 'ambiguous/malformed: ' + str(error))
+                  records = {}
+              try:
+                  counters_dir = os.open('counters', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=state_dir)
+              except OSError as error:
+                  emit('counters', 'missing/no-follow: ' + str(error))
+              for dimension in dimensions:
+                  if counters_dir is not None:
+                      show_file(dimension, 4096, counters_dir)
+                  show_file('error.' + dimension, 4096, state_dir)
+          except OSError as error:
+              partial = True
+              emit('workload directory', 'missing/no-follow: ' + str(error))
+          finally:
+              for directory in (counters_dir, state_dir):
+                  if directory is not None:
+                      os.close(directory)
+          return records
+
+      records = {} if nmi_requested else collect_workload()
+
+      table = tool_tail('ps -eLo pid=,tid=,ppid=,pgid=,state=,wchan:32=,comm= 2>&1', 32768)
+      candidate_scan_complete = tool_output_complete and table.endswith(b'\n')
+      emit('pid tid parent group state wchan comm table', table.decode('utf-8', 'backslashreplace'))
+      rows = []
+      for line in table.splitlines():
+          fields = line.split()
+          if len(fields) == 7 and all(field.isdigit() for field in fields[:4]):
+              rows.append((int(fields[0]), int(fields[1]), fields[4], fields[6]))
+      emit('task table partial/malformed', not rows or len(rows) != len(table.splitlines()))
+      candidate_scan_complete = candidate_scan_complete and bool(rows) and len(rows) == len(table.splitlines())
+      mutation_tasks = []
+      scanned = set()
+      for pid, tid, state, comm in rows:
+          if pid in scanned or comm not in (b'insmod', b'modprobe', b'rmmod', b'kmod', b'sh'):
+              continue
+          if reads >= 128 - 8 * 6:
+              candidate_scan_complete = False
+              emit('mutation candidates', 'ambiguous: cmdline-read budget exhausted')
+              break
+          scanned.add(pid)
+          argv = read_file('/proc/%s/cmdline' % pid, 2048)
+          if argv is None or len(argv) >= 2048 or not argv.endswith(b'\0'):
+              candidate_scan_complete = False
+              continue
+          if matches_mutation(argv.rstrip(b'\0').split(b'\0')):
+              mutation_tasks.append((pid, tid, 'exact mutation argv', None))
+      emit('exact mutation candidates (observation, not ownership)', dict(
+          count=len(mutation_tasks), ambiguous=not candidate_scan_complete or len(mutation_tasks) != 1))
+      precollected = set()
+      if nmi_requested:
+          observation = None
+          if len(mutation_tasks) == 1:
+              pid, tid, reason, entry = mutation_tasks[0]
+              observation = collect_task(pid, tid, reason, entry)
+              precollected.add(pid)
+          nmi_backtrace(observation)
+          collect_dmesg()
+          records = collect_workload()
+      selected = mutation_tasks + [(entry['pid'], entry['pid'], dimension, entry) for dimension, entry in records.items()]
+      # Preserve the existing loader-first, then D-state selector, deduplicating groups.
+      selected += [(pid, tid, 'loader/D-state selector', None) for pid, tid, state, comm in rows
+                   if comm in (b'insmod', b'modprobe')]
+      selected += [(pid, tid, 'loader/D-state selector', None) for pid, tid, state, comm in rows if state.startswith(b'D')]
+      by_pid = {}
+      for dimension, entry in records.items():
+          by_pid.setdefault(entry['pid'], []).append((dimension, entry))
+      seen = precollected.copy()
+      for pid, tid, reason, entry in selected:
+          if pid in seen:
+              emit('duplicate task group', pid)
+              continue
+          if len(seen) == 8:
+              emit('task groups', 'truncated: eight-group cap')
+              break
+          seen.add(pid)
+          if entry is None and pid in by_pid:
+              dimension, entry = by_pid[pid][0]
+              emit('recorded PID also selected by ' + reason, by_pid[pid])
+              reason = dimension
+          if len(by_pid.get(pid, [])) > 1:
+              emit('ambiguous duplicate recorded PID', by_pid[pid])
+          collect_task(pid, tid, reason, entry)
+      collect_dmesg()
+      footer = '\npartial=%s fileReads=%d/128 taskGroups=%d/8 outputTruncated=%s\n' % (
+          partial or reads >= 128 or truncated, reads, len(seen), truncated)
+      sys.stdout.buffer.write(footer.encode())
+    PYTHON
   end
 
   def diagnostics_script
