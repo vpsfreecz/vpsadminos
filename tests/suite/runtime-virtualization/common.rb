@@ -209,14 +209,22 @@ extend(Module.new do
     end.join
     script = <<~SH
       set -euo pipefail
+      capture_started=$SECONDS
+      # Wrapper-relative, coarse Bash seconds: boundary diagnostics only, never
+      # completion proof. No timer process or change to the native stderr bytes.
+      capture_phase() {
+        printf 'capture_phase\\t%s\\t%s\\tbash_seconds_elapsed_coarse\\t%s\\t%s\\n' "$1" "$2" "$((SECONDS - capture_started))" "$3" || :
+      }
       #{capture}
       tmp=$(mktemp -d #{Shellwords.escape("/tmp/#{token}.XXXXXX")})
-      child=; writer=; reader=; physical_pid=; ticks=
+      child=; writer=; reader=; physical_pid=; ticks=; releasing=0
       finish() {
         primary=$?
         trap - EXIT
         trap '' INT TERM
         set +e
+        capture_phase finish entry "$primary"
+        [ "$releasing" = 1 ] || capture_phase release_reap entry unavailable
         [ -z "$writer" ] || exec {writer}>&-
         if [ -n "$reader" ]; then
           cat <&"$reader" | tee -a "$tmp/guest"
@@ -237,11 +245,18 @@ extend(Module.new do
         fi
         printf 'capture_status\\t%s\\ncapture_reaped\\t%s\\n' "$status" "$reaped"
         printf 'capture_stderr\\t'; base64 -w 0 "$tmp/error"; printf '\\n'
-        if ! rm -f -- "$tmp/in" "$tmp/out" "$tmp/error" "$tmp/guest" "$tmp/mapping" "$tmp/mapping-error" || ! rmdir -- "$tmp"; then
+        capture_phase release_reap exit "$status"
+        capture_phase final_cleanup entry unavailable
+        cleanup_status=0
+        rm -f -- "$tmp/in" "$tmp/out" "$tmp/error" "$tmp/guest" "$tmp/mapping" "$tmp/mapping-error" || cleanup_status=$?
+        if [ "$cleanup_status" = 0 ]; then rmdir -- "$tmp" || cleanup_status=$?; fi
+        if [ "$cleanup_status" != 0 ]; then
           [ "$primary" != 0 ] || primary=1
         fi
+        capture_phase final_cleanup exit "$cleanup_status"
         [ "$primary" != 0 ] || primary=$status
         [ "$reaped" = 1 ] || { [ "$primary" != 0 ] || primary=1; }
+        capture_phase finish exit "$primary"
         exit "$primary"
       }
       startticks() {
@@ -262,8 +277,8 @@ extend(Module.new do
         [ "$(cat /proc/$physical_pid/cgroup)" = "$membership" ] || return 1
       }
       trap finish EXIT
-      trap 'exit 130' INT
-      trap 'exit 143' TERM
+      trap 'capture_phase trap_INT entry 130; exit 130' INT
+      trap 'capture_phase trap_TERM entry 143; exit 143' TERM
       : > "$tmp/guest"; : > "$tmp/error"
       mkfifo "$tmp/in" "$tmp/out"
       #{Shellwords.join(['osctl', 'ct', 'exec', @runtime_ct, 'timeout', '-k', '2', guest_seconds.to_s, '/bin/bash', '-c', guest])} < "$tmp/in" > "$tmp/out" 2> "$tmp/error" &
@@ -281,11 +296,13 @@ extend(Module.new do
       [[ "$guest_pid" =~ ^[1-9][0-9]*$ ]] && [ "$guest_ns" = #{Shellwords.escape(pid_namespace)} ]
       # Native cgroup selection also includes helpers outside the CT PID ns.
       # Their ctpid is rendered as "-"; retain the exact table before parsing it.
+      capture_phase mapping entry unavailable
       mapping_status=0
       osctl ct ps -H -o pid,ctpid #{Shellwords.escape("tank:#{@runtime_ct}")} > "$tmp/mapping" 2> "$tmp/mapping-error" || mapping_status=$?
       printf 'capture_mapping_status\\t%s\\n' "$mapping_status"
       printf 'capture_mapping_stdout\\t'; base64 -w 0 "$tmp/mapping"; printf '\\n'
       printf 'capture_mapping_stderr\\t'; base64 -w 0 "$tmp/mapping-error"; printf '\\n'
+      capture_phase mapping exit "$mapping_status"
       if [ "$mapping_status" != 0 ]; then
         printf 'capture_mapping_outcome\\tcommand_failed\\n'
         echo 'native task mapping command failed' >&2
@@ -306,12 +323,16 @@ extend(Module.new do
       esac
       printf 'capture_mapping_outcome\\t%s\\n' "$outcome"
       [ "$mapping_result" = 0 ] || { echo "native task mapping $outcome" >&2; exit "$mapping_result"; }
+      capture_phase physical_read entry unavailable
       ticks=$(startticks "$physical_pid")
       membership=$(cat /proc/$physical_pid/cgroup)
       check_identity || { echo 'capture identity changed' >&2; exit 1; }
       printf 'capture_host_pid\\t%s\\ncapture_startticks\\t%s\\n' "$physical_pid" "$ticks"
       #{reads}
       check_identity || { echo 'capture identity changed' >&2; exit 1; }
+      capture_phase physical_read exit 0
+      releasing=1
+      capture_phase release_reap entry unavailable
       printf '%s\\n' #{Shellwords.escape(token)} >&"$writer"
     SH
     begin
@@ -321,6 +342,17 @@ extend(Module.new do
 
       proof = {}
       records = output.lines.reject do |line|
+        if line.start_with?("capture_phase\t")
+          _key, phase, event, clock, elapsed, phase_status, *extra = line.chomp.split("\t", -1)
+          phases = %w[mapping physical_read release_reap final_cleanup finish trap_INT trap_TERM]
+          unless extra.empty? && phases.include?(phase) && %w[entry exit].include?(event) &&
+                 (!phase.start_with?('trap_') || event == 'entry') && clock == 'bash_seconds_elapsed_coarse' &&
+                 elapsed&.match?(/\A[0-9]+\z/) && phase_status&.match?(/\A(?:[0-9]+|unavailable)\z/)
+            raise 'malformed capture phase diagnostic'
+          end
+
+          next true
+        end
         next false unless line.start_with?('capture_')
 
         key, *values = line.chomp.split("\t", -1)
