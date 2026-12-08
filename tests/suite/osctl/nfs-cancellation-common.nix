@@ -301,17 +301,59 @@ in
       end
     end
 
-    def mount_nfs(ct, version, path = '/mnt/nfs')
+    def nfs_cycle_mount_record(table, version, path, context)
+      records = table.lines.map(&:split).select { |fields| fields[1] == path }
+      unless records.length == 1 && records.first.length == 6
+        fail "#{context}: expected one six-field mount record for #{path}, got #{records.inspect}"
+      end
+
+      record = records.first
+      expected_type = version == '3' ? 'nfs' : 'nfs4'
+      unless record[0] == '10.0.0.10:/srv/nfs-cancellation' && record[2] == expected_type
+        fail "#{context}: unexpected NFS source/type in #{record.inspect}"
+      end
+
+      record
+    end
+
+    def mount_nfs(ct, version, path = '/mnt/nfs', cycle: nil)
       machine.succeeds(
         "osctl ct exec #{ct} mount -t nfs " \
           "-o vers=#{version},proto=tcp,${nfsRetryOptions} " \
           "10.0.0.10:/srv/nfs-cancellation #{path}",
       )
+      init_pid = nil
+      if cycle.nil?
+        options = machine.succeeds("osctl ct exec #{ct} cat /proc/mounts")[1]
+          .lines.find { |line| line.split[1] == path }.split[3].split(',')
+      else
+        # Reuse this cycle's fresh PID for the following cancellation controls.
+        # Reading its proc table avoids attaching another container process.
+        raw_pid = machine.succeeds("osctl ct show -H -o init_pid #{ct}")[1].strip
+        unless raw_pid.match?(/\A[1-9][0-9]*\z/)
+          fail "NFS #{version} #{ct} cycle #{cycle}: invalid init PID #{raw_pid.inspect}"
+        end
+        init_pid = Integer(raw_pid, 10)
+        context = "NFS #{version} #{ct} cycle #{cycle} init PID #{init_pid}"
+        record = nfs_cycle_mount_record(
+          machine.succeeds("cat /proc/#{init_pid}/mounts")[1], version, path, context,
+        )
+        if cycle == 0
+          # An attached process may render a different namespace/root view.
+          # Keep the original reader once per protocol and compare every field.
+          original = nfs_cycle_mount_record(
+            machine.succeeds("osctl ct exec #{ct} cat /proc/mounts")[1],
+            version, path, "#{context} original reader",
+          )
+          expect(record).to eq(original), "#{context}: mount readers disagree"
+          puts "NFS cycle mount reader guard matched protocol=#{version} init_pid=#{init_pid}"
+        end
+        options = record[3].split(',')
+      end
       # Do not request a retry mode: assert the selected kernel source policy.
-      options = machine.succeeds("osctl ct exec #{ct} cat /proc/mounts")[1]
-        .lines.find { |line| line.split[1] == path }.split[3].split(',')
       expect(options).to include('soft')
       expect(options).not_to include('hard', 'softerr')
+      init_pid
     end
 
     def with_restored_nfs_client(version, before_restore: [])
@@ -1442,8 +1484,7 @@ in
               isolate_client('D')
             end
             machine.succeeds("osctl ct start nfs1", timeout: 60)
-            mount_nfs('nfs1', version)
-            init_pid = Integer(machine.succeeds("osctl ct show -H -o init_pid nfs1")[1].strip)
+            init_pid = mount_nfs('nfs1', version, cycle: cycle)
             control = nfs_namespace_control(init_pid)
             machine.succeeds(
               "#{control} 'mount --make-rslave /; mount -t sysfs sysfs /sys; " \
