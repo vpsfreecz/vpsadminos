@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Layout-specific doubles run generated callbacks. The allocator marker proves
-# shell control flow only; registered VM tests use the real account allocator.
+# shell control flow only, not real account allocation or VM upgrade behavior.
 set -euo pipefail
 snippet=$1
 early_mounts=$2
