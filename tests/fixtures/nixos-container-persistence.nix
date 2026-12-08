@@ -1,4 +1,4 @@
-# Immutable sources shared by the pure check and registered upgrade suite.
+# Immutable sources for the pure persistence checks.
 {
   system,
   nixpkgs ? null,
@@ -41,5 +41,4 @@ in
     (if impermanence == null then (fromLock "impermanence").outPath else impermanence.outPath)
     + "/nixos.nix";
   oldSource = (fetch oldMetadata).outPath;
-  inherit oldMetadata;
 }
