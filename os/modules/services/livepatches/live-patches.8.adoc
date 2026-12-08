@@ -309,7 +309,12 @@ direction, goal and cancellation phase. Schema 1 receipts are distinct from
 identity and conflicting operations are refused.
 
 Intent is written before insertion, disable or reversal. Failures and
-interrupts retain it. Same-direction commands resume the exact goal. A forward
+interrupts retain it, except after a confirmed rejected insertion. In that case,
+the manager verifies ownership and absence of the module, livepatch entry and
+applied marker before removing the attempt's release link and load intent.
+It still returns the original insertion error. Uncertain kernel state or
+incomplete cleanup retains the remaining evidence and still fails.
+Same-direction commands resume the exact goal. A forward
 operation that converges between invocations still needs full verification
 before publishing its applied marker; the timestamp is verification time.
 An owned forward intent permits bare or selective resumption. Without an intent,

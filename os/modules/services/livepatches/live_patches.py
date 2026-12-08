@@ -1561,6 +1561,49 @@ class Batch:
             return
         raise Refusal(f"{self.name} did not {'converge within the activation deadline' if target else 'finish reverse transition within the deadline'}")
 
+    def rejected_insertion_cleanup(self, attempt):
+        def absent(path):
+            parent = path.parent
+            require(stat.S_ISDIR(parent.stat().st_mode)
+                    and os.access(parent, os.R_OK | os.X_OK, effective_ids=True),
+                    f"cannot establish absence below {parent}")
+            with os.scandir(parent):
+                pass
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                # Missing or inaccessible observation roots are not absence.
+                require(stat.S_ISDIR(parent.stat().st_mode), f"observation root {parent} changed")
+                return
+            raise Refusal(f"{path} remains after rejected insertion")
+
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                    info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        require(attempt is not None and attempt["direction"] == "load"
+                and attempt["goal"] == "active" and attempt["phase"] == "pending"
+                and attempt["origin"] == "load" and attempt["originalMarker"] is None,
+                "rejected insertion has no exact pending load intent")
+        require(self.operation() == attempt, "load intent changed after rejected insertion")
+        receipt = identity(self.operation_path.lstat())
+        self.verify_link()
+        link = self.link.lstat()
+        require(link.st_uid == self.manager.receipt_uid, "release link has a foreign owner")
+        self.manager.check_release(self.data["rollback"], "rejected insertion cleanup")
+        for path in (self.patch, self.module, self.marker):
+            absent(path)
+        require(self.operation() == attempt and identity(self.operation_path.lstat()) == receipt,
+                "load intent changed before rejected insertion cleanup")
+        require(self.link.lstat() == link, "release link changed before rejected insertion cleanup")
+        self.link.unlink()
+        self.manager.event("metadata_action", "link", "succeeded", batch=self, mutation="remove")
+        require(self.operation() == attempt and identity(self.operation_path.lstat()) == receipt,
+                "load intent changed before clearing rejected insertion receipt")
+        self.operation_path.unlink()
+        self.manager.event("metadata_action", "receipt", "succeeded", batch=self, mutation="clear")
+        self.manager.remember("receipt", None, self.name)
+
     def load(self, selective=False):
         self.identity()
         operation = self.operation()
@@ -1569,13 +1612,24 @@ class Batch:
         if phase in ("absent", "insertion-pending"):
             self.manager.check_release(self.data["rollback"], "load preflight")
             self.ensure_link()
-            self.intent("load", "active")
+            attempt = self.intent("load", "active")
             print(f"live-patches: loading and applying {self.name}...")
             try:
                 self.manager.command("insmod", self.variant["file"])
-            except Refusal:
+            except Refusal as error:
+                cause = error.__cause__
+                if isinstance(cause, subprocess.CalledProcessError) and cause.returncode > 0:
+                    try:
+                        self.rejected_insertion_cleanup(attempt)
+                    except (OSError, ValueError, Refusal) as cleanup_error:
+                        self.manager.log(f"rejected insertion cleanup incomplete: {cleanup_error}")
+                detail = str(error)
+                if isinstance(cause, subprocess.CalledProcessError):
+                    detail = f"insmod exit status {cause.returncode}"
+                    if cause.stderr:
+                        detail += f": {cause.stderr.strip()}"
                 self.report()
-                raise Refusal(f"loading and applying {self.name} FAILED")
+                raise Refusal(f"loading and applying {self.name} FAILED: {detail}") from error
         elif phase == "forward-transition":
             self.verify_link()
             self.manager.check_release(self.data["rollback"], "forward resumption")
