@@ -222,6 +222,13 @@ let
           "osctl/ct-send-recv"
           "osctl/ct-uid-gid"
           "osctl/nfs-cancellation"
+          {
+            template = "osctl/nfs-cancellation";
+            instances = [
+              { group = "v3-v40"; }
+              { group = "v41-v42"; }
+            ];
+          }
           "osctl/pool/export-cleanup"
           "osctl-exportfs/mount"
           "rtnl-watchdog"

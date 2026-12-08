@@ -20,8 +20,28 @@ in
   description,
   expectedKernelRelease,
   expectedKernelRevision,
+  protocols ? [
+    "3"
+    "4.0"
+    "4.1"
+    "4.2"
+  ],
+  tags ? [ "ci" ],
 }:
 let
+  supportedProtocols = [
+    "3"
+    "4.0"
+    "4.1"
+    "4.2"
+  ];
+  validProtocols =
+    builtins.isList protocols
+    && protocols != [ ]
+    && builtins.all (version: builtins.elem version supportedProtocols) protocols
+    &&
+      builtins.length (builtins.filter (version: builtins.elem version protocols) supportedProtocols)
+      == builtins.length protocols;
   nfsRetryOptions = "timeo=300,retrans=2";
   utilLinux = pkgs.util-linux;
   kmod = pkgs.kmod;
@@ -80,10 +100,12 @@ let
   };
   kernelRelease = expectedKernelRelease;
 in
+assert
+  validProtocols
+  || throw "NFS cancellation protocols must be a nonempty, duplicate-free subset of 3, 4.0, 4.1 and 4.2";
 {
-  inherit name description;
+  inherit name description tags;
   schedulingCost = 50;
-  tags = [ "ci" ];
   machine = machine // {
     modules = (machine.modules or [ ]) ++ [
       {
@@ -99,6 +121,9 @@ in
   testScript = ''
     require 'json'
     require 'shellwords'
+
+    nfs_cancellation_protocols = ${builtins.toJSON protocols}
+    puts "NFS cancellation: protocols=#{nfs_cancellation_protocols.join(',')} cycles_per_protocol=25"
 
     nfs_cancellation_example_filter = ${builtins.toJSON exampleFilter}
     unless nfs_cancellation_example_filter.empty?
@@ -658,7 +683,7 @@ in
       raise
     end
 
-    %w[3 4.0 4.1 4.2].each do |version|
+    nfs_cancellation_protocols.each do |version|
       describe "NFS #{version}", order: :defined do
         before(:context) do
           # The callback may still use an older connection than the forechannel.
@@ -1454,6 +1479,7 @@ in
               "osctl ct exec nfs1 sh -c 'echo cycle-#{cycle} > /mnt/nfs/cycle-#{cycle}'",
             )
           end
+          puts "NFS cancellation: protocol=#{version} completed_cycles=25"
         end
 
         after(:context) do

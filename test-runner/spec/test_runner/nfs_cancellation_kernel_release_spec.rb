@@ -754,9 +754,16 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     expect(wrapper_source).not_to include('archive/')
   end
 
-  it 'registers only the canonical suite and retires every matrix-only path' do
+  it 'registers the full diagnostic and two CI groups without retired matrix paths' do
     registry = File.read(File.join(REPO_ROOT, 'tests/all-tests.nix'))
-    expect(registry.scan('"osctl/nfs-cancellation"').length).to eq(1)
+    expect(registry.scan('"osctl/nfs-cancellation"').length).to eq(2)
+    expect(registry).to include('template = "osctl/nfs-cancellation";')
+    %w[v3-v40 v41-v42].each do |group|
+      expect(registry.scan("{ group = \"#{group}\"; }").length).to eq(1)
+    end
+    unsplit = wrapper_source.split("else\n  import ../../make-test.nix", 2).fetch(1)
+    expect(unsplit).to include('tags = [ "nfs-cancellation-full" ];')
+    expect(unsplit).not_to include('tags = [ "ci" ];')
     %w[baseline native110 native116].each do |suffix|
       expect(registry).not_to include("osctl/nfs-cancellation-#{suffix}")
       expect(File).not_to exist(

@@ -354,26 +354,59 @@ whole-stack forward/reverse qualification.
 
 ## Stable-kernel NFS cancellation CI
 
-The `osctl/nfs-cancellation` test is part of the ordinary `ci` selector. It
-reads `stableKernelVersion` and the matching kernel record from
-`os/packages/linux/available-kernels.nix`, then boots that kernel through the
-normal vpsAdminOS stable-kernel package path. It has no separate kernel
-revision, archive hash, ZFS pin or version-specific test registration. Updating
-the stable kernel moves this regression to the new stable kernel automatically.
+Ordinary `ci` runs NFS cancellation in two independent fixtures:
+`osctl/nfs-cancellation@v3-v40` covers NFSv3 and NFSv4.0, and
+`osctl/nfs-cancellation@v41-v42` covers NFSv4.1 and NFSv4.2. Each parent owns
+one 8 GiB, four-vCPU VM and runs its two protocol contexts sequentially. Both parents have
+scheduling cost 50. The scheduler can overlap them when resources allow; the
+pair requests 16 GiB and eight vCPUs. Extra setup and contention can offset the
+overlap, so splitting the suite does not guarantee a particular speedup.
 
-Before running examples, the guest verifies the actual kernel release and source
-revision. The suite covers NFSv3 and NFSv4 cancellation, per-server callback
-lifetime, namespace-wide terminal cancellation, NLM shutdown, sibling-client
-isolation, processless descendants, restart and admission behavior, and 25
-forced stop/restart cycles. The teardown regression creates a private sysfs view
-and opens the shutdown control with initial-user-namespace authority. Its helper
-verifies and enters the user namespace that owns the container mount namespace,
-clones the mount tree without cross-owner locks, drops the NFS mount in the
-private slave clone, and re-enters the held original mount namespace for the
-final unmount.
+Both fixtures read `stableKernelVersion` and its matching kernel record from
+`os/packages/linux/available-kernels.nix`, then boot that kernel through the
+normal vpsAdminOS stable-kernel package path. They have no separate kernel
+revision, archive hash, ZFS pin or version-specific registration. Updating the
+stable kernel moves these regressions to the new stable kernel automatically.
+Each guest verifies the actual kernel release, source revision and cancellation
+ABI before running examples.
 
-The test uses the existing machines and per-example deadlines. It does not run
-in the livepatch qualification selectors.
+The two groups run 66 examples and 25 forced stop/restart cycles
+**per protocol**: 100 cycles across the four protocols. The two NFSv3-only
+RPC-auth and legacy-NLM examples run only in `v3-v40`. Each fixture creates its
+own server, clients, mounts, network rules and traces, and performs the complete
+setup and cleanup. Waits and deadlines are unchanged. The normal log records
+the selected protocols, cycle depth and completion of each protocol's 25 cycles.
+
+Each CI fixture has its own server lifetime spanning two protocols. The two
+fixtures do not exercise the accumulated history of all four protocols in one VM. The original
+unsplit `osctl/nfs-cancellation` fixture retains that diagnostic coverage under
+the `nfs-cancellation-full` tag. Run it locally without a `ci` tag:
+
+```sh
+./test-runner.sh test --prebuild -- 'osctl/nfs-cancellation'
+```
+
+To select both CI groups locally, use:
+
+```sh
+./test-runner.sh test --prebuild -t ci -- 'osctl/nfs-cancellation@*'
+```
+
+The native CI workflow uses the same `osctl/nfs-cancellation@*` pattern with
+tag `ci`. Its old exact pattern `osctl/nfs-cancellation` no longer selects a
+CI test. An untagged all-tests invocation includes the unsplit diagnostic as
+well as both groups. The existing whitelisted example-filter diagnostic still
+selects only its named example; it does not qualify the full grouped suite.
+
+The suite covers cancellation, per-server callback lifetime, namespace-wide
+terminal cancellation, NLM shutdown, sibling-client isolation, processless
+descendants, restart and admission behavior. The teardown regression creates a
+private sysfs view and opens the shutdown control with initial-user-namespace
+authority. Its helper verifies and enters the user namespace that owns the
+container mount namespace, clones the mount tree without cross-owner locks,
+drops the NFS mount in the private slave clone, and re-enters the held original
+mount namespace for the final unmount. These tests do not run in the livepatch
+qualification selectors.
 
 ## Livepatch CPU hotplug diagnostics
 
