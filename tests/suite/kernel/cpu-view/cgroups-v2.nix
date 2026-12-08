@@ -30,12 +30,16 @@ import ../../../make-test.nix (
 
     machines = {
       # Keep the existing 6.18-only quota/cpuset semantics on unstable.
-      cgv2 = common.mkMachine { cgroupsVersion = 2; };
+      cgv2 = common.mkMachine {
+        cgroupsVersion = 2;
+        extraConfig = { ... }: { boot.qemu.memory = 4096; };
+      };
       stable = common.mkMachine {
         cgroupsVersion = 2;
         extraConfig =
           { lib, ... }:
           {
+            boot.qemu.memory = 4096;
             system.vpsadminos.enableUnstable = lib.mkForce false;
             boot.qemu.extraQemuOptions = [
               "-machine"
