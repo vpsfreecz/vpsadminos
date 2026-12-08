@@ -712,6 +712,10 @@ let
       order=$(cat "$control/insmod-order")
     fi
     printf '%s%s\n' "$order" "$ordinal" > "$control/insmod-order"
+    if [ "$scenario" = "insmod-rejection-$ordinal" ]; then
+      echo 'synthetic insertion rejected' >&2
+      exit 2
+    fi
     mkdir -p "$sys_module/notes"
     if [ "$module_name" = ${lib.escapeShellArg legacyBatch.moduleName} ]; then
       printf '%s' ${lib.escapeShellArg legacyNote} > "$sys_module/notes/.note.gnu.build-id"

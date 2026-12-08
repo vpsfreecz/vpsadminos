@@ -1155,7 +1155,109 @@ class StackManagerTest(unittest.TestCase):
         self.assertTrue(self.marker(1).is_file())
         self.assertTrue(self.marker(2).is_file())
         self.assertFalse(self.marker(3).exists())
+        self.assert_owned_link(3)
+        self.assertTrue(self.operation(3).is_file())
         self.assertEqual("", self.control_value("disable-order"))
+
+    def test_rejected_insertion_cleans_only_attempted_tip(self):
+        for ordinal in (1, 3):
+            with self.subTest(ordinal=ordinal):
+                self.setUp()
+                for predecessor in range(1, ordinal):
+                    self.run_manager("load", str(predecessor))
+                markers = {n: self.marker(n).read_bytes() for n in range(1, ordinal)}
+                self.set_scenario(f"insmod-rejection-{ordinal}")
+                result = self.run_manager("load", expected=1)
+                self.assertIn("FAILED: insmod exit status 2: synthetic insertion rejected", result.stderr)
+                self.assert_prefix(ordinal - 1)
+                self.assertFalse(self.operation(ordinal).exists())
+                self.assertEqual("".join(map(str, range(1, ordinal + 1))), self.control_value("insmod-order"))
+                for predecessor, marker in markers.items():
+                    self.assertEqual(marker, self.marker(predecessor).read_bytes())
+                status = self.run_manager("status", "--json")
+                self.assert_row(status, self.module_name(ordinal), present=False, state="configured-not-loaded")
+                self.assertEqual("", self.control_value("disable-order"))
+                self.assertEqual("", self.control_value("rmmod-order"))
+
+    def test_rejected_insertion_uncertainty_or_cleanup_error_retains_receipt(self):
+        command = cli.Manager.command
+        unlink = Path.unlink
+        for failure in ("foreign-link", "changed-receipt", "missing-root", "dangling-entry", "marker", "release", "link-unlink", "receipt-unlink"):
+            with self.subTest(failure=failure):
+                self.setUp()
+                self.set_scenario("insmod-rejection-1")
+
+                def changed(manager, name, *args):
+                    try:
+                        return command(manager, name, *args)
+                    except cli.Refusal:
+                        if name == "insmod":
+                            if failure == "foreign-link":
+                                self.release_link(1).unlink()
+                                self.release_link(1).symlink_to(self.current_store_tree)
+                            elif failure == "changed-receipt":
+                                receipt = json.loads(self.operation(1).read_text())
+                                receipt["phase"] = "reversing"
+                                self.operation(1).write_text(json.dumps(receipt))
+                            elif failure == "missing-root":
+                                self.patch_dir(1).parent.rename(TEST_ROOT / "unavailable-livepatch-root")
+                            elif failure == "dangling-entry":
+                                self.patch_dir(1).symlink_to(TEST_ROOT / "missing-patch")
+                            elif failure == "marker":
+                                self.marker(1).write_text("2026-12-08T00:00:00Z\n")
+                            elif failure == "release":
+                                self.write_uname("6.12.999")
+                        raise
+
+                def blocked(path, *args, **kwargs):
+                    target = self.release_link(1) if failure == "link-unlink" else self.operation(1)
+                    if failure in ("link-unlink", "receipt-unlink") and path == target:
+                        raise PermissionError("synthetic unlink refusal")
+                    return unlink(path, *args, **kwargs)
+
+                output = io.StringIO()
+                with mock.patch.object(cli.Manager, "command", changed), \
+                     mock.patch.object(Path, "unlink", blocked), \
+                     contextlib.redirect_stderr(output), contextlib.redirect_stdout(io.StringIO()):
+                    manager = cli.Manager(cli.load_config(MANAGER_CONFIG))
+                    with self.assertRaisesRegex(cli.Refusal, "FAILED: insmod exit status 2: synthetic insertion rejected"):
+                        manager.run(["load"])
+                self.assertIn("rejected insertion cleanup incomplete", output.getvalue())
+                self.assertTrue(self.operation(1).is_file())
+                self.assertEqual(failure != "receipt-unlink", self.release_link(1).is_symlink())
+                self.assertEqual("1", self.control_value("insmod-order"))
+                self.assertEqual("", self.control_value("disable-order"))
+                self.assertEqual("", self.control_value("rmmod-order"))
+
+    def test_uncertain_insertion_errors_never_enter_rejection_cleanup(self):
+        command = cli.Manager.command
+        failures = (
+            subprocess.CalledProcessError(-15, ["insmod"], stderr="terminated"),
+            OSError("synthetic spawn failure"),
+            subprocess.SubprocessError("synthetic communication failure"),
+            cli.OperationInterrupted(2),
+        )
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                self.setUp()
+
+                def uncertain(manager, name, *args):
+                    if name != "insmod":
+                        return command(manager, name, *args)
+                    if isinstance(failure, cli.OperationInterrupted):
+                        raise failure
+                    raise cli.Refusal("insmod command failed", True) from failure
+
+                with mock.patch.object(cli.Manager, "command", uncertain), \
+                     mock.patch.object(cli.Batch, "rejected_insertion_cleanup") as cleanup, \
+                     contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                    manager = cli.Manager(cli.load_config(MANAGER_CONFIG))
+                    with self.assertRaises((cli.Refusal, cli.OperationInterrupted)):
+                        manager.run(["load"])
+                cleanup.assert_not_called()
+                self.assert_owned_link(1)
+                self.assertTrue(self.operation(1).is_file())
+                self.assertFalse(self.marker(1).exists())
 
     def test_reverse_timeout_preserves_tip_and_never_forces_removal(self):
         self.load_all()

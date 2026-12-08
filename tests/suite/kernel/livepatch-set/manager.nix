@@ -698,7 +698,7 @@ let
             expect(machine.succeeds('uname -r')[1].strip).to eq('${kernelVersion}.1')
             expect(stack_value.call(machine)).to eq(1)
             status_state.call(machine, 1, 'active')
-            status_state.call(machine, 2, 'partial/inconsistent')
+            status_state.call(machine, 2, 'configured-not-loaded')
             status_state.call(machine, 3, 'configured-not-loaded')
             machine.succeeds("test \"$(ls -A /sys/kernel/livepatch | wc -l)\" -eq 1")
           end

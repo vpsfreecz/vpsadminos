@@ -813,8 +813,12 @@ waits for reverse convergence and the predecessor release, then removes the
 module before proceeding to its predecessor. A successful insertion or disable
 request alone is not a completed operation.
 
-A failed step stops the command. Earlier successful steps remain in effect,
-and partial or disabled-but-present state remains visible. The manager does
+A failed step stops the command. Earlier successful steps remain in effect.
+After a rejected insertion, the manager removes that attempt's release link
+and load intent only if it can verify ownership and confirm that no module,
+livepatch entry or applied marker remains. The command still returns the
+insertion error. Interrupted attempts, partial kernel state and incomplete
+cleanup retain the remaining evidence. The manager does
 not undo earlier steps, force a transition or force module removal. Inspect
 `status` and follow the target page's recovery procedure before continuing.
 Unknown modules, gaps, wrong identities and unsupported partial states prevent
