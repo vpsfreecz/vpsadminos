@@ -71,11 +71,10 @@ touch pages, check exact deterministic results and complete bounded concurrent
 work. Task, memory, controller and kernel-log observations accompany each result.
 
 Raw interfaces have separate cpuset-only and fractional-quota cases. The short
-affinity-buffer example is a strict positive. The inspected stable kernel rejects
-an 8-byte affinity buffer before considering the smaller virtual mask, so that
-example and affected CoreCLR defaults may fail. Wide-buffer results and named
-controls remain independent. Do not turn these failures into expected failures,
-skip them, or add default CPU/heap overrides to make them pass.
+affinity-buffer example requires an 8-byte buffer to return the complete virtual
+CPU mask. Wide-buffer results and named controls are checked independently.
+Keep the affinity and runtime startup assertions strict: do not mark failures as
+expected, skip cases, or add default CPU/heap overrides to make them pass.
 
 Setup/install/build failures are reported before runtime qualification. A runtime
 that exits before producing JSON remains a failed positive with its raw output.
@@ -87,9 +86,9 @@ Owned cleanup runs even when setup or a context hook raises. If native container
 cleanup cannot be verified, its identity and error remain visible, existing peers
 finish their work, and later scripts allocate no new containers in that VM.
 
-The suite has a dedicated `runtime-virtualization` tag. It has not been added
-to existing automatic CI selections while strict baseline cases are known to
-fail. Keep those assertions strict when reviewing future CI inclusion.
+The suite has a dedicated `runtime-virtualization` tag and is not included in
+automatic CI selections. Qualification results apply to the tested source and
+kernel; verify the current target before changing CI selection.
 
 ## Updating the suite
 
