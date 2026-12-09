@@ -14,9 +14,11 @@ let
       import shutil
       import signal
       import socket
+      import stat
       import subprocess
       import sys
       import time
+      import traceback
       import uuid
       from pathlib import Path
 
@@ -36,6 +38,59 @@ let
 
       def fail(message):
           raise RuntimeError(message)
+
+
+      def diagnostic(message):
+          try:
+              print(f"livepatch-generic-workload: {message}", file=sys.stderr)
+          except BaseException:
+              pass
+
+
+      def diagnostic_error(label, error):
+          try:
+              diagnostic(f"{label}: {type(error).__name__}: {error}")
+          except BaseException:
+              pass
+
+
+      def startup_failure(error, records):
+          traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
+          diagnostic("startup expected identities: " + json.dumps(records, sort_keys=True))
+          remaining = 128 * 1024
+          directory = os.open(STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          try:
+              names = ["pids.json"] + [
+                  name for dimension in DIMENSIONS
+                  for name in (f"error.{dimension}", f"{dimension}.log")
+              ]
+              for name in names:
+                  try:
+                      descriptor = os.open(
+                          name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                      )
+                      try:
+                          metadata = os.fstat(descriptor)
+                          if not stat.S_ISREG(metadata.st_mode):
+                              diagnostic(f"startup file {name}: refused nonregular file")
+                              continue
+                          limit = min(8192, remaining)
+                          os.lseek(descriptor, max(0, metadata.st_size - limit), os.SEEK_SET)
+                          data = os.read(descriptor, limit)
+                      finally:
+                          os.close(descriptor)
+                      remaining -= len(data)
+                      payload = data.decode("utf-8", errors="replace").encode("utf-8")[-limit:].decode(
+                          "utf-8", errors="ignore"
+                      )
+                      diagnostic(
+                          f"startup file {name}: bytes={len(data)} truncated={metadata.st_size > len(data)}\n"
+                          + payload
+                      )
+                  except Exception as capture_error:
+                      diagnostic_error(f"startup file {name}: unavailable", capture_error)
+          finally:
+              os.close(directory)
 
 
       def atomic_write(path, value):
@@ -69,6 +124,21 @@ let
       def process_state(dimension, entry):
           pid = entry["pid"]
 
+          def foreign(stage, observed, command=None):
+              try:
+                  diagnostic("worker identity mismatch: " + json.dumps({
+                      "dimension": dimension,
+                      "stage": stage,
+                      "expected": entry,
+                      "observed": observed,
+                      "commandRead": command is not None,
+                      "workerToken": None if command is None else b"worker" in command,
+                      "dimensionToken": None if command is None else dimension.encode("ascii") in command,
+                  }, sort_keys=True))
+              except BaseException:
+                  pass
+              return "foreign"
+
           def matches(observed):
               return (
                   observed["pid"] == pid == entry["pgid"] == observed["pgid"]
@@ -78,7 +148,7 @@ let
           try:
               observed = process_stat(pid)
               if not matches(observed):
-                  return "foreign"
+                  return foreign("first-stat", observed)
               if observed["state"] in ("Z", "X"):
                   return "exited"
               command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
@@ -86,11 +156,11 @@ let
           except (FileNotFoundError, ProcessLookupError):
               return "gone"
           if not matches(observed):
-              return "foreign"
+              return foreign("second-stat", observed, command)
           if observed["state"] in ("Z", "X"):
               return "exited"
           expected = [b"worker", dimension.encode("ascii")]
-          return "owned" if all(token in command for token in expected) else "foreign"
+          return "owned" if all(token in command for token in expected) else foreign("command", observed, command)
 
 
       def require_owner():
@@ -299,8 +369,15 @@ let
               else:
                   fail("workers did not become ready")
               snapshot()
-          except BaseException:
-              cleanup(allow_partial=True)
+          except BaseException as error:
+              try:
+                  startup_failure(error, records)
+              except BaseException as capture_error:
+                  diagnostic_error("startup snapshot failed", capture_error)
+              try:
+                  cleanup(allow_partial=True)
+              except BaseException as cleanup_error:
+                  diagnostic_error("startup cleanup failed", cleanup_error)
               raise
 
 
