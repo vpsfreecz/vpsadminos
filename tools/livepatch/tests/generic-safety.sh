@@ -762,7 +762,12 @@ classify_case("wrong group", "foreign", [stat_text(pgid=43)])
 classify_case("nonleader record", "foreign", [stat_text()], recorded=dict(entry, pgid=43))
 classify_case("reused after cmdline", "foreign", [stat_text(), stat_text("Z", ticks=101)], b"")
 classify_case("regrouped after cmdline", "foreign", [stat_text(), stat_text(pgid=43)])
-classify_case("empty live argv", "foreign", [stat_text(), stat_text()], b"")
+classify_case("empty live argv", "unresolved", [stat_text(), stat_text()], b"")
+classify_case("NUL-only live argv", "foreign", [stat_text(), stat_text()], b"\0")
+classify_case("multiple NUL live argv", "foreign", [stat_text(), stat_text()], b"\0\0")
+with patch.object(Path, "read_text", side_effect=[stat_text(), stat_text()]) as stat_reads, patch.object(Path, "read_bytes", return_value=b"") as command_read:
+    assert process_state("cpu", entry) == "unresolved"
+    assert stat_reads.call_count == 2 and command_read.call_count == 1
 classify_case("wrong live dimension", "foreign", [stat_text(), stat_text()], b"worker\0cpu-other\0")
 classify_case("missing live worker token", "foreign", [stat_text(), stat_text()], b"python\0cpu\0")
 classify_case("missing first stat", "gone", [FileNotFoundError()])
@@ -811,7 +816,11 @@ try:
     assert process_state("cpu", live) == "owned"
     child.stdin.close()  # EOF requests only this test child's natural exit.
     deadline = time.monotonic() + 2
-    while process_stat(child.pid)["state"] != "Z":
+    while True:
+        state = process_state("cpu", live)
+        if state == "exited":
+            break
+        assert state in ("owned", "unresolved")
         if time.monotonic() >= deadline:
             raise AssertionError("owned test child did not exit naturally")
         time.sleep(0.001)
@@ -906,29 +915,104 @@ for scenario in ("exited then gone", "exited deadline", "foreign", "late foreign
                     assert signal_mock.call_args_list == [call(identity["pgid"], namespace["signal"].SIGTERM) for identity in records.values()]
             assert all(seconds == 0.05 for seconds in clock.sleeps)
 
-# Nonlive workers remain ineligible at actual startup/readiness and snapshot.
-with tempfile.TemporaryDirectory() as directory:
-    paths = workload_paths(Path(directory))
-    clock, partial_cleanup = Clock(), Mock()
-    pids = iter(range(42, 48))
-    fake_subprocess = SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=lambda *args, **kwargs: SimpleNamespace(pid=next(pids)))
-    with patch.dict(namespace, paths | {"time": clock, "subprocess": fake_subprocess,
-            "process_start_time": lambda pid: 100, "process_state": lambda *args: "exited", "cleanup": partial_cleanup}), patch.object(os, "getpgid", side_effect=lambda pid: pid):
-        try:
-            start()
-        except RuntimeError as error:
-            assert str(error).startswith("worker exited before readiness:")
-        else:
-            raise AssertionError("startup admitted exited worker")
-        partial_cleanup.assert_called_once_with(allow_partial=True)
-        for dimension in namespace["DIMENSIONS"]:
-            (paths["STATE"] / "counters" / dimension).write_text("1\n")
-        try:
-            snapshot_values()
-        except RuntimeError as error:
-            assert str(error).startswith("worker is not alive and owned:")
-        else:
-            raise AssertionError("snapshot admitted exited worker")
+# Exercise actual classifier + cleanup together, including passive exit ambiguity.
+for scenario in ("empty-Z-gone", "empty-X-gone", "persistent-empty", "final-empty",
+                 "reuse", "nonempty", "final-reuse", "final-nonempty", "mixed-fresh"):
+    with tempfile.TemporaryDirectory() as directory:
+        paths = workload_paths(Path(directory))
+        clock, signaled = Clock(), set()
+        records = {dimension: dict(entry, pid=42+i, pgid=42+i) for i, dimension in enumerate(namespace["DIMENSIONS"])}
+        dimensions_by_pid = {identity["pid"]: dimension for dimension, identity in records.items()}
+        def observe_stat(pid):
+            assert all(path.exists() for path in paths.values()), "paths removed before disappearance"
+            if scenario.startswith("empty-") and clock.now >= 0.1 or scenario == "final-empty" and clock.now >= 20.1 or scenario == "mixed-fresh" and (clock.now >= 20.05 or pid in signaled):
+                raise FileNotFoundError()
+            state = "R"
+            if scenario.startswith("empty-") and clock.now >= 0.05:
+                state = scenario.split("-")[1]
+            if scenario.startswith("final-") and clock.now < 20:
+                state = "Z"
+            reused = (scenario == "reuse" and clock.now >= 0.05 or scenario == "final-reuse" and clock.now >= 20.05) and pid == 42
+            return dict(pid=pid, pgid=pid, startTime=101 if reused else 100, state=state)
+        def command_bytes(path):
+            pid = int(path.parts[2])
+            wrong = scenario == "nonempty" and clock.now >= 0.05 or scenario == "final-nonempty" and clock.now >= 20.05
+            if wrong and pid == 42:
+                return b"worker\0wrong-dimension\0"
+            owned = scenario == "mixed-fresh" and (pid == 42 and clock.now >= 20 or pid == 43 and clock.now < 20)
+            return b"worker\0" + dimensions_by_pid[pid].encode() + b"\0" if owned else b""
+        def terminate_owned(pgid, sig):
+            assert scenario == "mixed-fresh" and pgid == 42 and clock.now >= 20
+            assert sig == namespace["signal"].SIGTERM
+            signaled.add(pgid)
+        signals = Mock(side_effect=terminate_owned)
+        with patch.dict(namespace, paths | {"time": clock, "process_stat": observe_stat}), patch.object(Path, "read_bytes", autospec=True, side_effect=command_bytes), patch.object(namespace["os"], "killpg", signals):
+            namespace["create_start_paths"]()
+            (paths["STATE"] / "owner.json").write_text(json.dumps({"schemaVersion": 1, "token": "test"}))
+            (paths["STATE"] / "pids.json").write_text(json.dumps(records))
+            output, errors = io.StringIO(), io.StringIO()
+            expected_failure = scenario in ("persistent-empty", "reuse", "nonempty", "final-reuse", "final-nonempty")
+            try:
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    cleanup()
+            except RuntimeError as error:
+                assert expected_failure
+                expected_error = "owned workers did not terminate" if scenario == "persistent-empty" else "worker identity changed after termination" if scenario.startswith("final-") else "worker identity changed during cleanup"
+                assert str(error) == expected_error
+                assert output.getvalue() == "" and all(path.exists() for path in paths.values())
+                assert (paths["STATE"] / "stop").exists()
+            else:
+                assert not expected_failure
+                assert output.getvalue() == '{"cleanupComplete":true}\n'
+                assert all(not path.exists() for path in paths.values())
+            assert all(seconds == 0.05 for seconds in clock.sleeps)
+            if scenario == "persistent-empty":
+                assert 25 <= clock.now < 25.1
+            elif scenario.startswith("final-") or scenario == "mixed-fresh":
+                assert 20 <= clock.now < 20.2
+            else:
+                assert clock.now <= 0.1
+            if scenario == "mixed-fresh":
+                signals.assert_called_once_with(42, namespace["signal"].SIGTERM)
+            else:
+                signals.assert_not_called()
+print("generic unresolved exit-state cleanup matrix passed")
+
+# Nonowned states never pass readiness, initial snapshot, snapshot or progress.
+for rejected_state in ("exited", "unresolved"):
+    for ready_counters in (False, True):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = workload_paths(Path(directory))
+            clock, partial_cleanup = Clock(), Mock()
+            pids = iter(range(42, 48))
+            def launch(argv, **kwargs):
+                if ready_counters:
+                    (paths["STATE"] / "counters" / argv[2]).write_text("1\n")
+                return SimpleNamespace(pid=next(pids))
+            fake_subprocess = SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=launch)
+            with patch.dict(namespace, paths | {"time": clock, "subprocess": fake_subprocess,
+                    "process_start_time": lambda pid: 100, "process_state": lambda *args: rejected_state, "cleanup": partial_cleanup}), patch.object(os, "getpgid", side_effect=lambda pid: pid):
+                try:
+                    start()
+                except RuntimeError as error:
+                    assert str(error).startswith("worker is not alive and owned:" if ready_counters else "worker exited before readiness:")
+                else:
+                    raise AssertionError("startup admitted exited worker")
+                partial_cleanup.assert_called_once_with(allow_partial=True)
+                for dimension in namespace["DIMENSIONS"]:
+                    (paths["STATE"] / "counters" / dimension).write_text("1\n")
+                try:
+                    snapshot_values()
+                except RuntimeError as error:
+                    assert str(error).startswith("worker is not alive and owned:")
+                else:
+                    raise AssertionError("snapshot admitted exited worker")
+                try:
+                    namespace["progress"](json.dumps({dimension: 1 for dimension in namespace["DIMENSIONS"]}))
+                except RuntimeError as error:
+                    assert str(error).startswith("worker is not alive and owned:")
+                else:
+                    raise AssertionError("progress admitted a nonowned worker")
 # Snapshot only fixed regular files; tail caps apply even to invalid UTF-8.
 with tempfile.TemporaryDirectory() as directory:
     paths = workload_paths(Path(directory))

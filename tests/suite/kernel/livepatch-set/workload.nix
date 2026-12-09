@@ -151,7 +151,8 @@ let
                   return foreign("first-stat", observed)
               if observed["state"] in ("Z", "X"):
                   return "exited"
-              command = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+              command_bytes = Path(f"/proc/{pid}/cmdline").read_bytes()
+              command = command_bytes.split(b"\0")
               observed = process_stat(pid)
           except (FileNotFoundError, ProcessLookupError):
               return "gone"
@@ -159,6 +160,10 @@ let
               return foreign("second-stat", observed, command)
           if observed["state"] in ("Z", "X"):
               return "exited"
+          # An exiting task can lose its command bytes before stat reports Z/X.
+          # Matching identity alone does not establish ownership or disappearance.
+          if command_bytes == b"":
+              return "unresolved"
           expected = [b"worker", dimension.encode("ascii")]
           return "owned" if all(token in command for token in expected) else foreign("command", observed, command)
 
@@ -428,6 +433,7 @@ let
               fail("worker identity set is incomplete")
 
           (STATE / "stop").touch(mode=0o600, exist_ok=True)
+          # Unresolved/exited workers only wait; removal still requires all gone.
           deadline = time.monotonic() + 20
           while time.monotonic() < deadline:
               states = {
