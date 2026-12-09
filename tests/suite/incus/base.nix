@@ -179,6 +179,58 @@ import ../../make-test.nix (
         machine.wait_until_container_online(ct)
       end
 
+      def capture_incus_preseed_failure(ct, error)
+        if error.is_a?(OsVm::UnrecoverableTimeoutError) || error.is_a?(OsVm::MachineShellClosed) || !machine.running?
+          puts 'Incus preseed diagnostics skipped: machine or shell unavailable'
+          return
+        end
+
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        puts 'Incus preseed diagnostics begin (separate 45-second budget)'
+        status, = ct_execute(ct, <<~'SH', timeout: 45)
+          export LC_ALL=C
+          capture() {
+            printf '\n=== %s ===\n' "$1"
+            shift
+            "$@"
+            status=$?
+            printf '\nstatus=%s\n' "$status"
+          }
+          {
+            capture 'Incus version' timeout -k 1 3 incus --version
+            capture 'systemd version' timeout -k 1 3 systemctl --version
+            capture 'Incus unit state' timeout -k 1 4 systemctl show incus.service incus.socket \
+              -p LoadState -p ActiveState -p SubState -p Result -p MainPID \
+              -p ExecMainCode -p ExecMainStatus -p ExecMainStartTimestamp \
+              -p ExecMainExitTimestamp -p ActiveEnterTimestamp -p Listen
+            capture 'Incus unit journal (last 80)' timeout -k 1 8 journalctl \
+              --no-pager -n 80 -u incus.service -u incus.socket -o short-precise
+            printf '\n=== Incus MainPID ===\n'
+            pid=$(timeout -k 1 3 systemctl show -p MainPID --value incus.service)
+            status=$?
+            printf 'status=%s MainPID=%s\n' "$status" "$pid"
+            case "$pid" in
+              ""|0*|*[!0-9]*) printf 'process state unavailable: no positive numeric MainPID\n' ;;
+              *) capture 'Incus process state' timeout -k 1 3 ps -p "$pid" -o pid=,ppid=,stat=,wchan=,comm= ;;
+            esac
+            capture 'Incus local /1.0 completion (body discarded)' timeout -k 1 5 \
+              sh -c 'incus query /1.0 >/dev/null'
+          } 2>&1 | {
+            head -c 65000
+            omitted=$(wc -c)
+            if [ "$omitted" -gt 0 ]; then
+              printf '\n[Incus diagnostics clipped: %s bytes omitted; later output unavailable]\n' "$omitted"
+            fi
+          }
+        SH
+        puts "Incus preseed diagnostics command status=#{status}"
+      ensure
+        if started
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+          puts format('Incus preseed diagnostics elapsed=%.3fs', elapsed)
+        end
+      end
+
       def check_incus(ct, pre_start: nil)
         # Nested Incus needs a dedicated ID-mapped range for containers.
         ct_shell(
@@ -202,20 +254,30 @@ import ../../make-test.nix (
           timeout: 120
         )
 
-        ct_shell(ct, <<~SH, timeout: 300)
-          cat <<'EOF' | incus admin init --preseed
-          storage_pools:
-          - name: default
-            driver: dir
-          profiles:
-          - name: default
-            devices:
-              root:
-                path: /
-                pool: default
-                type: disk
-          EOF
-        SH
+        begin
+          ct_shell(ct, <<~SH, timeout: 300)
+            cat <<'EOF' | incus admin init --preseed
+            storage_pools:
+            - name: default
+              driver: dir
+            profiles:
+            - name: default
+              devices:
+                root:
+                  path: /
+                  pool: default
+                  type: disk
+            EOF
+          SH
+        rescue StandardError => error
+          begin
+            capture_incus_preseed_failure(ct, error)
+          rescue StandardError
+            # The machine-shell log retains capture errors. Preserve the preseed
+            # exception even if diagnostics or their logging cannot complete.
+          end
+          raise
+        end
 
         debian_image = latest_debian_image(ct)
         init_job = ct_background(ct, 'incus-init', "incus init images:#{debian_image} i1")
