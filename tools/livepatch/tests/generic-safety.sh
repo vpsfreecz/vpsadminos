@@ -775,6 +775,28 @@ classify_case("short stat", RuntimeError, ["42 (worker) S 1 42"])
 classify_case("missing comm boundary", ValueError, ["42 malformed"])
 classify_case("invalid start ticks", ValueError, [stat_text(ticks="invalid")])
 
+# Diagnostics must describe the actual deciding read without another /proc read.
+for stage, stats, command, expected_observed, reads, token_facts in (
+    ("first-stat", [stat_text(pgid=77)], b"private-argv", {"pid": 42, "pgid": 77, "startTime": 100, "state": "S"}, 1, (None, None)),
+    ("second-stat", [stat_text(), stat_text(ticks=123)], b"worker\0cpu\0private-argv\0", {"pid": 42, "pgid": 42, "startTime": 123, "state": "S"}, 2, (True, True)),
+    ("command", [stat_text(), stat_text()], b"worker\0cpu-other\0private-argv\0", {"pid": 42, "pgid": 42, "startTime": 100, "state": "S"}, 2, (True, False)),
+):
+    output = io.StringIO()
+    with contextlib.redirect_stderr(output), patch.object(Path, "read_text", side_effect=stats) as stat_reads, patch.object(Path, "read_bytes", return_value=command) as command_read:
+        assert process_state("cpu", entry) == "foreign"
+    line = output.getvalue().strip()
+    assert line.startswith("livepatch-generic-workload: worker identity mismatch: ")
+    evidence = json.loads(line.split("worker identity mismatch: ", 1)[1])
+    assert evidence == dict(dimension="cpu", stage=stage, expected=entry, observed=expected_observed,
+                           commandRead=stage != "first-stat", workerToken=token_facts[0], dimensionToken=token_facts[1])
+    assert "private-argv" not in line
+    assert stat_reads.call_count == reads
+    assert command_read.call_count == (0 if stage == "first-stat" else 1)
+
+# Losing the diagnostic sink must not change a foreign classification.
+with patch.dict(namespace, diagnostic=Mock(side_effect=SystemExit(9))), patch.object(Path, "read_text", return_value=stat_text(pgid=77)):
+    assert process_state("cpu", entry) == "foreign"
+
 # One real owned child, no signals and no real workload/cgroup operations.
 child = subprocess.Popen(
     [sys.executable, "-c", 'import sys; print("ready", flush=True); sys.stdin.buffer.read(1)', "worker", "cpu"],
@@ -907,6 +929,133 @@ with tempfile.TemporaryDirectory() as directory:
             assert str(error).startswith("worker is not alive and owned:")
         else:
             raise AssertionError("snapshot admitted exited worker")
+# Snapshot only fixed regular files; tail caps apply even to invalid UTF-8.
+with tempfile.TemporaryDirectory() as directory:
+    paths = workload_paths(Path(directory))
+    paths["STATE"].mkdir()
+    sentinel = "PRIVATE-OWNER-TOKEN"
+    (paths["STATE"] / "owner.json").write_text(sentinel)
+    names = ["pids.json"] + [name for dimension in namespace["DIMENSIONS"]
+                            for name in (f"error.{dimension}", f"{dimension}.log")]
+    for name in names:
+        (paths["STATE"] / name).write_bytes(b"not-in-tail" + b"\xff" * 9000 + b"TAIL")
+    output = io.StringIO()
+    with patch.dict(namespace, paths), contextlib.redirect_stderr(output):
+        namespace["startup_failure"](RuntimeError("primary snapshot"), {"cpu": entry})
+    transcript = output.getvalue()
+    assert sentinel not in transcript and "not-in-tail" not in transcript
+    assert transcript.count("truncated=True") == 13
+    assert transcript.count("startup file ") == 13
+    assert '"startTime": 100' in transcript and "RuntimeError: primary snapshot" in transcript
+    chunks = transcript.split("livepatch-generic-workload: startup file ")[1:]
+    total = 0
+    for chunk in chunks:
+        header, payload = chunk.split("\n", 1)
+        captured = int(header.split("bytes=", 1)[1].split()[0])
+        assert captured <= 8192
+        assert len(payload.removesuffix("\n").encode("utf-8")) <= 8192
+        total += captured
+    assert total == 13 * 8192 and total <= 128 * 1024
+
+    # Partial/missing files, symlinks, directories and FIFOs supply no contents.
+    for name in names:
+        (paths["STATE"] / name).unlink()
+    private = Path(directory) / "private"
+    private.write_text(sentinel)
+    (paths["STATE"] / "pids.json").symlink_to(private)
+    (paths["STATE"] / "cpu.log").mkdir()
+    os.mkfifo(paths["STATE"] / "scheduler.log")
+    (paths["STATE"] / "error.cpu").write_text("partial worker error")
+    output = io.StringIO()
+    with patch.dict(namespace, paths), contextlib.redirect_stderr(output):
+        namespace["startup_failure"](RuntimeError("partial snapshot"), {})
+    transcript = output.getvalue()
+    assert sentinel not in transcript
+    assert "partial worker error" in transcript
+    assert "pids.json: unavailable" in transcript
+    assert "cpu.log: refused nonregular file" in transcript
+    assert "scheduler.log: refused nonregular file" in transcript
+    assert "error.scheduler: unavailable" in transcript
+    shutil = namespace["shutil"]
+    shutil.rmtree(paths["STATE"])
+    paths["STATE"].symlink_to(private.parent, target_is_directory=True)
+    with patch.dict(namespace, paths), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            namespace["startup_failure"](RuntimeError("symlink state"), {})
+        except OSError:
+            pass
+        else:
+            raise AssertionError("snapshot followed STATE symlink")
+
+# Real start handler and CLI: cleanup once; secondary errors never replace primary.
+class StartupFailure(RuntimeError):
+    pass
+
+
+def fail_snapshot(error):
+    raise error
+
+
+for primary, capture_error, cleanup_error in (
+    (StartupFailure("primary sentinel"), None, None),
+    (StartupFailure("primary sentinel"), None, RuntimeError("secondary cleanup")),
+    (StartupFailure("primary sentinel"), RuntimeError("secondary capture"), RuntimeError("secondary cleanup")),
+    (StartupFailure("primary sentinel"), SystemExit(4), SystemExit(5)),
+    (ControlFlow("primary control"), None, RuntimeError("secondary cleanup")),
+    (SystemExit(7), None, None),
+):
+    with tempfile.TemporaryDirectory() as directory:
+        paths = workload_paths(Path(directory))
+        pids = iter(range(42, 48))
+        def launch(argv, **kwargs):
+            (paths["STATE"] / "counters" / argv[2]).write_text("1\n")
+            return SimpleNamespace(pid=next(pids))
+        fake_subprocess = SimpleNamespace(DEVNULL=subprocess.DEVNULL, Popen=launch)
+        def partial_cleanup(**kwargs):
+            # Failure evidence must have been emitted before STATE disappears.
+            if capture_error is None:
+                assert "startup expected identities:" in captured_stderr.getvalue()
+                assert "startup file pids.json:" in captured_stderr.getvalue()
+            if cleanup_error is not None:
+                raise cleanup_error
+            return cleanup(**kwargs)
+        cleanup_call = Mock(side_effect=partial_cleanup)
+        capture = namespace["startup_failure"] if capture_error is None else Mock(side_effect=capture_error)
+        captured_stdout, captured_stderr = io.StringIO(), io.StringIO()
+        original_argv = sys.argv
+        sys.argv = [str(workload), "start"]
+        try:
+            with patch.dict(namespace, paths | {"subprocess": fake_subprocess,
+                    "process_start_time": lambda pid: 100, "process_state": lambda *args: "gone",
+                    "snapshot": lambda: fail_snapshot(primary), "cleanup": cleanup_call,
+                    "startup_failure": capture}), patch.object(os, "getpgid", side_effect=lambda pid: pid), contextlib.redirect_stdout(captured_stdout), contextlib.redirect_stderr(captured_stderr):
+                try:
+                    status = entrypoint()
+                except BaseException as observed:
+                    assert not isinstance(primary, Exception) and observed is primary
+                else:
+                    assert isinstance(primary, Exception) and status == 1
+        finally:
+            sys.argv = original_argv
+        cleanup_call.assert_called_once_with(allow_partial=True)
+        frames = namespace["traceback"].extract_tb(primary.__traceback__)
+        assert any(frame.name == "fail_snapshot" for frame in frames)
+        transcript = captured_stderr.getvalue()
+        if capture_error is None:
+            assert type(primary).__name__ in transcript and "fail_snapshot" in transcript
+        else:
+            assert "startup snapshot failed:" in transcript
+        if cleanup_error is not None:
+            assert "startup cleanup failed:" in transcript
+            assert captured_stdout.getvalue() == ""
+            assert paths["STATE"].exists()
+        else:
+            assert captured_stdout.getvalue() == '{"cleanupComplete":true}\n'
+            assert not paths["STATE"].exists()
+        if isinstance(primary, Exception):
+            assert transcript.endswith("livepatch-generic-workload: primary sentinel\n")
+print("generic workload startup failure evidence matrix passed")
+
 print("generic workload identity and terminal cleanup matrix passed")
 
 print("generic workload CLI exit matrix passed")
