@@ -166,10 +166,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "1ygg9kl8whlwfg2h674s46x6dc6m158gi1c2zpr05vwipp7a5lcf";
+      sha256 = "02k8fqkw8sj66j6av5x3c2bc236m8jazs6pp854x2cpd8m2s4jdf";
       type = "gem";
     };
-    version = "1.3.3";
+    version = "1.3.4";
   };
   redcarpet = {
     groups = [ "default" ];
@@ -228,9 +228,9 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "0m98j1alkhw2hazk1gj45jks1z0fzlnvpn44qlfq2hm9bmxy67lv";
+      sha256 = "07xg6cf5mrkljssj35gmc8nnsfg57f6wfw6whm0s6sw4nd12raax";
       type = "gem";
     };
-    version = "0.9.46";
+    version = "0.9.47";
   };
 }
