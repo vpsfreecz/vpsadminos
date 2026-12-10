@@ -1,0 +1,38 @@
+--- a/tests/test_console.py
++++ b/tests/test_console.py
+@@ -1000,21 +1000,20 @@
+ @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+ def test_brokenpipeerror() -> None:
+     """Test BrokenPipe works as expected."""
+-    which_py, which_head = (["which", cmd] for cmd in ("python", "head"))
+-    rich_cmd = "python -m rich".split()
+-    for cmd in [which_py, which_head, rich_cmd]:
+-        check = subprocess.run(cmd).returncode
+-        if check != 0:
+-            return  # Only test on suitable Unix platforms
+-    head_cmd = "head -1".split()
+-    proc1 = subprocess.Popen(rich_cmd, stdout=subprocess.PIPE)
+-    proc2 = subprocess.Popen(head_cmd, stdin=proc1.stdout, stdout=subprocess.PIPE)
+-    proc1.stdout.close()
+-    output, _ = proc2.communicate()
+-    proc1.wait()
+-    proc2.wait()
+-    assert proc1.returncode == 1
+-    assert proc2.returncode == 0
++    read_fd, write_fd = os.pipe()
++    try:
++        os.close(read_fd)
++        proc = subprocess.run(
++            [sys.executable, "-m", "rich"], stdout=write_fd, timeout=10
++        )
++    finally:
++        os.close(write_fd)
++    assert proc.returncode == 1
++
++    control = subprocess.run(
++        [sys.executable, "-m", "rich"], stdout=subprocess.DEVNULL, timeout=10
++    )
++    assert control.returncode == 0
+ 
+ 
+ def test_capture_and_record() -> None:

@@ -13,6 +13,22 @@
       lib = pkgsBase.lib;
       pkgs = pkgsBase.extend (lib.composeManyExtensions osOverlays);
 
+      devPkgs = pkgs.extend (
+        _final: previous: {
+          pythonPackagesExtensions = previous.pythonPackagesExtensions ++ [
+            (_pythonFinal: pythonPrevious: {
+              rich = pythonPrevious.rich.overridePythonAttrs (
+                old:
+                assert old.version == "14.3.3";
+                {
+                  patches = (old.patches or [ ]) ++ [ ./patches/rich-broken-pipe-test.patch ];
+                }
+              );
+            })
+          ];
+        }
+      );
+
       devShellPrompt = name: ''
         export VPSADMINOS_DEV_SHELL=1
         if [ -n "$PS1" ]; then
@@ -84,9 +100,9 @@
 
       osctldConfigFile = pkgs.writeText "osctld-config.json" (builtins.toJSON osctldConfig);
 
-      vpsadminosShell = pkgs.mkShell {
+      vpsadminosShell = devPkgs.mkShell {
         name = "vpsadminos";
-        packages = with pkgs; [
+        packages = with devPkgs; [
           bundix
           git
           gnumake
