@@ -154,6 +154,47 @@ in
     boot.kernelPackage = mkOption {
       type = types.package;
       description = "vpsAdminOS Linux kernel package";
+      apply =
+        let
+          withKernelInterface =
+            preserveOverride: kernel:
+            # Current builders own their complete interface; older package sets
+            # still carry the missing values in the package-local platform record.
+            if kernel ? buildDTBs && kernel ? target then
+              kernel
+            else
+              let
+                hostPlatform = kernel.kernelBuild.pkgs.stdenv.hostPlatform;
+                platform = hostPlatform."linux-kernel";
+                expected = {
+                  buildDTBs = platform.DTB or false;
+                  target = platform.target;
+                };
+                missing = lib.filterAttrs (name: _: !(builtins.hasAttr name kernel)) expected;
+              in
+              assert lib.assertMsg (
+                hostPlatform ? "linux-kernel"
+              ) "Incomplete kernel interface requires its selected legacy platform record";
+              assert lib.assertMsg (platform ? target) "Selected kernel build platform requires target";
+              assert lib.assertMsg (
+                !(kernel ? buildDTBs) || kernel.buildDTBs == expected.buildDTBs
+              ) "Kernel buildDTBs conflicts with its selected build platform";
+              assert lib.assertMsg (
+                !(kernel ? target) || kernel.target == expected.target
+              ) "Kernel target conflicts with its selected build platform";
+              assert lib.assertMsg (
+                !preserveOverride || lib.isFunction (kernel.override or null)
+              ) "Incomplete kernel interface requires its existing callable override";
+              lib.extendDerivation true (
+                missing
+                // lib.optionalAttrs preserveOverride {
+                  # NixOS rebuilds the package through this original override.
+                  # Restore only its consumer interface after reconstruction.
+                  override = args: withKernelInterface false (kernel.override args);
+                }
+              ) kernel;
+        in
+        withKernelInterface true;
       default =
         let
           kernel =

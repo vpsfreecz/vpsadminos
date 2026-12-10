@@ -22,6 +22,104 @@ let
   make = makeUsing pkgs;
   normalSystem = make { };
   normal = normalSystem.config;
+  kernelInterface = normalSystem.options.boot.kernelPackage.apply;
+  normalKernel = normal.boot.kernelPackage;
+  kernelPlatform = normalKernel.kernelBuild.pkgs.stdenv.hostPlatform.linux-kernel;
+  # extendDerivation refreshes output views. The intentional override wrapper
+  # is exercised separately; all other product attrs and output paths stay exact.
+  kernelProductAttrs =
+    kernel:
+    builtins.removeAttrs kernel (
+      [
+        "buildDTBs"
+        "target"
+        "override"
+        "all"
+      ]
+      ++ kernel.outputs
+    );
+  sameKernelProduct =
+    before: after:
+    before.drvPath == after.drvPath
+    && before.outPath == after.outPath
+    && before.passthru == after.passthru
+    && kernelProductAttrs before == kernelProductAttrs after
+    && builtins.all (
+      output:
+      before.${output}.drvPath == after.${output}.drvPath
+      && before.${output}.outPath == after.${output}.outPath
+    ) before.outputs;
+  sameKernelInterface =
+    before: after:
+    before.drvPath == after.drvPath
+    && before.outPath == after.outPath
+    && before.kernelBuild == after.kernelBuild
+    && before.buildDTBs == after.buildDTBs
+    && before.target == after.target;
+  legacyKernel = normalSystem.options.boot.kernelPackage.default;
+  adaptedLegacyKernel = kernelInterface legacyKernel;
+  oneShotResult = builtins.removeAttrs legacyKernel [ "override" ];
+  oneShotKernel = legacyKernel // {
+    override =
+      args:
+      assert args == { };
+      oneShotResult;
+  };
+  oneShotOverridden = (kernelInterface oneShotKernel).override { };
+  featureOverride = args: {
+    features = (args.features or { }) // {
+      netfilterRPFilter = false;
+    };
+  };
+  kernelWithHostPlatform =
+    hostPlatform:
+    normalKernel
+    // {
+      kernelBuild = normalKernel.kernelBuild // {
+        pkgs = normalKernel.kernelBuild.pkgs // {
+          stdenv = normalKernel.kernelBuild.pkgs.stdenv // {
+            inherit hostPlatform;
+          };
+        };
+      };
+    };
+  kernelWithPlatform =
+    platform:
+    kernelWithHostPlatform (
+      normalKernel.kernelBuild.pkgs.stdenv.hostPlatform // { "linux-kernel" = platform; }
+    );
+  modernKernel = kernelWithHostPlatform (
+    builtins.removeAttrs normalKernel.kernelBuild.pkgs.stdenv.hostPlatform [ "linux-kernel" ]
+  );
+  noDtbKernel =
+    builtins.removeAttrs (kernelWithPlatform (builtins.removeAttrs kernelPlatform [ "DTB" ]))
+      [
+        "buildDTBs"
+        "target"
+      ];
+  alternatePlatformKernel =
+    builtins.removeAttrs
+      (kernelWithPlatform {
+        DTB = true;
+        target = "fixture-target";
+      })
+      [
+        "buildDTBs"
+        "target"
+      ];
+  kernelInterfaceFails =
+    kernel: !(builtins.tryEval (builtins.deepSeq (kernelInterface kernel) true)).success;
+  retainedKernel =
+    (flake.lib.vpsadminosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ../os/configs/qemu.nix
+        {
+          boot.kernelVersion = "6.12.113";
+          boot.kernelBuildRevision = 2;
+        }
+      ];
+    }).config.boot.kernelPackage;
   disabled =
     (make {
       nix.daemon.enable = false;
@@ -119,6 +217,107 @@ let
     (check "kernel package retains its selected build-1 binding" (
       normal.boot.kernelBuildRevision == 1
       && normal.boot.kernelPackages.kernel.kernelBuild.revision == normal.boot.kernelBuildRevision
+      && sameKernelInterface normalKernel normal.boot.kernelPackages.kernel
+    ))
+    (check "legacy compatibility follows the original kernel override" (
+      !(legacyKernel ? buildDTBs)
+      && !(legacyKernel ? target)
+      && lib.isFunction legacyKernel.override
+      && !builtins.isFunction legacyKernel.override
+      && kernelInterface adaptedLegacyKernel == adaptedLegacyKernel
+      && sameKernelInterface normalKernel (adaptedLegacyKernel.override { })
+      &&
+        builtins.all
+          (
+            args:
+            let
+              expected = normalKernel.override args;
+              actual = adaptedLegacyKernel.override args;
+            in
+            sameKernelInterface expected actual
+            && toString expected.src == toString actual.src
+            && toString expected.configfile == toString actual.configfile
+            && expected.features == actual.features
+          )
+          [
+            { }
+            featureOverride
+          ]
+      && !(adaptedLegacyKernel.override featureOverride).features.netfilterRPFilter
+      && !(oneShotOverridden ? override)
+      && sameKernelInterface normalKernel oneShotOverridden
+      && sameKernelProduct oneShotResult oneShotOverridden
+      && kernelInterface oneShotOverridden == oneShotOverridden
+    ))
+    (check "selected platform kernel interface is truthful and attr-only" (
+      normalKernel.buildDTBs == (kernelPlatform.DTB or false)
+      && normalKernel.target == kernelPlatform.target
+      && !normalKernel.buildDTBs
+      && normalKernel.target == "bzImage"
+      && kernelInterface normalKernel == normalKernel
+      && kernelInterface modernKernel == modernKernel
+      && sameKernelProduct modernKernel (kernelInterface modernKernel)
+      &&
+        builtins.all
+          (
+            missing:
+            let
+              kernel = builtins.removeAttrs normalKernel missing;
+              adapted = kernelInterface kernel;
+            in
+            adapted.buildDTBs == normalKernel.buildDTBs
+            && adapted.target == normalKernel.target
+            && sameKernelProduct kernel adapted
+          )
+          [
+            [ "buildDTBs" ]
+            [ "target" ]
+            [
+              "buildDTBs"
+              "target"
+            ]
+          ]
+      && !(kernelInterface noDtbKernel).buildDTBs
+      && (kernelInterface noDtbKernel).target == kernelPlatform.target
+      && sameKernelProduct noDtbKernel (kernelInterface noDtbKernel)
+      && (kernelInterface alternatePlatformKernel).buildDTBs
+      && (kernelInterface alternatePlatformKernel).target == "fixture-target"
+      && sameKernelProduct alternatePlatformKernel (kernelInterface alternatePlatformKernel)
+    ))
+    (check "kernel interface conflicts and missing target fail closed" (
+      kernelInterfaceFails (
+        (builtins.removeAttrs normalKernel [ "target" ]) // { buildDTBs = !normalKernel.buildDTBs; }
+      )
+      && kernelInterfaceFails (
+        (builtins.removeAttrs normalKernel [ "buildDTBs" ]) // { target = "conflicting-target"; }
+      )
+      && kernelInterfaceFails (builtins.removeAttrs legacyKernel [ "override" ])
+      && builtins.all (override: kernelInterfaceFails (legacyKernel // { inherit override; })) [
+        null
+        42
+        { }
+      ]
+      && builtins.all (missing: kernelInterfaceFails (builtins.removeAttrs modernKernel missing)) [
+        [ "buildDTBs" ]
+        [ "target" ]
+        [
+          "buildDTBs"
+          "target"
+        ]
+      ]
+      && kernelInterfaceFails (
+        builtins.removeAttrs (kernelWithPlatform (builtins.removeAttrs kernelPlatform [ "target" ])) [
+          "buildDTBs"
+          "target"
+        ]
+      )
+    ))
+    (check "retained kernel interface requires no extension" (
+      retainedKernel.buildDTBs == false
+      && retainedKernel.target == "bzImage"
+      && !(retainedKernel.kernelBuild.pkgs.stdenv.hostPlatform ? "linux-kernel")
+      && kernelInterface retainedKernel == retainedKernel
+      && sameKernelInterface retainedKernel (retainedKernel.override { })
     ))
     (check "prior reverse-path policy and explicit overrides" (
       normal.networking.firewall.checkReversePath == "strict"
