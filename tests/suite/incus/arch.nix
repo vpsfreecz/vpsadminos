@@ -5,6 +5,15 @@ import ./base.nix {
     {
       version = "latest";
       mapBase = 1000000;
+      # Temporary upstream Arch/latest incompatibility: cowsql 1.15.9 expects
+      # WAL headers first, but SQLite 3.55 writes page data first. Incus
+      # 7.7.0-1 aborts in cowsql's vfsWalWrite. Test unmodified Arch packages.
+      # Remove this flag when upstream packages fix the incompatibility:
+      # a fully successful script is unexpected and fails CI while marked.
+      # https://github.com/lxc/incus/issues/4622
+      # https://github.com/cowsql/cowsql/issues/51
+      # https://github.com/cowsql/cowsql/pull/50
+      expectFailure = true;
       setup = ''
         # Arch images include legacy iptables, but incus pulls iptables-nft,
         # so remove the conflicting package before installing incus.
