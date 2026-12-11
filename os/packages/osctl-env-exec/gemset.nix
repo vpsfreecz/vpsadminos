@@ -57,10 +57,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "1m8lcj26n7qchw21iaafk96mzsqj8b6kjnr455k430269jzrppc3";
+      sha256 = "1hdrwkqiw0ajligk4fkc5p9xsyy7rkcmmbm5s1n6ddiacbhsxx0x";
       type = "gem";
     };
-    version = "0.9.5";
+    version = "0.9.6";
   };
   ipaddress = {
     groups = [ "default" ];
@@ -77,10 +77,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "11zc9b3nipvyw7p5fysfzhxcizl5knrvcw9imfbb5zz6kqm24kja";
+      sha256 = "02ja1wra7mhdf703jlm6jy23yhpn6cd8v3cfirrgghyni3bmdkwl";
       type = "gem";
     };
-    version = "3.2.0";
+    version = "3.3.0";
   };
   logger = {
     groups = [ "default" ];

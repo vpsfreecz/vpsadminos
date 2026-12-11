@@ -9,9 +9,9 @@ GEM
       ostruct
     highline (3.1.2)
       reline
-    io-console (0.9.5)
+    io-console (0.9.6)
     ipaddress (0.8.3)
-    json (3.2.0)
+    json (3.3.0)
     logger (1.7.0)
     md2man (5.1.2)
       binman (~> 5.0)
