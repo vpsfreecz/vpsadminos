@@ -2153,10 +2153,10 @@ import ../../make-test.nix (
       config =
         { config, lib, ... }:
         let
+          bccPython = config.boot.kernelBuild.pkgs.python3.withPackages (ps: [ ps.bcc ]);
           bccPythonSmoke = pkgs.writeShellScriptBin "bcc-python-smoke" ''
             set -eu
-            export PYTHONPATH=${config.boot.kernelPackages.bcc}/lib/python${pkgs.python3.pythonVersion}/site-packages''${PYTHONPATH:+:}''${PYTHONPATH:-}
-            exec ${pkgs.python3}/bin/python3 - <<'PY'
+            exec ${bccPython}/bin/python3 - <<'PY'
             import ctypes as ct
             from bcc import BPF
 
@@ -2171,8 +2171,7 @@ import ../../make-test.nix (
           '';
           bccPerfEventSmoke = pkgs.writeShellScriptBin "bcc-perf-event-smoke" ''
             set -eu
-            export PYTHONPATH=${config.boot.kernelPackages.bcc}/lib/python${pkgs.python3.pythonVersion}/site-packages''${PYTHONPATH:+:}''${PYTHONPATH:-}
-            exec ${pkgs.python3}/bin/python3 - <<'PY'
+            exec ${bccPython}/bin/python3 - <<'PY'
             import ctypes as ct
             import fcntl
             import os
@@ -2247,8 +2246,7 @@ import ../../make-test.nix (
           '';
           bccIsolationSmoke = pkgs.writeShellScriptBin "bcc-isolation-smoke" ''
             set -eu
-            export PYTHONPATH=${config.boot.kernelPackages.bcc}/lib/python${pkgs.python3.pythonVersion}/site-packages''${PYTHONPATH:+:}''${PYTHONPATH:-}
-            exec ${pkgs.python3}/bin/python3 - <<'PY'
+            exec ${bccPython}/bin/python3 - <<'PY'
             from bcc import BPF
 
             def expect_denied(name, prepare):
