@@ -3,7 +3,7 @@ GEM
   specs:
     base64 (0.3.0)
     curses (1.7.0)
-    fiddle (1.1.8)
+    fiddle (1.1.9)
     filelock (1.1.1)
     gli (2.22.2)
       ostruct

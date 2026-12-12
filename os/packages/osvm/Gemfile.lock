@@ -2,7 +2,7 @@ GEM
   remote: https://rubygems.org/
   specs:
     base64 (0.3.0)
-    fiddle (1.1.8)
+    fiddle (1.1.9)
     gli (2.22.2)
       ostruct
     libosctl (26.11.0)

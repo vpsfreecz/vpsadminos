@@ -24,10 +24,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "1vifygrkw22gcd4wzh8gc4pv6h1zpk6kll6mmprrf5174wvfxa3z";
+      sha256 = "1qh4d4vw3kcyddck02l8krcvrcxpkmgnmp24vqq5n04q3p7jbbqw";
       type = "gem";
     };
-    version = "1.1.8";
+    version = "1.1.9";
   };
   gli = {
     dependencies = [ "ostruct" ];

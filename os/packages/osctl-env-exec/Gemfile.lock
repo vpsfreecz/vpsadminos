@@ -4,7 +4,7 @@ GEM
     base64 (0.3.0)
     binman (5.1.0)
       opener (>= 0.1.0, < 1)
-    fiddle (1.1.8)
+    fiddle (1.1.9)
     gli (2.22.2)
       ostruct
     highline (3.1.2)

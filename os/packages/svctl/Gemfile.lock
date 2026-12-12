@@ -1,7 +1,7 @@
 GEM
   remote: https://rubygems.org/
   specs:
-    fiddle (1.1.8)
+    fiddle (1.1.9)
     filelock (1.1.1)
     gli (2.22.2)
       ostruct
