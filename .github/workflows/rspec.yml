@@ -8,6 +8,7 @@ on:
       - .ruby-version
       - flake.nix
       - flake.lock
+      - nix/flake/dev-shells.nix
       - os/overlays/osctl.nix
       - os/overlays/ruby.nix
       - os/modules/system/activation/**
@@ -32,6 +33,7 @@ on:
       - .ruby-version
       - flake.nix
       - flake.lock
+      - nix/flake/dev-shells.nix
       - os/overlays/osctl.nix
       - os/overlays/ruby.nix
       - os/modules/system/activation/**
@@ -78,4 +80,4 @@ jobs:
 
       - name: Run all RSpec suites
         run: |
-          nix develop .#vpsadminos -c bash .github/workflows/scripts/run-rspec-all.sh
+          nix develop .#rspec -c bash .github/workflows/scripts/run-rspec-all.sh

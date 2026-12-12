@@ -102,46 +102,51 @@
 
       osctldConfigFile = pkgs.writeText "osctld-config.json" (builtins.toJSON osctldConfig);
 
-      vpsadminosShell = devPkgs.mkShell {
-        name = "vpsadminos";
-        packages = with devPkgs; [
-          bundix
-          git
-          gnumake
-          libffi
-          lxc
-          mkdocs
-          python3
-          ncurses
-          nixfmt
-          nixfmt-tree
-          ruby_vpsadminos
-        ];
-        shellHook = ''
-          # Work around TMPDIR not being set correctly in development shells
-          export TMPDIR=/tmp
+      mkVpsadminosShell =
+        extraPackages:
+        devPkgs.mkShell {
+          name = "vpsadminos";
+          packages =
+            extraPackages
+            ++ (with devPkgs; [
+              git
+              gnumake
+              libffi
+              lxc
+              mkdocs
+              python3
+              ncurses
+              nixfmt
+              nixfmt-tree
+              ruby_vpsadminos
+            ]);
+          shellHook = ''
+            # Work around TMPDIR not being set correctly in development shells
+            export TMPDIR=/tmp
 
-          export GEM_HOME="$(pwd)/.gems"
-          export PATH="$(ruby -e 'puts Gem.bindir'):$PATH"
-          export RUBYLIB="$GEM_HOME"
-          export NETLINKRB_PATH="''${NETLINKRB_PATH:-${inputs.netlinkrb}}"
-          export RUBY_LXC_PATH="''${RUBY_LXC_PATH:-${inputs.ruby-lxc}}"
-          gem install --no-document bundler
+            export GEM_HOME="$(pwd)/.gems"
+            export PATH="$(ruby -e 'puts Gem.bindir'):$PATH"
+            export RUBYLIB="$GEM_HOME"
+            export NETLINKRB_PATH="''${NETLINKRB_PATH:-${inputs.netlinkrb}}"
+            export RUBY_LXC_PATH="''${RUBY_LXC_PATH:-${inputs.ruby-lxc}}"
+            gem install --no-document bundler
 
-          # Purity disabled because of prism gem, which has a native extension.
-          # The extension has its header files in .gems, which gets stripped but
-          # cc wrapper in Nix. Without NIX_ENFORCE_PURITY=0, we get prism.h not found
-          # error.
-          NIX_ENFORCE_PURITY=0 bundle install
+            # Purity disabled because of prism gem, which has a native extension.
+            # The extension has its header files in .gems, which gets stripped but
+            # cc wrapper in Nix. Without NIX_ENFORCE_PURITY=0, we get prism.h not found
+            # error.
+            NIX_ENFORCE_PURITY=0 bundle install
 
-          [ -f shellhook.local.sh ] && . shellhook.local.sh
-        ''
-        + devShellPrompt "vpsadminos";
-      };
+            [ -f shellhook.local.sh ] && . shellhook.local.sh
+          ''
+          + devShellPrompt "vpsadminos";
+        };
+      vpsadminosShell = mkVpsadminosShell [ devPkgs.bundix ];
     in
     {
       default = vpsadminosShell;
       vpsadminos = vpsadminosShell;
+      rspec = mkVpsadminosShell [ ];
 
       ctptywrapper = pkgsBase.mkShell {
         name = "ctptywrapper";
