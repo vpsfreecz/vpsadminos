@@ -237,10 +237,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "0gaq2lc463ap1srz7y5kh2p4dxazs7vjrpiby58d9yfvan72s0av";
+      sha256 = "0dwqym8mi71m5dc16v593grn11fywjvy5dx6nzgr5dhwanbqfy10";
       type = "gem";
     };
-    version = "0.7.0";
+    version = "0.8.0";
   };
   require_all = {
     groups = [ "default" ];
