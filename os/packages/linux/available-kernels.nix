@@ -130,7 +130,7 @@ let
   ) { } pins;
 in
 {
-  stableKernelVersion = "6.12.121";
+  stableKernelVersion = "6.12.122";
   unstableKernelVersion = "6.18.49";
   kernels = builtins.deepSeq hashes kernels;
 }
