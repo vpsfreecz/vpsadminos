@@ -64,17 +64,43 @@ they must move as part of the same port.
 
 ## Evaluate Before Broad Edits
 
-Start with focused evaluations. They fail faster and make module option
-breakage easier to identify than a full system build:
+During a Nixpkgs port, require a warning-free evaluation of the buildable
+host, stable templates and any other affected outputs before building. Use
+`abort-on-warn` to turn the first evaluation warning into a failure and
+`eval-cache = false` to force a fresh evaluation. `--show-trace` helps locate
+the caller.
 
 ```shell
-nix eval --raw .#checks.x86_64-linux.os-eval.drvPath
-nix eval --raw .#packages.x86_64-linux.toplevel.drvPath
-nix eval --raw .#packages.x86_64-linux.template-stable.drvPath
-nix eval --raw .#packages.x86_64-linux.template-impermanence-stable.drvPath
+(
+  for attr in packages.x86_64-linux.toplevel \
+    packages.x86_64-linux.template-stable \
+    packages.x86_64-linux.template-impermanence-stable
+  do
+    nix eval --raw --option abort-on-warn true --option eval-cache false \
+      --show-trace ".#$attr.drvPath" || exit $?
+    printf '\n'
+  done
+)
 ```
 
-Use evaluation failures to update:
+When porting host defaults or modules, also run the bare host check with
+warnings fatal.
+
+```shell
+nix eval --raw --option abort-on-warn true --option eval-cache false \
+  --show-trace .#checks.x86_64-linux.os-eval.drvPath
+```
+
+The bare profile can fail on an existing firewall diagnostic. OpenSSH's
+default `openFirewall` adds TCP port 22, and the stateless iptables firewall
+ignores that allowance when conntrack is disabled. Compare the failure with
+the outgoing release and record whether it was already present. An inherited
+warning still leaves the bare check failed and can hide later warnings.
+Investigate every new warning and resolve it before accepting the port.
+
+Follow the trace to the option or package caller that needs updating. Make the
+fix in the repository that owns the caller and rerun the affected evaluations.
+Check these locations as appropriate.
 
 - compatibility options in `os/modules/nixos-compat.nix`;
 - imported or renamed NixOS module options;
@@ -174,14 +200,19 @@ os: update packaged gem dependencies
 
 ## Validation
 
-At minimum, validate evaluation, templates, and the host OS closure:
+Repeat the applicable warning-failing evaluations on the final port. If a
+configuration repository supplies its own Nixpkgs or enables additional
+services, repeat the check on the affected systems with their actual pins
+and follows. Build the templates and the host OS closure once their
+evaluations pass.
 
 ```shell
-nix eval --raw .#checks.x86_64-linux.os-eval.drvPath
-nix eval --raw .#packages.x86_64-linux.toplevel.drvPath
 nix build .#template-stable .#template-impermanence-stable --no-link
 nix build .#toplevel --no-link
 ```
+
+Read the build logs on success as well as failure. Fix port-related build
+warnings and rerun the affected checks.
 
 After regeneration, check the local gem versions in package Gemfiles, normalized
 locks and gemsets against the source gemspecs. Look for stale local requirements
