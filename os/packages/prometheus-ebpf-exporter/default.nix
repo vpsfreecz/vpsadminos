@@ -6,7 +6,7 @@
   libbpf,
   libelf,
   libsystemtap,
-  libz,
+  zlib,
 }:
 
 # BPF programs must be compiled with Clang.
@@ -32,7 +32,7 @@ buildGoModule.override { stdenv = clangStdenv; } (finalAttrs: {
     libbpf
     libelf
     libsystemtap
-    libz
+    zlib
   ];
 
   CGO_LDFLAGS = "-l bpf";
