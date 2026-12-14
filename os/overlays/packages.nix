@@ -23,11 +23,14 @@ self: super: {
 
   prometheus-ebpf-exporter = super.callPackage ../packages/prometheus-ebpf-exporter { };
 
-  # This unmerged v15 review patch targets perf 7.3.7's map-array code.
-  # Fail instead of carrying it across a perf update without revalidation.
+  # The v15 maps patch has identical preimages in perf 7.3.7 and 7.3.8.
+  # Fail instead of carrying it across another perf update without review.
   perf = super.perf.overrideAttrs (
     oldAttrs:
-    assert oldAttrs.version == "7.3.7";
+    assert builtins.elem oldAttrs.version [
+      "7.3.7"
+      "7.3.8"
+    ];
     {
       patches = (oldAttrs.patches or [ ]) ++ [
         ../packages/perf/0001-perf-maps-fix-index-lookup-and-removal.patch
