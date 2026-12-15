@@ -28,6 +28,32 @@ in {
   kernels."6.12.10" = entry;
 }
 '''
+ORIGINAL_6_12_122 = '''{ lib }:
+{
+  dateAdded = "2026-12-14";
+  builds."1" = {
+    nixpkgs = {
+      rev = "3c1b4aef12b6d7161428c0a4caf721a9ebc69277";
+      narHash = "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=";
+    };
+    recipe = "v1";
+    rev = "94dbb72c4b3a0c0dff5062e710206b688087d0ad";
+    sha256 = "sha256-oeFLtGS3Ay70IpatDNymgS4g7tetk6X8oEgx8oW7EXo=";
+    zfs = {
+      rev = "481845fca6ae3f61ca2262c1a5693a58ae364650";
+      sha256 = "sha256-/zeZH5EJYa0zaNcbMUoeHp6UnHNAMUrjgok/VgWI88A=";
+      patches = [ ../../zfs/zfs235-free-account.patch ];
+    };
+    kernelPatches = [ ];
+  };
+}
+'''
+UNPATCHED_6_12_122 = (ORIGINAL_6_12_122
+    .replace("3c1b4aef12b6d7161428c0a4caf721a9ebc69277", "ff8c1669a92f2e940794464130164ea73ed8c9a6")
+    .replace("sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=", "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=")
+    .replace('recipe = "v1"', 'recipe = "v2"'))
+CORRECTED_6_12_122 = UNPATCHED_6_12_122.replace(
+    'kernelPatches = [ ];', 'kernelPatches = (import ../kernel-specific/6.12.122).kernelPatches;')
 
 
 class CheckTest(unittest.TestCase):
@@ -179,6 +205,94 @@ class CheckTest(unittest.TestCase):
         self.write(Path("patch.diff"), "original patch\n")
         self.write(self.entry, '{ ' + migrated.replace('rev = "rev"', 'rev = "changed"', 1) + ' }')
         self.check("--tree", self.commit(), error="preserve original build fields")
+
+    def test_only_exact_undeployed_6_12_122_correction_is_allowed(self):
+        entry = CATALOG.with_name("catalog") / "6.12.122.nix"
+        patch = Path("os/packages/zfs/zfs235-free-account.patch")
+        patch_directory = Path("os/packages/linux/kernel-specific/6.12.122")
+        gcc_patch = patch_directory / "gcc-plugins-gcc16.patch"
+        gcc_owner = patch_directory / "default.nix"
+        gcc_record = '{ kernelPatches = [{ name = "gcc-plugins-gcc16"; patch = ./gcc-plugins-gcc16.patch; }]; }'
+        resolver = Path("os/packages/linux/nixpkgs.nix")
+        recipe = Path("os/packages/linux/recipes/v2")
+        environment = recipe / "environment.nix"
+        read_entry = "import ./catalog/6.12.122.nix { inherit lib; }"
+        catalog = CATALOG_TEXT.replace('  kernels."6.12.10" = entry;',
+            f'  kernels."6.12.10" = entry;\n  kernels."6.12.122" = {read_entry};')
+        day = "2026-12-14"
+        self.write(CATALOG, catalog)
+        self.write(entry, ORIGINAL_6_12_122)
+        self.assertEqual(self.git("hash-object", entry), "49183b7b608c63fd43af86472f5f8ea3837f196e")
+        self.write(patch, "paired ZFS patch\n")
+        self.write(resolver, "# fixed native resolver\n")
+        self.base = self.commit()
+        self.write(entry, CORRECTED_6_12_122)
+        self.assertEqual(self.git("hash-object", entry), "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
+        self.write(gcc_owner, gcc_record)
+        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
+        self.write(patch_directory / "other.patch", "# different patch fixture\n")
+        self.write(environment, "# named environment\n")
+        self.write(recipe / "policy.json", json.dumps({
+            "bindNativeTools": True, "preserveTargetSymvers": False, "mergeZfsFeatures": False,
+            "protectedSources": [*checker.RECIPE_V1, str(resolver)],
+        }))
+        corrected = self.commit()
+        self.check("--index", day=day)
+        self.check("--tree", corrected, day=day)
+
+        for path, replacement, error in (
+            (entry, UNPATCHED_6_12_122, "6.12.122.builds.1 is immutable"),
+            (entry, CORRECTED_6_12_122.replace("ff8c1669", "ef8c1669"), "is immutable"),
+            (entry, CORRECTED_6_12_122.replace("2026-12-14", "2026-12-13"), "dateAdded cannot change"),
+            (self.entry, '{ ' + ENTRY.replace('rev = "rev"', 'rev = "changed"', 1) + ' }',
+                "6.12.10.builds.1 is immutable"),
+            (CATALOG, catalog.replace(read_entry,
+                f'(let original = {read_entry}; in original // {{ builds."1" = '
+                'original.builds."1" // { kernelPatches = [ ]; features.added = true; }; })'),
+                "6.12.122.builds.1 is immutable"),
+            (gcc_owner, '{ kernelPatches = []; }', "6.12.122.builds.1 is immutable"),
+            (gcc_owner, gcc_record.replace('name = "gcc-plugins-gcc16"', 'name = "other"'),
+                "6.12.122.builds.1 is immutable"),
+            (gcc_owner, gcc_record.replace('./gcc-plugins-gcc16.patch', './other.patch'),
+                "6.12.122.builds.1 is immutable"),
+            (gcc_owner, gcc_record.replace('patch = ./gcc-plugins-gcc16.patch;',
+                'patch = ./gcc-plugins-gcc16.patch; extraConfig = "CONFIG_GCC_PLUGIN_STACKLEAK=n";'),
+                "6.12.122.builds.1 is immutable"),
+            (patch, "changed ZFS patch\n", "retained recipe/patch source is immutable"),
+            (resolver, "# changed resolver\n", "retained recipe/patch source is immutable"),
+        ):
+            with self.subTest(path=path, error=error):
+                previous = (self.repo / path).read_text()
+                self.write(path, replacement)
+                self.check("--tree", self.commit(), day=day, error=error)
+                self.write(path, previous)
+
+        self.write(entry, UNPATCHED_6_12_122)
+        self.assertEqual(self.git("hash-object", entry), "8692ad6eb8170a54f6cb2de6e2cedd79e55c5f9d")
+        self.write(entry, CORRECTED_6_12_122)
+        (self.repo / gcc_patch).unlink()
+        self.check("--tree", self.commit(), day=day, error="tracked regular file")
+        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
+
+        for path, error in ((entry, "6.12.122.builds.1 is immutable"),
+                            (patch, "retained recipe/patch source is immutable")):
+            with self.subTest(mode=path):
+                (self.repo / path).chmod(0o755)
+                self.check("--tree", self.commit(), day=day, error=error)
+                (self.repo / path).chmod(0o644)
+
+        self.base = corrected
+        self.write(environment, "# mutated environment\n")
+        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
+        self.write(environment, "# named environment\n")
+        self.write(gcc_patch, "# changed GCC plugin patch\n")
+        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
+        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
+        (self.repo / gcc_patch).chmod(0o755)
+        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
+        (self.repo / gcc_patch).chmod(0o644)
+        self.write(entry, ORIGINAL_6_12_122)
+        self.check("--tree", self.commit(), day=day, error="6.12.122.builds.1 is immutable")
 
     def test_shared_recipe_and_patch_immutability_and_last_owner(self):
         self.write(Path("patch.diff"), "patch\n")

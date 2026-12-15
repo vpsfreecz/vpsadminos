@@ -17,6 +17,7 @@ CATALOG = "os/packages/linux/available-kernels.nix"
 # The exact pre-backfill catalog blob at b86287c105b7. Only the base may
 # lack dates, and only when its catalog is this known migration input.
 LEGACY_BLOB = "b8947c21a64a3c33d12d3f5b79b7ad069351aeca"
+GCC16_PATCH_DIRECTORY = "os/packages/linux/kernel-specific/6.12.122"
 
 RECIPE_V1 = tuple("os/packages/linux/" + name for name in (
     "default.nix", "generic.nix", "manual-config.nix", "common-config.nix",
@@ -291,6 +292,37 @@ def normalized_build(build):
     return result
 
 
+def corrects_undeployed_6_12_122(before, after, old_files, new_files):
+    # The original 6.12.122 build was never deployed. Its sole correction
+    # replaces the build-set pin and recipe and adds GCC 16 plugin support.
+    path = "os/packages/linux/catalog/6.12.122.nix"
+    return (
+        old_files.get(path) == ("100644", "blob", "49183b7b608c63fd43af86472f5f8ea3837f196e")
+        and new_files.get(path) == ("100644", "blob", "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
+        and before["recipe"] == "v1"
+        and after["recipe"] == "v2"
+        and before["nixpkgs"] == {
+            "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
+            "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
+        }
+        and after["nixpkgs"] == {
+            "rev": "ff8c1669a92f2e940794464130164ea73ed8c9a6",
+            "narHash": "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=",
+        }
+        and before["kernelPatches"] == []
+        and after["kernelPatches"] == [{
+            "name": "gcc-plugins-gcc16",
+            "patch": f"{GCC16_PATCH_DIRECTORY}/gcc-plugins-gcc16.patch",
+        }]
+        and {
+            **before,
+            "recipe": after["recipe"],
+            "nixpkgs": after["nixpkgs"],
+            "kernelPatches": after["kernelPatches"],
+        } == after
+    )
+
+
 def compare(previous, current, old_files, new_files):
     for key in sorted(previous.keys() & current.keys()):
         before, after = previous[key], current[key]
@@ -310,8 +342,18 @@ def compare(previous, current, old_files, new_files):
                 raise ValueError(f"{key}: cannot remove a revision of a retained version")
             paths = set()
             for revision, build in old_builds.items():
-                if normalized_build(build) != normalized_build(new_builds[revision]):
-                    raise ValueError(f"{key}.builds.{revision} is immutable; add a new revision")
+                original = normalized_build(build)
+                replacement = normalized_build(new_builds[revision])
+                if original != replacement:
+                    if not (
+                        key == "6.12.122"
+                        and revision == "1"
+                        and old_builds.keys() == new_builds.keys() == {"1"}
+                        and corrects_undeployed_6_12_122(original, replacement, old_files, new_files)
+                    ):
+                        raise ValueError(f"{key}.builds.{revision} is immutable; add a new revision")
+                    require_regular(f"{GCC16_PATCH_DIRECTORY}/default.nix", new_files)
+                    paths.add("os/packages/linux/nixpkgs.nix")
                 paths.update(build_paths(build, old_files))
         for path in sorted(paths):
             if old_files.get(path) != new_files.get(path):

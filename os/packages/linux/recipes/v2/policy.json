@@ -1,0 +1,16 @@
+{
+  "bindNativeTools": true,
+  "preserveTargetSymvers": false,
+  "mergeZfsFeatures": false,
+  "protectedSources": [
+    "os/packages/linux/default.nix",
+    "os/packages/linux/generic.nix",
+    "os/packages/linux/manual-config.nix",
+    "os/packages/linux/common-config.nix",
+    "os/packages/linux/generate-config.pl",
+    "os/packages/linux/randstruct-provide-seed.patch",
+    "os/packages/linux/randstruct-provide-seed-5.19.patch",
+    "os/packages/linux/nixpkgs.nix",
+    "os/packages/zfs/default.nix"
+  ]
+}

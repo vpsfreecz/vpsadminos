@@ -3,10 +3,10 @@
   dateAdded = "2026-12-14";
   builds."1" = {
     nixpkgs = {
-      rev = "3c1b4aef12b6d7161428c0a4caf721a9ebc69277";
-      narHash = "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=";
+      rev = "ff8c1669a92f2e940794464130164ea73ed8c9a6";
+      narHash = "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=";
     };
-    recipe = "v1";
+    recipe = "v2";
     rev = "94dbb72c4b3a0c0dff5062e710206b688087d0ad";
     sha256 = "sha256-oeFLtGS3Ay70IpatDNymgS4g7tetk6X8oEgx8oW7EXo=";
     zfs = {
@@ -14,6 +14,6 @@
       sha256 = "sha256-/zeZH5EJYa0zaNcbMUoeHp6UnHNAMUrjgok/VgWI88A=";
       patches = [ ../../zfs/zfs235-free-account.patch ];
     };
-    kernelPatches = [ ];
+    kernelPatches = (import ../kernel-specific/6.12.122).kernelPatches;
   };
 }
