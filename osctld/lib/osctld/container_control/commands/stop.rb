@@ -1,4 +1,5 @@
 require 'osctld/container_control/command'
+require 'osctld/container_control/commands/wall'
 require 'osctld/container_control/frontend'
 require 'osctld/container_control/runner'
 require 'osctld/container_control/utils/wall'
@@ -26,18 +27,17 @@ module OsCtld
           raise ArgumentError, "invalid stop mode '#{mode}'"
         end
 
-        if opts[:message] && ct.running?
-          opts = opts.merge(message: make_message(opts[:message]))
-        else
-          opts.delete(:message)
-        end
+        message = opts.delete(:message)
 
         ret =
           if mode == :kill
+            send_kill_notice(message) if message && ct.running?
             with_forced_teardown { fork_runner(args: [mode, opts]) }
-          elsif %i[stop shutdown].include?(mode) && ct.running?
+          elsif ct.running?
+            graceful_opts = opts.merge(halt_from_inside: true)
+            graceful_opts[:message] = make_message(message) if message
             exec_runner(
-              args: [mode, opts.merge(halt_from_inside: true)],
+              args: [mode, graceful_opts],
               switch_extra_namespaces: false
             )
           else
@@ -63,6 +63,13 @@ module OsCtld
       end
 
       protected
+
+      def send_kill_notice(message)
+        # Reap the attached wall runner before freezing the payload.
+        ContainerControl::Commands::Wall.run!(ct, message:)
+      rescue ContainerControl::Error, SystemCallError
+        # The notice is best effort.
+      end
 
       def with_forced_teardown
         run_conf = ct.get_run_conf
