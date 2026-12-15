@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 CHECKER = Path(__file__).with_name("kernel-entry-check.py").resolve()
@@ -28,32 +29,6 @@ in {
   kernels."6.12.10" = entry;
 }
 '''
-ORIGINAL_6_12_122 = '''{ lib }:
-{
-  dateAdded = "2026-12-14";
-  builds."1" = {
-    nixpkgs = {
-      rev = "3c1b4aef12b6d7161428c0a4caf721a9ebc69277";
-      narHash = "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=";
-    };
-    recipe = "v1";
-    rev = "94dbb72c4b3a0c0dff5062e710206b688087d0ad";
-    sha256 = "sha256-oeFLtGS3Ay70IpatDNymgS4g7tetk6X8oEgx8oW7EXo=";
-    zfs = {
-      rev = "481845fca6ae3f61ca2262c1a5693a58ae364650";
-      sha256 = "sha256-/zeZH5EJYa0zaNcbMUoeHp6UnHNAMUrjgok/VgWI88A=";
-      patches = [ ../../zfs/zfs235-free-account.patch ];
-    };
-    kernelPatches = [ ];
-  };
-}
-'''
-UNPATCHED_6_12_122 = (ORIGINAL_6_12_122
-    .replace("3c1b4aef12b6d7161428c0a4caf721a9ebc69277", "ff8c1669a92f2e940794464130164ea73ed8c9a6")
-    .replace("sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=", "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=")
-    .replace('recipe = "v1"', 'recipe = "v2"'))
-CORRECTED_6_12_122 = UNPATCHED_6_12_122.replace(
-    'kernelPatches = [ ];', 'kernelPatches = (import ../kernel-specific/6.12.122).kernelPatches;')
 
 
 class CheckTest(unittest.TestCase):
@@ -206,93 +181,124 @@ class CheckTest(unittest.TestCase):
         self.write(self.entry, '{ ' + migrated.replace('rev = "rev"', 'rev = "changed"', 1) + ' }')
         self.check("--tree", self.commit(), error="preserve original build fields")
 
-    def test_only_exact_undeployed_6_12_122_correction_is_allowed(self):
-        entry = CATALOG.with_name("catalog") / "6.12.122.nix"
-        patch = Path("os/packages/zfs/zfs235-free-account.patch")
-        patch_directory = Path("os/packages/linux/kernel-specific/6.12.122")
-        gcc_patch = patch_directory / "gcc-plugins-gcc16.patch"
-        gcc_owner = patch_directory / "default.nix"
-        gcc_record = '{ kernelPatches = [{ name = "gcc-plugins-gcc16"; patch = ./gcc-plugins-gcc16.patch; }]; }'
-        resolver = Path("os/packages/linux/nixpkgs.nix")
-        recipe = Path("os/packages/linux/recipes/v2")
-        environment = recipe / "environment.nix"
-        read_entry = "import ./catalog/6.12.122.nix { inherit lib; }"
-        catalog = CATALOG_TEXT.replace('  kernels."6.12.10" = entry;',
-            f'  kernels."6.12.10" = entry;\n  kernels."6.12.122" = {read_entry};')
-        day = "2026-12-14"
-        self.write(CATALOG, catalog)
-        self.write(entry, ORIGINAL_6_12_122)
-        self.assertEqual(self.git("hash-object", entry), "49183b7b608c63fd43af86472f5f8ea3837f196e")
-        self.write(patch, "paired ZFS patch\n")
-        self.write(resolver, "# fixed native resolver\n")
-        self.base = self.commit()
-        self.write(entry, CORRECTED_6_12_122)
-        self.assertEqual(self.git("hash-object", entry), "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
-        self.write(gcc_owner, gcc_record)
-        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
-        self.write(patch_directory / "other.patch", "# different patch fixture\n")
-        self.write(environment, "# named environment\n")
-        self.write(recipe / "policy.json", json.dumps({
+    def test_exact_6_12_122_patch_migration(self):
+        catalog = "os/packages/linux/catalog/6.12.122.nix"
+        gcc_owner = "os/packages/linux/kernel-specific/6.12.122/default.nix"
+        gcc_patch = "os/packages/linux/kernel-specific/6.12.122/gcc-plugins-gcc16.patch"
+        zfs_patch = "os/packages/zfs/zfs235-free-account.patch"
+        resolver = "os/packages/linux/nixpkgs.nix"
+        policy_path = "os/packages/linux/recipes/v2/policy.json"
+        environment = "os/packages/linux/recipes/v2/environment.nix"
+        protected = [*checker.RECIPE_V1, resolver]
+        self.write(Path(policy_path), json.dumps({
             "bindNativeTools": True, "preserveTargetSymvers": False, "mergeZfsFeatures": False,
-            "protectedSources": [*checker.RECIPE_V1, str(resolver)],
+            "protectedSources": protected,
         }))
-        corrected = self.commit()
-        self.check("--index", day=day)
-        self.check("--tree", corrected, day=day)
+        policy_oid = self.git("hash-object", "-w", policy_path)
+        regular = ("100644", "blob")
+        original = ("100644", "blob", "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
+        corrected = ("100644", "blob", "a8622224088265e8568c01a8bdafc09eb3b2d7e8")
+        shared = {path: (*regular, "a" * 40) for path in [*protected, zfs_patch, environment]}
+        shared[policy_path] = (*regular, policy_oid)
+        old_files = {
+            **shared,
+            catalog: original,
+            gcc_owner: (*regular, "21dbeb4c30c88a25ba713fe8f06f8630f77e595a"),
+            gcc_patch: (*regular, "d16c216e9bad91cfb24848a069c7b9c6cc2b15bc"),
+        }
+        new_files = {**shared, catalog: corrected}
+        old_build = {
+            "recipe": "v2",
+            "nixpkgs": {
+                "rev": "ff8c1669a92f2e940794464130164ea73ed8c9a6",
+                "narHash": "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=",
+            },
+            "rev": "94dbb72c4b3a0c0dff5062e710206b688087d0ad",
+            "sha256": "sha256-oeFLtGS3Ay70IpatDNymgS4g7tetk6X8oEgx8oW7EXo=",
+            "kernelPatches": [{"name": "gcc-plugins-gcc16", "patch": gcc_patch}],
+            "zfs": {"rev": "zfs-rev", "sha256": "zfs-hash", "patches": [zfs_patch]},
+        }
+        new_build = {
+            **old_build,
+            "rev": "94fd94e70368d92109f5191be0ca9c37cbf208fd",
+            "sha256": "sha256-u1n5xcc6x5IHmK2mqRtAPSVRdgVVSeX9NSUJExBm+r0=",
+            "kernelPatches": [],
+        }
 
-        for path, replacement, error in (
-            (entry, UNPATCHED_6_12_122, "6.12.122.builds.1 is immutable"),
-            (entry, CORRECTED_6_12_122.replace("ff8c1669", "ef8c1669"), "is immutable"),
-            (entry, CORRECTED_6_12_122.replace("2026-12-14", "2026-12-13"), "dateAdded cannot change"),
-            (self.entry, '{ ' + ENTRY.replace('rev = "rev"', 'rev = "changed"', 1) + ' }',
-                "6.12.10.builds.1 is immutable"),
-            (CATALOG, catalog.replace(read_entry,
-                f'(let original = {read_entry}; in original // {{ builds."1" = '
-                'original.builds."1" // { kernelPatches = [ ]; features.added = true; }; })'),
-                "6.12.122.builds.1 is immutable"),
-            (gcc_owner, '{ kernelPatches = []; }', "6.12.122.builds.1 is immutable"),
-            (gcc_owner, gcc_record.replace('name = "gcc-plugins-gcc16"', 'name = "other"'),
-                "6.12.122.builds.1 is immutable"),
-            (gcc_owner, gcc_record.replace('./gcc-plugins-gcc16.patch', './other.patch'),
-                "6.12.122.builds.1 is immutable"),
-            (gcc_owner, gcc_record.replace('patch = ./gcc-plugins-gcc16.patch;',
-                'patch = ./gcc-plugins-gcc16.patch; extraConfig = "CONFIG_GCC_PLUGIN_STACKLEAK=n";'),
-                "6.12.122.builds.1 is immutable"),
-            (patch, "changed ZFS patch\n", "retained recipe/patch source is immutable"),
-            (resolver, "# changed resolver\n", "retained recipe/patch source is immutable"),
-        ):
-            with self.subTest(path=path, error=error):
-                previous = (self.repo / path).read_text()
-                self.write(path, replacement)
-                self.check("--tree", self.commit(), day=day, error=error)
-                self.write(path, previous)
+        def version(build):
+            return {"dateAdded": "2026-12-14", "builds": {"1": build}}
 
-        self.write(entry, UNPATCHED_6_12_122)
-        self.assertEqual(self.git("hash-object", entry), "8692ad6eb8170a54f6cb2de6e2cedd79e55c5f9d")
-        self.write(entry, CORRECTED_6_12_122)
-        (self.repo / gcc_patch).unlink()
-        self.check("--tree", self.commit(), day=day, error="tracked regular file")
-        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
+        old = {"6.12.122": version(old_build)}
+        new = {"6.12.122": version(new_build)}
+        immutable = r"6\.12\.122\.builds\.1 is immutable"
+        changed = (*regular, "b" * 40)
+        with patch.object(checker, "git", self.git):
+            checker.require_sources(new, new_files)
+            checker.compare(old, new, old_files, new_files)
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare(new, old, new_files, old_files)
+            spent = {
+                **old_build, "recipe": "v1", "kernelPatches": [],
+                "nixpkgs": {
+                    "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
+                    "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
+                },
+            }
+            spent_files = {**shared, catalog: (*regular, "49183b7b608c63fd43af86472f5f8ea3837f196e")}
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare({"6.12.122": version(spent)}, old, spent_files, old_files)
 
-        for path, error in ((entry, "6.12.122.builds.1 is immutable"),
-                            (patch, "retained recipe/patch source is immutable")):
-            with self.subTest(mode=path):
-                (self.repo / path).chmod(0o755)
-                self.check("--tree", self.commit(), day=day, error=error)
-                (self.repo / path).chmod(0o644)
+            for path, before, after in (
+                (catalog, changed, corrected),
+                (catalog, original, changed),
+                (catalog, original, ("100755", *corrected[1:])),
+                (gcc_owner, changed, None),
+                (gcc_patch, changed, None),
+                (gcc_owner, old_files[gcc_owner], old_files[gcc_owner]),
+                (gcc_patch, old_files[gcc_patch], old_files[gcc_patch]),
+            ):
+                with self.subTest(path=path, before=before, after=after):
+                    new_variant = dict(new_files)
+                    if after is not None:
+                        new_variant[path] = after
+                    with self.assertRaisesRegex(ValueError, immutable):
+                        checker.compare(old, new, {**old_files, path: before}, new_variant)
+            for path in (gcc_owner, gcc_patch):
+                with self.subTest(old_mode=path), self.assertRaisesRegex(ValueError, immutable):
+                    checker.compare(old, new, {**old_files, path: ("100755", *old_files[path][1:])}, new_files)
 
-        self.base = corrected
-        self.write(environment, "# mutated environment\n")
-        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
-        self.write(environment, "# named environment\n")
-        self.write(gcc_patch, "# changed GCC plugin patch\n")
-        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
-        self.write(gcc_patch, "# private GCC plugin patch fixture\n")
-        (self.repo / gcc_patch).chmod(0o755)
-        self.check("--tree", self.commit(), day=day, error="retained recipe/patch source is immutable")
-        (self.repo / gcc_patch).chmod(0o644)
-        self.write(entry, ORIGINAL_6_12_122)
-        self.check("--tree", self.commit(), day=day, error="6.12.122.builds.1 is immutable")
+            # Model evaluated companion overrides while the catalog blobs stay exact.
+            for override in (
+                {"rev": "other"}, {"sha256": "other"}, {"recipe": "v1"},
+                {"nixpkgs": {**new_build["nixpkgs"], "rev": "b" * 40}},
+                {"features": {"extra": True}}, {"zfs": {**new_build["zfs"], "rev": "other"}},
+                {"kernelPatches": old_build["kernelPatches"]},
+            ):
+                with self.subTest(override=override), self.assertRaisesRegex(ValueError, immutable):
+                    checker.compare(old, {"6.12.122": version({**new_build, **override})}, old_files, new_files)
+            wrong_record = {**old_build["kernelPatches"][0], "extraConfig": "CONFIG_EXTRA=y"}
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare({"6.12.122": version({**old_build, "kernelPatches": [wrong_record]})},
+                                new, old_files, new_files)
+            with self.assertRaisesRegex(ValueError, "dateAdded cannot change"):
+                checker.compare(old, {"6.12.122": {**version(new_build), "dateAdded": "2026-12-13"}},
+                                old_files, new_files)
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare(old, {"6.12.122": {**version(new_build), "builds": {"1": new_build, "2": old_build}}},
+                                old_files, new_files)
+            with self.assertRaisesRegex(ValueError, r"6\.12\.121\.builds\.1 is immutable"):
+                checker.compare({**old, "6.12.121": version(old_build)},
+                                {**new, "6.12.121": version(new_build)}, old_files, new_files)
+
+            for source in (resolver, zfs_patch, environment):
+                for new_record in (changed, ("100755", *shared[source][1:])):
+                    with self.subTest(source=source, new_record=new_record):
+                        with self.assertRaisesRegex(ValueError, "retained recipe/patch source is immutable"):
+                            checker.compare(old, new, old_files, {**new_files, source: new_record})
+            with self.assertRaisesRegex(ValueError, "retained recipe/patch source is immutable"):
+                # A second owner still needs the file even though .122 moved its use.
+                checker.compare({**old, "6.12.121": version(old_build)},
+                                {**new, "6.12.121": version(old_build)}, old_files, new_files)
 
     def test_shared_recipe_and_patch_immutability_and_last_owner(self):
         self.write(Path("patch.diff"), "patch\n")
