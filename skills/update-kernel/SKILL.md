@@ -15,16 +15,23 @@ description: Update a vpsAdminOS stable or unstable kernel selection, or add a s
 3. Follow the process through semantic conflict resolution, complete old-to-new
    correspondence, final source publication, archive-byte hashing and catalog
    registration. Each numbered build owns its immutable nixpkgs tree pin and
-   recipe, Linux/config/patch inputs and paired ZFS source. Keep build 1 as the
-   default; add a new build revision instead of editing a retained build. When
-   replacing a role, update its selector and verify the selected revision and
-   resolved Linux/ZFS identity; retain existing version entries.
+   recipe, Linux/config/patch inputs and paired ZFS source. For every newly
+   authored version or numbered build, copy the full revision and unpacked tree
+   hash from the candidate OS `flake.lock` root system `nixpkgs` input. Use the
+   [pin procedure](../../docs/os/kernel-updates.md#choose-the-nixpkgs-pin-for-a-new-build)
+   for the lock lookup and independent prefetch. Compare the evaluated pin and
+   resolved tree with the lock on the final head at review and after refreshing
+   the integration base. Resolve drift in the still-unmerged change and repeat
+   affected checks. Keep build 1 as the default. Retain existing catalog versions
+   when moving a selector. Use original build definitions and pins for selector
+   changes and restorations. Verify the selected revision and resolved Linux/ZFS
+   identity for the requested role.
 4. Use the selected kernel's package set for kernel/module/livepatch build
-   inputs, leaving OS runtime and ZFS userspace on current pkgs. A new pin,
-   recipe or build revision needs the process's ABI, both-ZFS-mode and older-boot
-   qualification; an existing unknown build pin must not be relabeled as
-   reproduced by a newly pinned bootstrap definition. Retain old boot and
-   livepatch-managing generations and their required cache inputs for recovery.
+   inputs. OS runtime and ZFS userspace use current pkgs. Qualify ABI and both
+   ZFS modes before delivery and verify the intended older-boot transition
+   before rollout. Keep qualification tied to the exact tested construction.
+   Retain old boot and livepatch-managing generations and their required cache
+   inputs for recovery.
 5. Keep this run's exact refs, generated patch inventory, resolutions and results
    in its existing Markdown tracker. Use native Git/Nix/build/test interfaces;
    do not add a fixed patch inventory or a separate tracking/helper framework.

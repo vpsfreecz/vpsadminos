@@ -1,11 +1,12 @@
 # Updating a kernel
 
-Use this process to add a selectable kernel version or update the stable or
-unstable selection. It preserves the complete downstream behavior shipped by the
-predecessor, including pristine backports and package-layer patches. The
+Use this process to add a selectable kernel version or build revision, or update
+the stable or unstable selection. It preserves the complete downstream behavior
+shipped by the predecessor, including pristine backports and package-layer
+patches. For agent instructions, use the
 [update-kernel skill](https://github.com/vpsfreecz/vpsadminos/tree/staging/skills/update-kernel)
-routes agents here. Read the [downstream patch-series policy](patch-series-policy.md)
-before changing the stack.
+and read the [downstream patch-series policy](patch-series-policy.md) before
+changing the stack.
 
 Keep exact revisions, generated inventories, conflict decisions and check results
 in the existing Markdown release or session tracker. Derive the patch inventory
@@ -27,52 +28,75 @@ all `{ kernelVersion; kernelBuildRevision; }` pairs without fetching their pins.
 Build revisions do not change `modDirVersion`, uname or the numbered livepatch
 release format. They are not independent compiler or livepatch-target options.
 
-Acquire a public nixpkgs commit's unpacked source-tree hash when authoring its
-build pin. For example, with an authoritative full commit in `nixpkgs_rev`:
+The existing Linux/configuration helpers, local patches and kernel-side ZFS
+recipe form recipe v1. Keep their referenced content and existing build entries
+immutable. If later changes need different build behavior, preserve v1 and add
+a deliberate recipe/build revision. The offline entry checker rejects an
+in-place repin, changed configuration or changed referenced recipe/patch blob
+for surviving builds. Keep each recorded pin when moving a selector or updating
+only the OS lock. Restore a retired version with its original build definitions,
+dates and referenced inputs as described under [kernel retention](#operate-weekly-kernel-retention).
+
+The fixed resolver imports the selected tree for the native platform with empty
+configuration and overlays. Kernel, configuration, kernel-side ZFS, external
+modules and livepatch build tools use the selected package set. OS module
+evaluation, runtime services, inspection and ZFS userspace use current OS pkgs;
+ZFS userspace keeps the selected paired ZFS source revision. eBPF kernel-facing
+generation/compilation uses the selected set while its userspace loader remains
+current. Explicit development source overrides carry the selected environment
+without claiming qualification. Unsupported custom kernel bindings must fail
+instead of mixing package sets.
+
+### Choose the nixpkgs pin for a new build
+
+For every newly authored kernel version or numbered build, take `rev` and
+`narHash` from the root system `nixpkgs` input in the candidate OS `flake.lock`.
+From the repository root, follow the root node's `inputs.nixpkgs` edge to the
+locked GitHub `NixOS/nixpkgs` input. For a direct edge, run the following command
+to check the source, full commit and unpacked SRI hash and print the catalog pair.
+
+```sh
+jq -e '
+  .nodes[.root].inputs.nixpkgs as $input
+  | select($input | type == "string")
+  | .nodes[$input].locked
+  | select(.type == "github" and .owner == "NixOS" and .repo == "nixpkgs")
+  | select(.rev | test("^[0-9a-f]{40}$"))
+  | select(.narHash | test("^sha256-[A-Za-z0-9+/]{43}=$"))
+  | {rev, narHash}
+' flake.lock
+```
+
+If the lock uses a different edge shape or the checks fail, resolve the actual
+root system input and confirm its source and both locked values before proceeding.
+Set `nixpkgs_rev` to that `rev` and independently prefetch the unpacked tree.
 
 ```sh
 nix store prefetch-file --unpack --json \
   "https://github.com/NixOS/nixpkgs/archive/$nixpkgs_rev.tar.gz"
 ```
 
-Use the returned tree hash as `nixpkgs.narHash`; Linux's `fetchurl` hash below
-continues to identify archive bytes, without `--unpack`. The resolver imports
-the selected fixed tree for the supported native platform with empty
-configuration and overlays. An unavailable pin or required package API is a
-blocker;
-never substitute current pkgs or a moving channel. Current OS overlays do not
-become implicit kernel build inputs.
-
-The existing Linux/configuration helpers, local patches and kernel-side ZFS
-recipe form recipe v1. Keep their referenced content and existing build entries
-immutable. If later changes need different build behavior, preserve v1 and add
-a deliberate recipe/build revision. The offline entry checker rejects an
-in-place repin, changed configuration or changed referenced recipe/patch blob
-for surviving builds; whole-version retirement and restoration remain supported.
-
-Kernel, configuration, kernel-side ZFS, external modules and livepatch build
-tools use the selected package set. OS module evaluation, runtime services,
-inspection and ZFS userspace use current OS pkgs; ZFS userspace keeps the selected
-paired ZFS source revision. eBPF kernel-facing generation/compilation uses the
-selected set while its userspace loader remains current. Explicit development
-source overrides carry the selected environment without claiming qualification.
-Unsupported custom kernel bindings must fail instead of mixing package sets.
+Require the returned `hash` to equal the lock's `narHash`. Copy the lock's pair
+literally into the build's `nixpkgs` attribute. An unavailable source blocks the
+update. If the locked package set lacks a required API, select and verify an
+existing compatible immutable recipe with the new build, adding and qualifying a
+new recipe version only if needed. The Linux `fetchurl` pin hashes
+archive bytes as described under [source publication](#publish-the-final-source-and-register-it).
 
 ### Initial pinned baseline
 
-The new pinned definitions for 6.12.117, 6.12.118, 6.12.119 and
-6.18.49 use the OS lock's root nixpkgs input
-`root.inputs.nixpkgs -> nixpkgs_2`: commit
-`64ac961a07ffd23b52f06ae9f6e6fc84dad7906e`, tree hash
-`sha256-ZFSdGT2a6iMRkmZY7tVc6Tuxuh2+udijk/COzwU+9Uo=`. Their introduction dates,
-Linux/ZFS pins, configuration values and existing patch contents/order are
-preserved. The former kernel-specific lookup has no payload directory in this
-baseline, so these builds declare `kernelPatches = [ ];`.
+When their pinned definitions were introduced, 6.12.117, 6.12.118, 6.12.119 and
+6.18.49 took the then-current OS lock's root nixpkgs commit
+`64ac961a07ffd23b52f06ae9f6e6fc84dad7906e` and tree hash
+`sha256-ZFSdGT2a6iMRkmZY7tVc6Tuxuh2+udijk/COzwU+9Uo=`. These entries preserve
+their introduction dates, Linux/ZFS pins, configuration values and existing
+patch contents and order. The former kernel-specific lookup had no payload
+directory in this baseline, so these builds declare `kernelPatches = [ ];`.
 
-The original complete build inputs are unproven for these entries. Each is a
-new pinned baseline that requires qualification. Its pin
-does not establish reproduction of an older deployed artifact. The isolated
-package set excludes mutable OS overlays, including the minify util-linux policy
+The complete inputs for the builds that preceded these entries are unproven.
+Qualify each pinned baseline as its own construction and require separate proof
+of reproduction for older deployed artifacts. The isolated package set excludes
+mutable OS overlays, including the minify util-linux policy
 used by kernel-side ZFS. Built-in mode supplies plain
 `baseFeatures // { zfsBuiltin = true; }` rather than the old 6.12 module-merge
 marker. Qualify the resulting configuration and derivation changes in both ZFS
@@ -308,7 +332,9 @@ Add a regular `os/packages/linux/catalog/<version>.nix` file. Use the exact
 features, package patches and ZFS revision, hash and patches in its new
 `builds."1"` entry, together with the verified nixpkgs tree pin and recipe. Check
 the version-conditional patches and all builder paths; a field that worked on the
-predecessor may not apply to the new release.
+predecessor may not apply to the new release. For a new numbered build of an
+existing version, add the next revision with the
+[root system nixpkgs pin](#choose-the-nixpkgs-pin-for-a-new-build).
 
 For a new version, set `dateAdded` to the UTC date it first enters the OS
 catalog (`YYYY-MM-DD`), not the upstream release date or the predecessor's
@@ -465,6 +491,7 @@ nix eval --json --impure --expr '
         selected = c.boot.kernelVersion;
         buildRevision = c.boot.kernelBuildRevision;
         nixpkgsPin = c.boot.kernelBuild.definition.nixpkgs;
+        nixpkgsSource = toString c.boot.kernelBuild.nixpkgsSource;
         linuxVersion = c.boot.kernelPackage.version;
         linuxSource = toString c.boot.kernelPackage.src;
         linuxDrv = c.boot.kernelPackage.drvPath;
@@ -475,13 +502,21 @@ nix eval --json --impure --expr '
 '
 ```
 
-Compare the selected entry's revision/hash with the evaluated source derivation
-and its URL/hash inputs. Check the requested role resolves to the target and the
-other role and retained entries remain unchanged. For add-only or explicit-pin
-checks, add `{ boot.kernelVersion = "TARGET"; boot.kernelBuildRevision = 1; }` to
-the evaluated modules with the actual version/revision substituted. Evaluate
-built-in and external ZFS paths where
-affected, and inspect their actual package patches and source identities.
+Compare the selected entry's Linux revision and archive hash with the evaluated
+source derivation's URL and hash. Check that the requested role resolves to the
+target and confirm the other role and retained entries against the base. For
+add-only or explicit-pin checks, add
+`{ boot.kernelVersion = "TARGET"; boot.kernelBuildRevision = 1; }` to the
+evaluated modules with the actual version and revision substituted. Evaluate
+affected built-in and external ZFS paths and inspect their actual package
+patches and source identities.
+
+For each new build, compare the evaluated `nixpkgsPin` with the pair from the
+candidate OS lock. Run `nix hash path` on `nixpkgsSource` and require that hash,
+the independent unpacked prefetch hash and the locked `narHash` to agree. Check
+these values at authoring, at review on the final committed head, and again
+after refreshing the integration base. If the pair drifts, resolve it in the
+still-unmerged change and repeat affected source, recipe and product checks.
 
 Realize only `c.boot.kernelPackage.src` from the same system expression with
 `nix build --no-link --impure --expr` to verify the fixed-output archive without
@@ -546,6 +581,11 @@ kernel and assert actual booted release/source identity. Stable/unstable overrid
 and explicit pins can make a green test irrelevant to this target. Choose
 coverage for adapted behavior, boot/module loading, and affected built-in/external
 ZFS modes using [testing](testing.md); do not silently retarget unrelated tests.
+Qualify a new build's kernel and module ABI and both ZFS modes before delivery.
+Before rollout, verify the intended older-boot transition to the final
+configuration, including any running livepatch stack. Follow the [older-boot
+qualification procedure](livepatches/process.md#verify-an-older-boot-with-newer-userspace)
+when livepatching applies.
 Record exact heads, inputs, outputs, results and checks that remain unrun.
 
 ## Compatibility and recovery
