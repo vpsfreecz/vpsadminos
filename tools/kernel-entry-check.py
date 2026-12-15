@@ -18,6 +18,7 @@ CATALOG = "os/packages/linux/available-kernels.nix"
 # lack dates, and only when its catalog is this known migration input.
 LEGACY_BLOB = "b8947c21a64a3c33d12d3f5b79b7ad069351aeca"
 GCC16_PATCH_DIRECTORY = "os/packages/linux/kernel-specific/6.12.122"
+GCC16_PATCH = f"{GCC16_PATCH_DIRECTORY}/gcc-plugins-gcc16.patch"
 
 RECIPE_V1 = tuple("os/packages/linux/" + name for name in (
     "default.nix", "generic.nix", "manual-config.nix", "common-config.nix",
@@ -292,33 +293,37 @@ def normalized_build(build):
     return result
 
 
-def corrects_undeployed_6_12_122(before, after, old_files, new_files):
-    # The original 6.12.122 build was never deployed. Its sole correction
-    # replaces the build-set pin and recipe and adds GCC 16 plugin support.
+def moves_undeployed_6_12_122_patch_to_linux(before, after, old_files, new_files):
+    # This unused 6.12.122 construction is replaced by the equivalent Linux
+    # source with the GCC 16 backport already applied.
     path = "os/packages/linux/catalog/6.12.122.nix"
+    owner = f"{GCC16_PATCH_DIRECTORY}/default.nix"
     return (
-        old_files.get(path) == ("100644", "blob", "49183b7b608c63fd43af86472f5f8ea3837f196e")
-        and new_files.get(path) == ("100644", "blob", "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
-        and before["recipe"] == "v1"
-        and after["recipe"] == "v2"
+        old_files.get(path) == ("100644", "blob", "06dc8a7176ce32f190fe3d46e326a54494b8b7fd")
+        and new_files.get(path) == ("100644", "blob", "fa137250d3ecb18ccb84669f8399dce478623977")
+        and old_files.get(owner) == ("100644", "blob", "21dbeb4c30c88a25ba713fe8f06f8630f77e595a")
+        and old_files.get(GCC16_PATCH) == ("100644", "blob", "d16c216e9bad91cfb24848a069c7b9c6cc2b15bc")
+        and owner not in new_files
+        and GCC16_PATCH not in new_files
+        and before["rev"] == "94dbb72c4b3a0c0dff5062e710206b688087d0ad"
+        and before["sha256"] == "sha256-oeFLtGS3Ay70IpatDNymgS4g7tetk6X8oEgx8oW7EXo="
         and before["nixpkgs"] == {
-            "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
-            "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
-        }
-        and after["nixpkgs"] == {
             "rev": "ff8c1669a92f2e940794464130164ea73ed8c9a6",
             "narHash": "sha256-8pBgmprtVWV3hA7J31K7NwHl9W8G9B27mjrBEAHa/yM=",
         }
-        and before["kernelPatches"] == []
-        and after["kernelPatches"] == [{
+        and before["kernelPatches"] == [{
             "name": "gcc-plugins-gcc16",
-            "patch": f"{GCC16_PATCH_DIRECTORY}/gcc-plugins-gcc16.patch",
+            "patch": GCC16_PATCH,
         }]
         and {
             **before,
-            "recipe": after["recipe"],
-            "nixpkgs": after["nixpkgs"],
-            "kernelPatches": after["kernelPatches"],
+            "nixpkgs": {
+                "rev": "58ac2f0e900fb9d4929b18f4e4c5864aeabeb978",
+                "narHash": "sha256-cYyke1a3amlesLdu33moyhg7741pkxk5mSHfta6kYyo=",
+            },
+            "rev": "94fd94e70368d92109f5191be0ca9c37cbf208fd",
+            "sha256": "sha256-u1n5xcc6x5IHmK2mqRtAPSVRdgVVSeX9NSUJExBm+r0=",
+            "kernelPatches": [],
         } == after
     )
 
@@ -344,17 +349,17 @@ def compare(previous, current, old_files, new_files):
             for revision, build in old_builds.items():
                 original = normalized_build(build)
                 replacement = normalized_build(new_builds[revision])
+                removed_paths = set()
                 if original != replacement:
                     if not (
                         key == "6.12.122"
                         and revision == "1"
                         and old_builds.keys() == new_builds.keys() == {"1"}
-                        and corrects_undeployed_6_12_122(original, replacement, old_files, new_files)
+                        and moves_undeployed_6_12_122_patch_to_linux(original, replacement, old_files, new_files)
                     ):
                         raise ValueError(f"{key}.builds.{revision} is immutable; add a new revision")
-                    require_regular(f"{GCC16_PATCH_DIRECTORY}/default.nix", new_files)
-                    paths.add("os/packages/linux/nixpkgs.nix")
-                paths.update(build_paths(build, old_files))
+                    removed_paths = {GCC16_PATCH}
+                paths.update(build_paths(build, old_files) - removed_paths)
         for path in sorted(paths):
             if old_files.get(path) != new_files.get(path):
                 raise ValueError(f"retained recipe/patch source is immutable: {path}")
