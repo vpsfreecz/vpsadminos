@@ -157,10 +157,16 @@ Inspect these source interfaces together:
 - `flake.nix` and `.github/workflows/kernels.yml`: available versions, generated
   CI closures and actual workflow triggers.
 
-Record the predecessor's complete catalog entry and effective package layers.
-Do not assume every catalog field reaches every builder; trace the actual
-selected path. A patch outside the Linux Git range still needs an explicit
-preservation or compatibility decision.
+Record the predecessor's complete catalog entry and trace the effective patch
+order for configuration generation and kernel builds in both ZFS modes. Include
+`kernelPatches`, `postConfigPatches` and patches added by the selected recipe or
+builder.
+
+Put Linux source fixes in the downstream Linux Git history, including upstream
+backports and fixes for compatibility with the selected toolchain. Use OS
+package patches for construction needs such as supplying a fixed seed for
+reproducible builds. Check each patch's provenance and inspect the pinned and
+candidate Linux trees before deciding which layer carries it.
 
 Use the packaged Linux revision as `old_head`. Resolve the matching upstream
 release as `old_base` and the requested release as `new_base` from authoritative
@@ -279,6 +285,13 @@ the old intent. Only then omit a redundant replay. Raise intentional behavior
 removal as a scope decision instead of labelling it upstreamed. Reconcile the
 package-layer patch/configuration/ZFS inventory as well as the Git range.
 
+When a Linux commit carries a fix previously applied by the OS package, record
+the commit that supplies it and drop the duplicate patch from the candidate
+build's effective patch list. Compare the resulting source trees with their
+respective package patches applied in order. A move alone must preserve file
+contents and modes. Explain any intended differences when also porting the
+source. Keep patch files that retained builds still reference.
+
 Finish logical ownership, dependency order, messages and provenance. Remove
 fixup/WIP residue and search changed files for conflict markers. Capture direct
 review and focused checks for adapted code. Diagnose and fix build failures while
@@ -290,11 +303,24 @@ A dated preparation branch may publish the candidate through the authorized
 feature workflow so its immutable archive is available for review and product
 checks. Keep that branch and the backup refs available for recovery. After the
 patch-series policy's review and exact-head validation gates pass, publish the
-verified Linux head on `vpsadminos-<upstream-version>`. Do not
-merge the stack into Linux's default branch or a series branch, or update a
-floating series alias such as `vpsadminos-6.12` without direction.
+verified Linux head on the selected version branch. Use
+`vpsadminos-<upstream-version>` for the first publication. Do not merge the stack
+into Linux's default branch or a series branch, or update a floating series
+alias such as `vpsadminos-6.12` without direction.
 
-Before publication, inspect the exact version branch:
+If a Linux source fix is needed after version-branch publication, keep the
+original branch at its published head and prepare the fix in Linux history.
+Inspect the existing refs and use the next version branch for that upstream
+release, such as `vpsadminos-<upstream-version>-2` or `-3`. Make the candidate
+available on the dated preparation branch and verify its exact remote SHA.
+Pin that commit and its archive-byte hash in the candidate OS build and remove
+the duplicate package patch if present. Review and qualify the exact Linux and
+OS inputs, then publish the verified Linux head on the new version branch.
+Confirm its remote SHA before integrating the OS change into `staging`. Follow
+the [product verification procedure](#verify-the-selected-product).
+
+Before final publication, inspect the chosen version branch. This example uses
+the first release's branch name.
 
 ```sh
 version_branch="vpsadminos-$target_version"
@@ -305,9 +331,7 @@ If it already points to `new_head`, the version branch is already published.
 If absent, publish with `git push origin "$new_head:refs/heads/$version_branch"` under the task's
 source-publication authorization. Read the exact remote ref again and require
 its full SHA to equal `new_head`. If it points elsewhere, preserve it and inspect
-why; do not force-update or repoint it to finish the task. For an intentional
-later downstream revision on the same upstream version, the existing `-2`, `-3`
-branch convention may be used when needed after checking current refs.
+why; do not force-update or repoint it to finish the task.
 
 Do not create downstream release tags automatically. Reading and verifying
 upstream release tags remains part of source discovery. Record the canonical
@@ -322,9 +346,10 @@ archive_url="https://github.com/vpsfreecz/linux/archive/$new_head.tar.gz"
 nix store prefetch-file --json "$archive_url"
 ```
 
-Use the returned hash for the new catalog entry and realize the actual package
-source to confirm it. Do not use `--unpack`. A changed final source head requires
-a new archive hash; keep a single final pin rather than intermediate repins.
+Pin the full `new_head` and returned hash in the candidate catalog build. Realize
+the actual package source to confirm the pin. Do not use `--unpack`. A changed
+final source head requires a new archive hash; keep a single final pin rather
+than intermediate repins.
 
 Add a regular `os/packages/linux/catalog/<version>.nix` file. Use the exact
 `X.Y.Z` version as the filename stem and return an attribute set from the
