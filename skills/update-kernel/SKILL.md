@@ -12,9 +12,14 @@ description: Update a vpsAdminOS stable or unstable kernel selection, or add a s
    replacement intent. Derive the predecessor and complete downstream range from
    current package pins and upstream history on every run. Include patches
    without a product subject prefix and patches applied by the package builders.
-3. Follow the process through semantic conflict resolution, complete old-to-new
-   correspondence, final source publication, archive-byte hashing and catalog
-   registration. Each numbered build owns its immutable nixpkgs tree pin and
+   Put Linux source fixes and upstream or toolchain compatibility backports in
+   Linux Git history. Keep OS patches for package construction. Check provenance,
+   the source tree and the effective patch order to detect duplicate fixes.
+3. Follow the process from replay and candidate archive pinning through product
+   qualification and final source publication. If a fix is needed after version
+   publication, preserve the original branch and follow the runbook's
+   [later revision procedure](../../docs/os/kernel-updates.md#publish-the-final-source-and-register-it).
+   Each numbered build owns its immutable nixpkgs tree pin and
    recipe, Linux/config/patch inputs and paired ZFS source. For every newly
    authored version or numbered build, copy the full revision and unpacked tree
    hash from the candidate OS `flake.lock` root system `nixpkgs` input. Use the
@@ -36,8 +41,7 @@ description: Update a vpsAdminOS stable or unstable kernel selection, or add a s
    in its existing Markdown tracker. Use native Git/Nix/build/test interfaces;
    do not add a fixed patch inventory or a separate tracking/helper framework.
 
-Final Linux delivery is the reviewed and verified exact head on
-`vpsadminos-<upstream-version>`, without a Linux default/series merge or automatic
-downstream tags. Keep the OS pin at the full commit and archive-byte hash. Follow
-the process for existing-branch checks and publication proof; OS integration and
-machine deployment retain their separate authorization and review rules.
+Verify that the selected Linux version branch holds the exact reviewed and
+qualified head before integrating the OS change into `staging`. Keep the OS pin
+at the full commit and archive-byte hash. Follow the runbook for branch checks,
+publication proof and the separate OS integration and deployment approvals.

@@ -40,12 +40,13 @@
   stable/unstable catalog selection changes. Read the
   [kernel update process](docs/os/kernel-updates.md) and
   [downstream patch-series policy](docs/os/patch-series-policy.md) before replaying
-  a stack or changing its package pin. Final Linux delivery is publication of
-  the reviewed and verified exact head on `vpsadminos-<upstream-version>`, without
-  merging Linux into its default or series branches or creating downstream tags
-  automatically. The OS keeps its
-  full commit/hash pin. Numbered livepatch releases use `manage-livepatch` and
-  its release process.
+  a stack or changing its package pin. Follow the
+  [source publication procedure](docs/os/kernel-updates.md#publish-the-final-source-and-register-it)
+  to choose the first or a later version branch, retain published refs and
+  publish the reviewed and verified exact head. Do not merge Linux into its
+  default or series branches or create downstream tags automatically. The OS
+  keeps its full commit/hash pin. Numbered livepatch releases use
+  `manage-livepatch` and its release process.
 
 ## Userspace Ports and Running Kernels
 
