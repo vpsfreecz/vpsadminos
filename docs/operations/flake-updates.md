@@ -12,4 +12,4 @@ The workflow saves confctl's Git mirrors in `~/.cache/confctl` even when an
 update is rejected. Every update checks ancestry, whether the cache was
 restored or freshly cloned.
 
-See the [shared guard contract](https://github.com/vpsfreecz/confctl/blob/822c0e35dbe2549111912f539116b4225dfd3035/docs/flake-inputs.md#guarded-automated-updates) for supported sources and failure behavior.
+See the [shared guard contract](https://github.com/vpsfreecz/confctl/blob/404450cc62dbdf13a6ab99de7e9d7f4ba15332ad/docs/flake-inputs.md#guarded-automated-updates) for supported sources and failure behavior.
