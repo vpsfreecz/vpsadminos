@@ -145,21 +145,92 @@ RSpec.describe OsCtld::Container::NfsCancellation do
     end
   end
 
-  it 'uses subtree shutdown only for an authenticated root network namespace' do
-    with_tmpdir do |dir|
-      FileUtils.mkdir_p(File.join(dir, 'net/nfs_client'))
-      tree = File.join(dir, 'net/nfs_client/shutdown_tree')
-      single = File.join(dir, 'net/nfs_client/shutdown')
+  it 'requires an exact match between the network namespace owner and the pinned run' do
+    with_proc_threads do |scanner, _root|
+      File.open('/proc/self/ns/net') do |netns|
+        expect(scanner.send(:root_network_namespace?, netns)).to be(true)
+        allow(scanner).to receive(:same_namespace?).and_return(false)
+        expect(scanner.send(:root_network_namespace?, netns)).to be(false)
+      end
+    end
+  end
+
+  describe 'namespace selection' do
+    let(:sys) { instance_double(OsCtl::Lib::Sys, unshare_ns: nil, make_rslave: nil, setns_io: nil, mount_sysfs: nil, unmount: nil) }
+    let(:mountpoint) { Dir.mktmpdir }
+    let(:scanner) { described_class.new(ct, proc_root: mountpoint) }
+    let(:root) { File.open('/proc/self/ns/net') }
+
+    def tree
+      File.join(mountpoint, 'fs/nfs/net/nfs_client/shutdown_tree')
+    end
+
+    def single
+      File.join(mountpoint, 'fs/nfs/net/nfs_client/shutdown')
+    end
+
+    def handles
+      scanner.instance_variable_get(:@netns)
+    end
+
+    before do
+      allow(OsCtl::Lib::Sys).to receive(:new).and_return(sys)
+      allow(Dir).to receive(:mktmpdir).with('nfs-cancel-', '/run/osctl').and_yield(mountpoint)
+      allow(scanner).to receive(:root_network_namespace?) { |ns| ns.equal?(root) }
+      allow(scanner).to receive(:capture_descendants).and_call_original
+      handles[:child] = File.open('/proc/self/ns/net')
+      handles[:root] = root
+      FileUtils.mkdir_p(File.dirname(tree))
       File.write(tree, "0\n")
       File.write(single, "0\n")
+    end
 
-      expect(cancellation.send(:cancel_namespace, dir, subtree: true)).to eq(1)
+    after do
+      scanner.close
+      FileUtils.remove_entry(mountpoint)
+    end
+
+    def cancel
+      scanner.send(:cancel_namespaces, scanner.send(:monotonic_time) + 5)
+    end
+
+    it 'writes once via the exact owner without scanning or entering a child' do
+      expect(cancel).to eq(:tree)
+      expect(scanner).not_to have_received(:capture_descendants)
+      expect(sys).to have_received(:setns_io).once.with(root, OsCtl::Lib::Sys::CLONE_NEWNET)
+      expect(sys).to have_received(:unmount).once
       expect(File.read(tree)).to eq("1\n")
       expect(File.read(single)).to eq("0\n")
-      File.write(tree, "0\n")
-      expect(cancellation.send(:cancel_namespace, dir)).to eq(1)
+    end
+
+    it 'scans when only a child is pinned and never promotes it to the run owner' do
+      handles.delete(:root).close
+      expect(cancel).to eq(1)
+      expect(scanner).to have_received(:capture_descendants).once
       expect(File.read(tree)).to eq("0\n")
       expect(File.read(single)).to eq("1\n")
+    end
+
+    it 'can prove tree coverage using an owner discovered during the scan' do
+      handles.delete(:root)
+      allow(scanner).to receive(:capture_descendants) { handles[:root] = root }
+
+      expect(cancel).to eq(:tree)
+      expect(File.read(tree)).to eq("1\n")
+    end
+
+    it 'scans and cancels individual namespaces on an older kernel' do
+      File.unlink(tree)
+      expect(cancel).to eq(2)
+      expect(scanner).to have_received(:capture_descendants).once
+      expect(File.read(single)).to eq("1\n")
+    end
+
+    it 'propagates a failed tree write and unmounts without trying weaker controls' do
+      allow(scanner).to receive(:write_shutdown_control).and_raise(Errno::EIO)
+      expect { cancel }.to raise_error(Errno::EIO)
+      expect(sys).to have_received(:unmount).once
+      expect(scanner).not_to have_received(:capture_descendants)
     end
   end
 
@@ -179,7 +250,7 @@ RSpec.describe OsCtld::Container::NfsCancellation do
         original.call(*args, &block)
       end
 
-      expect(cancellation.send(:cancel_namespace, dir, subtree: true)).to eq(1)
+      expect(cancellation.send(:cancel_tree, dir, cancellation.send(:monotonic_time) + 5)).to be(true)
       expect(attempts).to eq(2)
       expect(File.read(tree)).to eq("1\n")
       expect(File.read(single)).to eq("0\n")
@@ -206,7 +277,8 @@ RSpec.describe OsCtld::Container::NfsCancellation do
       control = File.join(dir, 'net/nfs_client/shutdown')
       File.write(control, "0\n")
 
-      expect(cancellation.send(:cancel_namespace, dir, subtree: true)).to eq(1)
+      expect(cancellation.send(:cancel_tree, dir, cancellation.send(:monotonic_time) + 5)).to be(false)
+      expect(cancellation.send(:cancel_namespace, dir)).to eq(1)
       expect(File.read(control)).to eq("1\n")
     end
   end
@@ -318,9 +390,8 @@ RSpec.describe OsCtld::Container::NfsCancellation do
   end
 
   describe 'cancellation worker' do
-    def run_worker(scan: -> {}, &block)
+    def run_worker(&block)
       worker_class = Class.new(described_class) do
-        define_method(:capture_descendants, &scan)
         define_method(:cancel_namespaces) { |_deadline| block.call }
       end
       worker = worker_class.new(ct)
@@ -331,6 +402,11 @@ RSpec.describe OsCtld::Container::NfsCancellation do
 
     it 'returns the completed namespace count' do
       expect(run_worker { 2 }).to eq(2)
+    end
+
+    it 'distinguishes confirmed tree shutdown from a single namespace write' do
+      expect(run_worker { :tree }).to eq(:tree)
+      expect(run_worker { 1 }).to eq(1)
     end
 
     it 'propagates errors reported by the child' do
@@ -363,8 +439,12 @@ RSpec.describe OsCtld::Container::NfsCancellation do
     it 'bounds process scanning before any namespace write' do
       stub_const('OsCtld::Container::NfsCancellation::WORKER_TIMEOUT', 0.05)
 
-      expect { run_worker(scan: -> { sleep(60) }) { 0 } }
-        .to raise_error(described_class::WorkerTimeout)
+      sys = instance_double(OsCtl::Lib::Sys, unshare_ns: nil, make_rslave: nil)
+      allow(OsCtl::Lib::Sys).to receive(:new).and_return(sys)
+      allow(Dir).to receive(:mktmpdir).with('nfs-cancel-', '/run/osctl').and_yield('/unused')
+      allow(Dir).to receive(:foreach).with('/proc') { sleep(60) }
+
+      expect { cancellation.send(:cancel_in_worker) }.to raise_error(described_class::WorkerTimeout)
     end
 
     it 'bounds the response size from a failing child' do

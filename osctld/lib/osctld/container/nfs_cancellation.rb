@@ -57,8 +57,9 @@ module OsCtld
       nil
     end
 
-    # The caller must quiesce tenant work before requesting terminal abort.
-    # Retained handles remain usable even after init's /proc entry disappears.
+    # Call only during teardown. Retained handles outlive init's /proc entry.
+    # Only :tree proves that future RPC clients are also blocked for this run.
+    # A count of individual cancellations still requires a frozen second pass.
     def abort
       @mutex.synchronize { abort_locked }
     end
@@ -72,9 +73,9 @@ module OsCtld
         path = File.join(@proc_root, 'self/fd', @init_proc.fileno.to_s)
         return 0 unless init_exiting?(path)
 
-        count = abort_locked
+        result = abort_locked
         @exit_cancelled = true
-        count
+        result
       end
     end
 
@@ -202,10 +203,7 @@ module OsCtld
       reader, writer = IO.pipe
       pid = SwitchUser.fork(keep_fds: [writer, @owner, *@netns.values].compact) do
         Process.setproctitle("osctld: #{@ident} NFS cancellation")
-        # Bound the process/thread scan with the same deadline as sysfs work.
-        # Newly discovered handles need live only until this worker exits.
-        capture_descendants
-        writer.puts(JSON.generate(count: cancel_namespaces(deadline)))
+        writer.puts(JSON.generate(cancelled: cancel_namespaces(deadline)))
         exit!(true)
       rescue StandardError => e
         writer.puts(JSON.generate(error: "#{e.class}: #{e.message}"))
@@ -218,7 +216,8 @@ module OsCtld
       result = JSON.parse(output, symbolize_names: true)
       raise "NFS cancellation failed: #{result[:error]}" unless status.success?
 
-      result.fetch(:count)
+      cancelled = result.fetch(:cancelled)
+      cancelled == 'tree' ? :tree : cancelled
     ensure
       reader&.close
       writer&.close unless writer&.closed?
@@ -278,20 +277,39 @@ module OsCtld
       sys = OsCtl::Lib::Sys.new
       sys.unshare_ns(OsCtl::Lib::Sys::CLONE_NEWNS)
       sys.make_rslave('/')
-      count = 0
-
       Dir.mktmpdir('nfs-cancel-', '/run/osctl') do |mountpoint|
-        @netns.each_value do |netns|
-          sys.setns_io(netns, OsCtl::Lib::Sys::CLONE_NEWNET)
-          sys.mount_sysfs(mountpoint)
-          begin
-            count += cancel_namespace(File.join(mountpoint, 'fs/nfs'), subtree: root_network_namespace?(netns), deadline: deadline)
-          ensure
-            sys.unmount(mountpoint)
+        # One retained netns owned directly by the run covers even processless
+        # and future descendants. Never use a child's owner for this shortcut.
+        root = @netns.each_value.find { |ns| root_network_namespace?(ns) }
+        if root
+          with_nfs_sysfs(sys, root, mountpoint) do |path|
+            return :tree if cancel_tree(path, deadline)
+          end
+        end
+
+        # Older kernels or missing handles need a per-thread scan. Keep it
+        # in this worker under the same deadline as the sysfs writes.
+        capture_descendants
+        @netns.each_value.sum do |netns|
+          with_nfs_sysfs(sys, netns, mountpoint) do |path|
+            if !root && root_network_namespace?(netns) && cancel_tree(path, deadline)
+              return :tree
+            end
+
+            cancel_namespace(path, deadline: deadline)
           end
         end
       end
-      count
+    end
+
+    def with_nfs_sysfs(sys, netns, mountpoint)
+      sys.setns_io(netns, OsCtl::Lib::Sys::CLONE_NEWNET)
+      sys.mount_sysfs(mountpoint)
+      begin
+        yield File.join(mountpoint, 'fs/nfs')
+      ensure
+        sys.unmount(mountpoint)
+      end
     end
 
     def root_network_namespace?(netns)
@@ -301,16 +319,16 @@ module OsCtld
       owner&.close
     end
 
-    def cancel_namespace(path, subtree: false, deadline: monotonic_time + WORKER_TIMEOUT)
-      return 0 unless Dir.exist?(path)
+    def cancel_tree(path, deadline)
+      control = File.join(path, 'net/nfs_client/shutdown_tree')
+      return false unless File.exist?(control)
 
-      tree_control = File.join(path, 'net/nfs_client/shutdown_tree')
-      if subtree && File.exist?(tree_control)
-        # Only select the authenticated run owner, never an ancestor reached
-        # through an inherited host namespace or a tenant-controlled path.
-        write_shutdown_control(tree_control, deadline)
-        return 1
-      end
+      write_shutdown_control(control, deadline)
+      true
+    end
+
+    def cancel_namespace(path, deadline: monotonic_time + WORKER_TIMEOUT)
+      return 0 unless Dir.exist?(path)
 
       control = File.join(path, 'net/nfs_client/shutdown')
       if File.exist?(control)
