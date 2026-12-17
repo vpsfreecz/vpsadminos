@@ -79,7 +79,7 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
   end
 
-  it 'registers all 66 examples with the actual evaluator without running hooks or guests' do
+  it 'registers all 67 examples with the actual evaluator without running hooks or guests' do
     evaluator = TestRunner::TestEvaluator.allocate
     evaluator.instance_variable_set(:@config, { 'testScripts' => { 'default' => { 'script' => fixture_script } } })
     groups = nil
@@ -91,7 +91,7 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
     evaluator.send(:test_script, 'default')
     expect(groups.map(&:message)).to eq(['NFS 3', 'NFS 4.0', 'NFS 4.1', 'NFS 4.2'])
-    expect(groups.map { |group| group.examples.length }).to eq([18, 16, 16, 16])
+    expect(groups.map { |group| group.examples.length }).to eq([19, 16, 16, 16])
     expect(groups.map { |group| group.instance_variable_get(:@after).fetch(:context).length }).to eq([1, 1, 1, 1])
     messages = groups.flat_map { |group| group.examples.map(&:full_message) }
     expect(messages.grep(/25 forced stop/).length).to eq(4)

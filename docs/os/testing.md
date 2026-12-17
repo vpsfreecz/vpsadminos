@@ -402,6 +402,13 @@ final unmount.
 The test uses the existing machines and per-example deadlines. It does not run
 in the livepatch qualification selectors.
 
+One NFSv3 case holds a process in a killable seccomp notification wait.
+The guest checks that the payload stays unfrozen despite a freeze request.
+It then runs a forced stop, reads `shutdown_tree` in the old network
+namespace and verifies a write after restarting the container. This catches
+the case where waiting for a full freeze could leave the original container
+running with NFS permanently disabled.
+
 The separate `osctl/nfs-cancellation-legacy` CI test boots the retained
 6.12.113 kernel with cgroup v1. This kernel exposes only per-filesystem
 NFS cancellation. The test holds the original NFSv3 mount open across

@@ -700,9 +700,10 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     expect(commands.grep(/NFS_CANCELLATION_ABI_READY/).length).to eq(1)
   end
 
-  it 'keeps normal examples intact and filters only either exact preflight message' do
+  it 'keeps normal examples intact and filters only exact preflight messages' do
     partial_init = 'releases a server after post-publication RPC auth setup fails'
     legacy_nlm = 'shuts down a legacy server before the first NLM lock'
+    freezer = 'stops after tree cancellation while the payload cannot finish freezing'
     other = 'cancels shared mounts on forced stop'
 
     ['', 'not-a-known-example'].each do |filter|
@@ -719,7 +720,7 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
       )
     end
 
-    [partial_init, legacy_nlm].each do |filter|
+    [partial_init, legacy_nlm, freezer].each do |filter|
       script = evaluate_fixture_script(example_filter: filter)
       harness = example_filter_harness_class(script)
       harness.it(filter, pending: true) { nil }
@@ -777,7 +778,7 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     )
   end
 
-  it 'keeps the stable active 66-example surface and protocol order' do
+  it 'keeps the stable active 67-example surface and protocol order' do
     common = [
       'drains an admitted shutdown writer before final unmount',
       'cancels shared mounts on forced stop without cancelling another container',
@@ -799,7 +800,8 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     version_three = common.dup.insert(
       1,
       'releases a server after post-publication RPC auth setup fails',
-      'shuts down a legacy server before the first NLM lock'
+      'shuts down a legacy server before the first NLM lock',
+      'stops after tree cancellation while the payload cannot finish freezing'
     )
     expect(collect_example_messages(teardown_script)).to eq(
       version_three + common + common + common

@@ -1,12 +1,14 @@
 let
   partialInitExample = "releases a server after post-publication RPC auth setup fails";
   legacyNlmExample = "shuts down a legacy server before the first NLM lock";
+  freezerExample = "stops after tree cancellation while the payload cannot finish freezing";
   exampleFilterEnv = builtins.getEnv "VPSADMINOS_NFS_CANCELLATION_EXAMPLE_FILTER";
   exampleFilter =
     if
       builtins.elem exampleFilterEnv [
         partialInitExample
         legacyNlmExample
+        freezerExample
       ]
     then
       exampleFilterEnv
@@ -41,6 +43,17 @@ let
     done
     exit 1
   '';
+  freezeBlocker = pkgs.pkgsStatic.stdenv.mkDerivation {
+    name = "nfs-freeze-blocker";
+    src = ./nfs-cancellation;
+    dontConfigure = true;
+    buildPhase = ''
+      "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -o freeze-blocker freeze-blocker.c
+    '';
+    installPhase = ''
+      install -Dm755 freeze-blocker "$out/bin/freeze-blocker"
+    '';
+  };
   dirtyInitProgram = pkgs.pkgsStatic.stdenv.mkDerivation {
     name = "nfs-dirty-init";
     src = ./nfs-cancellation;
@@ -888,6 +901,74 @@ in
               expect(machine.succeeds('cat /srv/nfs-cancellation/other-client')[1].strip)
                 .to eq('legacy-survived')
             end
+          end
+
+          it "${freezerExample}" do
+            init = Integer(machine.succeeds('osctl ct show -H -o init_pid nfs1')[1].strip)
+            rootfs = machine.succeeds('osctl ct show -H -o rootfs nfs1')[1].strip
+            root = "/proc/#{init}/root"
+            group = machine.succeeds("cat /proc/#{init}/cgroup")[1]
+              .match(%r{^0::(/.*/lxc\.payload\.nfs1)(?:/|$)}).captures.first
+            payload = "/sys/fs/cgroup#{group}"
+            held_net = '/run/nfs-freeze-net'
+            machine.push_file(
+              "${freezeBlocker}/bin/freeze-blocker", File.join(rootfs, 'root/freeze-blocker'), preserve: true,
+            )
+            machine.succeeds("touch #{held_net} && mount --bind /proc/#{init}/ns/net #{held_net}")
+            tree_flag = nil
+            restore = [
+              # Record the original namespace's flag even if the stop timed
+              # out, then release the blocker before cleanup retries the stop.
+              [
+                'read shutdown_tree',
+                lambda do
+                  tree_flag = machine.succeeds(
+                    "#{nfs_namespace_path_control(held_net)} 'mount --make-rslave /; mount -t sysfs sysfs /sys; " \
+                      "cat /sys/fs/nfs/net/nfs_client/shutdown_tree'",
+                  )[1].strip
+                end,
+              ],
+              [
+                'release freezer blocker',
+                lambda do
+                  machine.succeeds(
+                    "if test -e #{root}/root/blocker.pid; then " \
+                      "osctl ct exec nfs1 /bin/busybox killall -KILL freeze-blocker; fi",
+                    timeout: 15,
+                  )
+                end,
+              ],
+              ['release network namespace', -> { machine.succeeds("umount #{held_net} && rm #{held_net}") }],
+            ]
+            with_restored_nfs_client(version, before_restore: restore) do
+              machine.succeeds(
+                "osctl ct exec nfs1 sh -c 'nohup /root/freeze-blocker " \
+                  ">/root/blocker.pid 2>/root/blocker.log </dev/null &'",
+              )
+              machine.wait_until_succeeds("test -s #{root}/root/blocker.pid", timeout: 15)
+              child = Integer(machine.succeeds("cat #{root}/root/blocker.pid")[1].strip)
+              waiter = "#{root}/proc/#{child}"
+              expect(machine.succeeds("cat #{waiter}/cgroup")[1].strip)
+                .to match(%r{^0::#{Regexp.escape(group)}(?:/|$)})
+
+              # Prove this is a real incomplete freeze before testing the
+              # daemon. Only a fatal signal can interrupt the received request.
+              machine.succeeds("echo 1 > #{payload}/cgroup.freeze")
+              begin
+                machine.wait_until_succeeds("grep -E '^State:[[:space:]]+D' #{waiter}/status", timeout: 10)
+                machine.succeeds("grep -qx 1 #{payload}/cgroup.freeze && grep -qx 'frozen 0' #{payload}/cgroup.events")
+              ensure
+                machine.succeeds("echo 0 > #{payload}/cgroup.freeze")
+              end
+
+              # On regression, let osctld finish its 30s freezer and 60s exit
+              # waits and release the container lock before cleanup runs.
+              stop_nfs_client(timeout: 120)
+              expect(machine.succeeds('osctl ct show -H -o state nfs1')[1].strip).to eq('stopped')
+            end
+            expect(tree_flag).to eq('1')
+            machine.succeeds("osctl ct exec nfs1 sh -c 'echo restarted > /mnt/nfs/freezer-restart'")
+            expect(machine.succeeds('cat /srv/nfs-cancellation/freezer-restart')[1].strip).to eq('restarted')
           end
         end
 
