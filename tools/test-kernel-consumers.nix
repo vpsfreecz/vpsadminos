@@ -380,6 +380,21 @@ in
     integrated = inspect historical48;
   };
   checks = {
+    perf =
+      let
+        # A host update must not change the kernel's patched tracing tool.
+        different = pkgs.extend (_: prev: { perf = prev.hello; });
+        host = different.extend (import ../os/overlays/packages.nix);
+        selected = (stableSystem true pkgs).boot;
+        changed = (stableSystem true host).boot;
+        perf = selected.kernelPackages.perf;
+      in
+      assert host.perf.drvPath == different.perf.drvPath;
+      assert changed.kernelPackages.perf.drvPath == perf.drvPath;
+      assert perf.src == selected.kernelBuild.pkgs.perf.src;
+      assert builtins.elem ../os/packages/perf/0001-perf-maps-fix-index-lookup-and-removal.patch
+        perf.patches;
+      true;
     retained48 = inspect retained48;
     historical48 = inspect historical48;
     stableExternal = inspectStable false;

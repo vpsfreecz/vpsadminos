@@ -17,7 +17,6 @@ let
     inherit (config.boot) kernelVersion kernelBuildRevision;
   };
   kernelBuild = config.boot.kernelBuild;
-  runtimePerf = (import ../../overlays/packages.nix kernelBuild.pkgs kernelBuild.pkgs).perf;
 
   modprobeWrapper = pkgs.writeScript "kernel-modprobe-wrapper" ''
     #!${pkgs.runtimeShell}
@@ -41,10 +40,17 @@ let
   # we also need to override zfs/spl via linuxPackagesFor
   myLinuxPackages = (kernelBuild.pkgs.linuxPackagesFor origKernel).extend (
     self: super: {
+      # Keep the maps backport with the kernel's pinned tools. The historical
+      # 6.12.48 package set predates both top-level perf and the maps bug.
       perf =
-        assert super.perf.version == runtimePerf.version;
-        assert super.perf.src == runtimePerf.src;
-        runtimePerf;
+        if kernelBuild.pkgs ? perf then
+          kernelBuild.pkgs.perf.overrideAttrs (old: {
+            patches = (old.patches or [ ]) ++ [
+              ../../packages/perf/0001-perf-maps-fix-index-lookup-and-removal.patch
+            ];
+          })
+        else
+          super.perf;
 
       zfs =
         if (!zfsBuiltin) then

@@ -23,21 +23,6 @@ self: super: {
 
   prometheus-ebpf-exporter = super.callPackage ../packages/prometheus-ebpf-exporter { };
 
-  # The v15 maps patch has identical preimages in perf 7.3.7 and 7.3.8.
-  # Fail instead of carrying it across another perf update without review.
-  perf = super.perf.overrideAttrs (
-    oldAttrs:
-    assert builtins.elem oldAttrs.version [
-      "7.3.7"
-      "7.3.8"
-    ];
-    {
-      patches = (oldAttrs.patches or [ ]) ++ [
-        ../packages/perf/0001-perf-maps-fix-index-lookup-and-removal.patch
-      ];
-    }
-  );
-
   rtnl-watchdog = super.callPackage ../packages/rtnl-watchdog { };
 
   lxc =
