@@ -1,3 +1,4 @@
+require 'osctld/exceptions'
 require 'osctld/container_control/command'
 require 'osctld/container_control/commands/wall'
 require 'osctld/container_control/frontend'
@@ -32,7 +33,7 @@ module OsCtld
         ret =
           if mode == :kill
             send_kill_notice(message) if message && ct.running?
-            with_forced_teardown { fork_runner(args: [mode, opts]) }
+            force_stop(opts)
           elsif ct.running?
             graceful_opts = opts.merge(halt_from_inside: true)
             graceful_opts[:message] = make_message(message) if message
@@ -44,22 +45,15 @@ module OsCtld
             fork_runner(args: [mode, opts])
           end
 
-        if ret.ok?
-          # LXC cannot remove a payload still containing the shutdown runner.
-          # exec_runner has now reaped it and removed its osctl.attach leaf.
-          # Remove the empty payload before the next start chooses a suffixed
-          # cgroup and leaves helpers in the old, unsuffixed sibling.
-          CGroup.rmpath_all(ct.payload_cgroup_path)
-          true
+        ret = force_stop(opts) if !ret.ok? && mode == :stop
+        return ret unless ret.ok?
 
-        elsif mode == :stop
-          ret = with_forced_teardown { fork_runner(args: [:kill, opts]) }
-          CGroup.rmpath_all(ct.payload_cgroup_path) if ret.ok?
-          ret.ok? || ret
-
-        else
-          ret
-        end
+        # LXC cannot remove a payload still containing the shutdown runner.
+        # exec_runner has now reaped it and removed its osctl.attach leaf.
+        # Remove the empty payload before the next start chooses a suffixed
+        # cgroup and leaves helpers in the old, unsuffixed sibling.
+        CGroup.rmpath_all(ct.payload_cgroup_path)
+        true
       end
 
       protected
@@ -71,6 +65,19 @@ module OsCtld
         # The notice is best effort.
       end
 
+      def force_stop(opts)
+        with_forced_teardown do
+          result = fork_runner(args: [:kill, opts])
+          raise result.message unless result.ok?
+
+          result
+        end
+      rescue StandardError => e
+        # DistConfig normally logs errors and continues. A forced stop can
+        # leave the original run alive with terminally cancelled clients.
+        raise ForcedStopFailed, e.message, e.backtrace
+      end
+
       def with_forced_teardown
         run_conf = ct.get_run_conf
         # Leave the LXC monitor runnable to receive the stop command.
@@ -80,11 +87,13 @@ module OsCtld
         # that freeze with a payload-only one before establishing the barrier.
         CGroup.thaw_tree(ct.cgroup_path)
         CGroup.freeze_tree(payload)
-        # Cancel first: a task blocked on NFS might not freeze until woken.
-        run_conf.nfs_cancellation.abort
-        CGroup.wait_frozen(payload)
-        # Capture work admitted while the initial freeze was in progress.
-        run_conf.nfs_cancellation.abort
+        # A blocked NFS task may never freeze. Once the kernel rejects new
+        # clients throughout the run, LXC can stop init immediately.
+        unless run_conf.nfs_cancellation.abort == :tree
+          CGroup.wait_frozen(payload)
+          # Legacy controls only cover clients we could discover.
+          run_conf.nfs_cancellation.abort
+        end
         yield
       ensure
         CGroup.thaw_tree(payload) if payload

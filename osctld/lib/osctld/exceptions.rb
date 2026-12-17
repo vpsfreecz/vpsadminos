@@ -14,6 +14,7 @@ module OsCtld
   end
 
   class CommandFailed < StandardError; end
+  class ForcedStopFailed < StandardError; end
   class GroupNotFound < StandardError; end
   class CGroupSubsystemNotFound < StandardError; end
   class CGroupParameterNotFound < StandardError; end

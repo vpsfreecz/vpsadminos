@@ -39,6 +39,11 @@ module OsCtld
       rescue StandardError => e
         ctrc.log(:warn, "DistConfig.#{cmd} failed: #{e.message}")
         ctrc.log(:warn, denixstorify(e.backtrace).join("\n"))
+        if e.is_a?(ForcedStopFailed)
+          warning = 'Forced stop failed. NFS may remain disabled until the container restarts.'
+          ctrc.log(:warn, warning)
+          raise CommandFailed, "#{warning} Check the osctld log."
+        end
         if %i[dns_resolvers unset_dns_resolvers].include?(cmd)
           raise CommandFailed, 'Unable to apply DNS resolver configuration; see osctld log'
         end

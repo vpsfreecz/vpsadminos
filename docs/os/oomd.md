@@ -272,7 +272,8 @@ Only a definitive terminal daemon response establishes completion. EOF,
 transport errors and protocol uncertainty leave the outcome unknown. Guard acceptance, payload EXIT and
 command completion are separate events.
 
-NFS cancellation, freezing, force-kill and cleanup retain their existing order.
+For a forced stop or restart, *osctld* can proceed directly to LXC once the
+kernel confirms [NFS cancellation for the entire namespace tree](../containers/administration.md#nfs-during-container-shutdown).
 Shared kernel or NFS locks can block both slots indefinitely. A deadline does
 not free a slot or establish cancellation. An unknown command outcome keeps its
 slot and reservation held and does not trigger automatic retries. Shutdown

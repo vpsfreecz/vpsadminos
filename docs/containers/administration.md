@@ -124,11 +124,17 @@ An unreachable or slow server does not by itself cause *osctld* to cancel I/O.
 Applications should synchronize their data and unmount NFS as part of an orderly
 shutdown.
 
-For `osctl ct stop --kill`, or after the normal stop timeout expires, *osctld*
-quiesces the container payload and requests terminal cancellation before asking
-LXC to finish teardown. It also requests cancellation when container init is
-exiting, including when init is blocked closing its own NFS file descriptors.
-This lets teardown proceed without waiting for the NFS server to return.
+When you run `osctl ct stop --kill` or a normal stop times out, *osctld*
+asks the kernel to freeze the container processes and cancel NFS requests.
+Once the kernel confirms cancellation for the entire user namespace tree,
+it also rejects new RPC clients in that tree. *osctld* can then ask LXC to
+stop the container immediately, even if some processes have yet to freeze.
+When only individual namespaces or filesystems can be cancelled, *osctld*
+waits for the freeze to complete and repeats cancellation to catch new clients.
+
+*osctld* also requests cancellation when container init is exiting, including
+when init blocks while closing its own NFS file descriptors. This lets teardown
+proceed without waiting for the NFS server to return.
 
 **Cancellation is not a successful flush.** Pending writes can fail or be lost,
 and a backup interrupted by forced teardown must be checked or retried. Prefer
@@ -143,9 +149,12 @@ Namespaces owned by the host or another container are not selected. Host-created
 NFS mounts passed into a container are outside this ownership guarantee; manage
 their lifecycle on the host.
 
-The operation cannot be undone in the cancelled namespaces. Restart the
-container through *osctl* to obtain fresh namespaces; do not try to revive old
-namespace handles. On older kernels, *osctld* uses the available per-namespace or
+Cancellation is irreversible. If a forced stop fails, check the container
+state and the *osctld* log. A container that kept running may return I/O errors
+even on new NFS mounts. Restart it through *osctl* to obtain fresh namespaces.
+Do not try to revive the old namespace handles.
+
+On older kernels, *osctld* uses the available per-namespace or
 per-filesystem control, while the older kernel's forced-soft policy remains in
 effect. This mechanism does not implement cancellation of CIFS/SMB requests.
 

@@ -113,10 +113,41 @@ RSpec.describe OsCtld::ContainerControl::Commands::Stop do
                         ])
   end
 
+  %i[kill stop].each do |mode|
+    it "stops through LXC after tree cancellation even if the payload cannot freeze (#{mode})" do
+      frontend.exec_result = OsCtld::ContainerControl::Result.new(false, message: 'timeout')
+      runner = described_class::Runner.allocate
+      lxc = instance_double(LXC::Container, stop: true)
+      allow(runner).to receive(:lxc_ct).and_return(lxc)
+      frontend.stop_runner = runner
+      allow(cancellation).to receive(:abort).and_return(:tree)
+      allow(OsCtld::CGroup).to receive(:wait_frozen).and_raise('freeze timeout')
+
+      expect(frontend.execute(mode)).to be(true)
+      expect(OsCtld::CGroup).to have_received(:freeze_tree).with(payload).ordered
+      expect(cancellation).to have_received(:abort).once.ordered
+      expect(OsCtld::CGroup).not_to have_received(:wait_frozen)
+      expect(lxc).to have_received(:stop).once.ordered
+      expect(OsCtld::CGroup).to have_received(:thaw_tree).with(payload).ordered
+      expect(OsCtld::CGroup).to have_received(:rmpath_all).with(payload).ordered
+    end
+  end
+
+  it 'requires a full freeze even after a positive individual cancellation count' do
+    allow(cancellation).to receive(:abort).and_return(1)
+    allow(OsCtld::CGroup).to receive(:wait_frozen).and_raise('freeze timeout')
+
+    expect { frontend.execute(:kill) }.to raise_error(OsCtld::ForcedStopFailed, 'freeze timeout')
+    expect(cancellation).to have_received(:abort).once
+    expect(OsCtld::CGroup).to have_received(:thaw_tree).with(payload)
+    expect(OsCtld::CGroup).not_to have_received(:rmpath_all)
+    expect(frontend.fork_calls).to be_nil
+  end
+
   it 'thaws the container and surfaces a failed cancellation' do
     allow(cancellation).to receive(:abort).and_raise('cancellation failed')
 
-    expect { frontend.execute(:kill) }.to raise_error('cancellation failed')
+    expect { frontend.execute(:kill) }.to raise_error(OsCtld::ForcedStopFailed, 'cancellation failed')
     expect(OsCtld::CGroup).to have_received(:thaw_tree).with(payload)
     expect(frontend.fork_calls).to be_nil
   end
@@ -190,11 +221,22 @@ RSpec.describe OsCtld::ContainerControl::Commands::Stop do
     allow(runner).to receive(:lxc_ct).and_return(lxc)
     frontend.stop_runner = runner
 
-    result = frontend.execute(:kill)
+    allow(cancellation).to receive(:abort).and_return(:tree)
 
-    expect(result.ok?).to be(false)
-    expect(result.message).to eq('unable to kill container')
+    expect { frontend.execute(:kill) }.to raise_error(OsCtld::ForcedStopFailed, 'unable to kill container')
     expect(OsCtld::CGroup).to have_received(:thaw_tree).with(payload)
+    expect(OsCtld::CGroup).not_to have_received(:rmpath_all)
+  end
+
+  it 'still reports a forced stop failure if thawing the payload also fails' do
+    allow(cancellation).to receive(:abort).and_return(:tree)
+    frontend.fork_result = OsCtld::ContainerControl::Result.new(false, message: 'unable to kill container')
+    allow(OsCtld::CGroup).to receive(:thaw_tree).with(payload).and_raise(Errno::EMFILE)
+
+    expect { frontend.execute(:kill) }.to raise_error(OsCtld::ForcedStopFailed) { |error|
+      expect(error.cause).to be_a(Errno::EMFILE)
+      expect(error.cause.cause.message).to eq('unable to kill container')
+    }
     expect(OsCtld::CGroup).not_to have_received(:rmpath_all)
   end
 

@@ -64,6 +64,23 @@ RSpec.describe OsCtld::DistConfig do
     expect(dist).to have_received(:stop).with({})
   end
 
+  it 'reports a failed forced stop instead of proceeding as if the container had stopped' do
+    ctrc = instance_double(run_config_class, distribution: 'alpine', log: nil)
+    dist_class = Class.new do
+      def initialize(_ctrc); end
+
+      def stop(_opts)
+        raise OsCtld::ForcedStopFailed, 'freeze timeout'
+      end
+    end
+    described_class.register(:alpine, dist_class)
+
+    expect { described_class.run(ctrc, :stop, mode: :stop) }
+      .to raise_error(OsCtld::CommandFailed, /Forced stop failed.*NFS/)
+    expect(ctrc).to have_received(:log).with(:warn, 'DistConfig.stop failed: freeze timeout')
+    expect(ctrc).to have_received(:log).with(:warn, /Forced stop failed.*NFS/)
+  end
+
   it 'logs and swallows distribution errors' do
     ctrc = instance_double(run_config_class, distribution: 'alpine', mount: nil, log: nil)
     dist_class = Class.new do
