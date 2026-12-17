@@ -114,6 +114,7 @@ let
     kernelBuild: extra:
     let
       definition = kernelBuild.definition;
+      inherit (kernelBuild.pkgs) stdenv;
     in
     assert
       definition.recipe != "historical-9e13"
@@ -123,6 +124,14 @@ let
       (
         {
           inherit kernelBuild;
+          # The immutable builders read these aliases from stdenv. Supply
+          # them only to generic.nix, using the recipe's own platform.
+          callPackage = kernelBuild.pkgs.newScope {
+            inherit (kernelBuild.pkgs) callPackage;
+            stdenv = stdenv // {
+              inherit (stdenv.hostPlatform) isLinux is64bit;
+            };
+          };
           inherit (kernelBuild) kernelVersion;
           url = "https://github.com/vpsfreecz/linux/archive/${definition.rev}.tar.gz";
           inherit (definition) sha256;
