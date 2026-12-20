@@ -36,6 +36,26 @@ if [ ! -d "$logs_root" ]; then
   exit 0
 fi
 
+# Display the fixture's receipts independently of the summary cap. The
+# directory suffix is the first eight SHA-256 digits of zfs/boot-modes.
+receipt_root=$logs_root
+while [[ $receipt_root != / && $receipt_root == */ ]]; do receipt_root=${receipt_root%/}; done
+receipt_dir="$receipt_root/os-test-zfs__boot-modes-d33d2152"
+receipt_result="$receipt_dir/test-result.txt"
+receipt_log="$receipt_dir/test-runner.log"
+if [[ ! -L "$receipt_root" && ! -L "$receipt_dir" && -d "$receipt_dir" &&
+      ! -L "$receipt_result" && -f "$receipt_result" &&
+      ! -L "$receipt_log" && -f "$receipt_log" ]] &&
+   cmp -s -- "$receipt_result" <(printf 'expected_success\n'); then
+  # Match entire lines as bytes; shell read would discard embedded NULs.
+  LC_ALL=C awk '
+    length($0) <= 512 && /^ZFS boot mode=[A-Za-z0-9 ._+\/=?-]*$/ {
+      printf "%s\n", $0
+      if (++shown == 2) exit
+    }
+  ' 2>/dev/null <"$receipt_log" || true
+fi
+
 summary_size() {
   if [ -e "$summary_file" ]; then
     wc -c <"$summary_file"

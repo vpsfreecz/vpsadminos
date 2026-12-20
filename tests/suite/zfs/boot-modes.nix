@@ -21,6 +21,10 @@ import ../../make-test.nix (
             in
             "${package}\n";
           "zfs-boot-mode-kernel-release".text = "${config.boot.kernelPackage.modDirVersion}\n";
+          "zfs-boot-mode-kernel-source".text = ''
+            ${config.boot.kernelVersion}
+            ${config.boot.kernelBuild.definition.rev}
+          '';
           "zfs-boot-mode-kernel-config".source = config.boot.kernelPackage.configfile;
         };
       };
@@ -51,6 +55,16 @@ import ../../make-test.nix (
             host.start
             host.wait_for_osctl_pool('tank')
             base_release = host.succeeds('cat /etc/zfs-boot-mode-kernel-release')[1].strip
+            kernel_version, linux_revision = host.succeeds('cat /etc/zfs-boot-mode-kernel-source')[1].lines(chomp: true)
+            expect(linux_revision).to match(/\A[0-9a-f]{40}\z/)
+
+            # Use the booted generation, not a possibly switched userspace.
+            evidence = JSON.parse(host.succeeds('cat /run/booted-system/etc/vpsadminos/security-evidence.json')[1])
+            expect(evidence).to be_a(Hash)
+            expect(evidence.fetch('schemaVersion')).to eql(1)
+            expect(evidence.fetch('kernelVersion')).to eq(kernel_version)
+            expect(evidence.fetch('kernelModDirVersion')).to eq(base_release)
+            expect(evidence.fetch('kernelSourceRevision')).to eq(linux_revision)
             kernel_state = assert_stable_kernel_livepatch(host, base_release)
             host.succeeds('test -d /sys/module/zfs/parameters')
             expect(host.succeeds('cat /etc/zfs-boot-mode')[1].strip).to eq(mode.to_s)
@@ -74,6 +88,7 @@ import ../../make-test.nix (
                 test ! -s "$tmp/candidates"
                 grep -Eq '(^|/)zfs\.ko$' "$module_dir/modules.builtin"
                 printf 'Configured kernel contains builtin ZFS; no loadable ZFS module\n'
+                printf '%s\n' builtin
                 exit 0
               fi
               if [ "$mode" = builtin ]; then
@@ -102,8 +117,11 @@ import ../../make-test.nix (
               printf 'Expected module: %s\nmodinfo module: %s\n' "$module" "$selected"
               test "$selected" = "$module"
               printf 'Configured module provider resolution matches selected output\n'
+              printf '%s\n' "$selected"
             SH
-            puts "#{mode} ZFS provenance:\n#{provenance}"
+            diagnostics = provenance.lines
+            provider = diagnostics.pop.chomp
+            puts "#{mode} ZFS provenance:\n#{diagnostics.join}"
 
             host.all_succeed(
               'zfs create tank/boot-mode-source',
@@ -126,6 +144,8 @@ import ../../make-test.nix (
             )
             puts "#{mode} ZFS payload operations and cleanup completed"
             host.stop
+            puts "ZFS boot mode=#{mode} base=#{base_release} effective=#{kernel_state.fetch(:effective_release)} " \
+                 "linux=#{linux_revision} provider=#{provider}"
           end
         end
       end
