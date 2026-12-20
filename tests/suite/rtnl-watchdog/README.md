@@ -11,7 +11,7 @@ The test-only holder is copied unchanged from commit
 `f554243ef9dca03bb9c60ee79e1226f8cb792757`,
 `tests/suite/osctl-rtnl-monitor/{rtnl_fixture.c,Makefile}`. It has independent
 release/status controls and a nine-second acquired-hold safety cap, and is
-installed only by this test definition. There is no production BPF monitor
+also used by the disposable `rtnl-hold` test. The watchdog has no BPF monitor
 code or dependency.
 
 ## Watchdog and metrics

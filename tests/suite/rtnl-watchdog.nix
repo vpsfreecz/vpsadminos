@@ -22,25 +22,7 @@ import ../make-test.nix (
         }:
         let
           kernel = config.boot.kernelPackage;
-          fixture = kernel.stdenv.mkDerivation {
-            pname = "rtnl-watchdog-test-fixture";
-            version = kernel.modDirVersion;
-            src = ./rtnl-watchdog;
-            nativeBuildInputs = kernel.moduleBuildDependencies ++ [ pkgs.gnumake ];
-            hardeningDisable = [ "pic" ];
-            dontStrip = true;
-            buildPhase = ''
-              runHook preBuild
-              make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M="$PWD" modules
-              runHook postBuild
-            '';
-            installPhase = ''
-              runHook preInstall
-              install -Dm444 rtnl_fixture.ko \
-                "$out/lib/modules/${kernel.modDirVersion}/extra/rtnl_fixture.ko"
-              runHook postInstall
-            '';
-          };
+          fixture = import ./rtnl-watchdog/fixture.nix { inherit kernel pkgs; };
           policyRuby = pkgs.osctl-oomd.basicEnv.ruby;
           policyTest = pkgs.writeShellScriptBin "rtnl-watchdog-policy-test" ''
             export GEM_HOME=${pkgs.osctl-oomd.basicEnv}/${policyRuby.gemPath}

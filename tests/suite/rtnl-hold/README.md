@@ -1,0 +1,30 @@
+# RTNL capture test
+
+Run `./test-runner.sh test 'rtnl-hold#*'`. The hybrid and unified guests load the
+watchdog test module against the stable kernel. Run the scripts only in
+these guests. They create synthetic cgroups, move tasks and hold global RTNL.
+
+The container case checks a real BusyBox container in each hierarchy.
+The ownership case checks the four acquisition paths, failed attempts, a
+blocked caller, migration during a hold, incomplete windows and reattachment.
+The load case uses one process per simulated container, two root depths
+and two processes repeatedly reading `/proc/self/stat` on a four-CPU guest.
+Each read exercises an unrelated kernel mutex. `read_cpu_ns` measures mean
+CPU time per read including the Python loop and syscall overhead. Both
+workers confirm a warmup read before request scheduling and run for
+3.5 seconds from their own start. Both readers must do work and overlap
+the request interval. During capture, each reader's full measurement must
+fall inside the collector's window. Each simulated container sends the watchdog's
+non-dump RTM_GETLINK request. Each request must yield one observed hold
+in its own container during capture. The unpaced case sends 160 requests
+per caller as fast as possible.
+
+Compare the two pairs in each profile in off, on, on, off order.
+`cpu_us` is mean caller CPU time around send and receive, including timing
+and sample collection. `p50_us` and `p99_us` are wall times for the request.
+`collector_cpu_ms` covers the whole capture process including setup and
+reporting. `setup_ms` is wall time until the collector announces attachment.
+`elapsed_s` runs from the scheduled start through the last response.
+A `rate` of zero selects the unpaced burst. The measurements include VM
+scheduling noise and exclude most other host work. They do not predict
+an individual production node's overhead.

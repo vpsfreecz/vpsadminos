@@ -23,6 +23,8 @@ self: super: {
 
   prometheus-ebpf-exporter = super.callPackage ../packages/prometheus-ebpf-exporter { };
 
+  rtnl-hold = super.callPackage ../packages/rtnl-hold { };
+
   rtnl-watchdog = super.callPackage ../packages/rtnl-watchdog { };
 
   lxc =

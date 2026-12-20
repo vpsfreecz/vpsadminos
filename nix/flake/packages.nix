@@ -109,6 +109,7 @@
         template = templates.stable;
         template-impermanence = templates.impermanence-stable;
         ctptywrapper = pkgsWithOverlays.ctptywrapper;
+        rtnl-hold = pkgsWithOverlays.rtnl-hold;
         test-runner = import (root + "/test-runner/nix/package.nix") {
           pkgs = pkgsWithOverlays;
         };

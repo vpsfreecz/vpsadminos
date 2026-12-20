@@ -224,6 +224,7 @@ let
           "osctl/nfs-cancellation"
           "osctl/pool/export-cleanup"
           "osctl-exportfs/mount"
+          "rtnl-hold"
           "rtnl-watchdog"
           "osctld/resilience"
           "osctld/restart"

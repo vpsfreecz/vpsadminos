@@ -240,3 +240,84 @@ exits. A crash or stalled writer can leave stale output; consumers must enforce
 freshness. Do not delete the lifetime lock or force a second probe during
 recovery. Disabling the service changes no persistent schema or container
 lifecycle, and oomd consumer policy remains separately controlled.
+
+## Find which containers hold RTNL
+
+When the watchdog reports slow requests, use the separate `rtnl-hold` tool
+on the host. A container with many blocked tasks may simply be waiting for
+another task to release RTNL.
+
+Build the tool with `nix build .#rtnl-hold` or include `pkgs.rtnl-hold` in
+`environment.systemPackages`. Run it as root in the host cgroup namespace.
+For a ten-second capture, run the following command from the build directory.
+
+```sh
+./result/bin/rtnl-hold 10
+```
+
+Choose a window of 1 to 300 seconds. The command attaches eBPF probes for
+that window, detaches them and prints one JSON object. Interrupting the
+command releases its probes and discards the sample. Installing the tool
+starts no service and leaves the watchdog and oomd settings unchanged.
+
+Check `active` first. If a task still held RTNL at the end of the window,
+this object gives its host PID and TID, owner and observed age in nanoseconds.
+The task may have released RTNL by the time you read the report.
+A hold that began before capture is invisible, even if it lasted the entire
+window. Repeat the capture if the watchdog still reports delays.
+
+Each row in `completed` gives the number of completed holds (`count`), their
+combined duration (`total_ns`) and the longest hold (`max_ns`). The totals
+exclude the open hold. Times use the host's monotonic clock.
+
+Check `rounding_ns` before comparing containers. vpsAdminOS rounds BPF
+timestamps down for tasks in container user namespaces, by default to
+5 ms. A brief hold can therefore measure zero or a full 5 ms if it crosses
+a clock tick. `zero_count` counts holds that measured zero. Rounding also
+affects the age of an open hold and events near the capture boundary.
+
+For long stalls, compare `min_total_ns` with the window length
+(`end_ns - start_ns`). This conservative estimate subtracts one clock
+tick from every observed hold, down to a minimum of zero, even for host
+tasks. It can miss a series of short holds. Use `count` to identify
+frequent acquisitions and avoid ranking short holds by `total_ns` alone.
+The command reads `kernel.sysctl_unprivileged_bpf_time_adjust_nsec`
+without changing it. It rejects the sample if the setting differs at
+the end of capture.
+
+- `container` identifies the pool, container ID and base cgroup ID at acquisition.
+  The tool takes one inventory of the standard osctl hierarchy before capture.
+  It stops at each `ct.*` root and includes its descendants in the same row.
+  `roots` gives the inventory size. The limit is 1024 roots across 16 distinct
+  cgroup depths.
+- `host` covers tasks outside the osctl hierarchy, including kernel workers
+  that may be acting on behalf of a container.
+- `unmapped` covers tasks under osctl without a matching root in the inventory,
+  including containers created during capture.
+
+Treat the report as incomplete if `unmatched` or `overwritten` is nonzero.
+They count releases without a matching acquisition and acquisitions that
+replaced a recorded holder. A release just after capture starts can account
+for an unmatched event.
+
+The tool requires a vpsAdminOS x86-64 kernel with the clock setting above,
+BTF, tracing support and access to the
+`rtnl_mutex` symbol in `/proc/kallsyms`. It reads the cgroup v2 hierarchy
+on both [unified and hybrid hosts](cgroups.md). Pure cgroup v1 hosts lack
+this hierarchy. The command fails if it cannot attach all four probes or
+detects a pending update when it reads the result.
+
+The kernel can inline the RTNL wrappers in netlink handlers. To include
+these calls, the probes match the global mutex address at successful return
+from `mutex_lock`, `mutex_lock_killable` or `mutex_trylock` and at entry to
+`mutex_unlock`. This approximates the time between acquisition and release.
+Paths that bypass these functions can escape observation.
+
+Keep captures short. While attached, the probes also run a pointer check
+on unrelated calls to these mutex functions across the host. Matching calls
+do additional work under RTNL that depends on the number of distinct
+container depths. There is no process scan. Elapsed time includes preemption
+and waits inside the critical section.
+Check for host scheduling delays and secondary stalls before drawing
+conclusions about a container. A long hold alone is insufficient grounds
+to freeze or restart it.
