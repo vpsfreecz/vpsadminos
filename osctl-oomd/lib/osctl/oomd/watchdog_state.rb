@@ -22,9 +22,10 @@ module OsCtl::Oomd
       @bound = false
     end
 
-    attr_reader :diagnostic, :details, :observation
+    attr_reader :diagnostic, :details, :observation, :validated_frame
 
     def episode(now_ns:)
+      @validated_frame = nil
       if @last_read_ns && now_ns - @last_read_ns > @max_age_ns
         invalidate
       end
@@ -67,6 +68,7 @@ module OsCtl::Oomd
         return nil
       end
 
+      @validated_frame = frame
       coverage = run.fetch('coverage_started_ns')
       @details = { frame_age_seconds: (now_ns - observed) / 1e9, cutoff_ns: run['cutoff_ns'],
                    coverage_started_ns: coverage, probe: frame['probe_sequence'],

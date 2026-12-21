@@ -2,8 +2,9 @@
 
 `osctl-oomd` restarts or stops containers that meet configured memory, CPU and
 load conditions when the host shows distress. The normal trigger is host load;
-an optional RTNL watchdog can activate the same checks earlier and temporarily
-lower the restart threshold.
+an optional RTNL watchdog can activate the same checks earlier.
+[Automatic RTNL hold captures](../docs/os/oomd.md#capture-rtnl-holds-automatically)
+can run independently for diagnostics without activating the restart policy.
 
 On vpsAdminOS, enable the daemon with:
 

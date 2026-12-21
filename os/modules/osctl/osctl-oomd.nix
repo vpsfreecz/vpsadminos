@@ -21,9 +21,11 @@ let
   settingsFormat = pkgs.formats.json { };
 
   raw = cfg.settings;
+  diagnostics = raw.rtnl_diagnostics;
+  useWatchdog = raw.rtnl_watchdog.enable || diagnostics.enable;
   # Null option defaults preserve whether legacy interval/seconds were explicit.
   # The CLI is the single legacy conversion boundary and emits its warning.
-  effective = lib.filterAttrs (
+  filtered = lib.filterAttrs (
     name: value:
     !(builtins.elem name [
       "interval"
@@ -32,6 +34,13 @@ let
     ])
     || value != null
   ) raw;
+  effective =
+    filtered
+    // lib.optionalAttrs diagnostics.enable {
+      rtnl_diagnostics = diagnostics // {
+        program = lib.getExe pkgs.rtnl-hold;
+      };
+    };
   configurationJson = settingsFormat.generate "osctl-oomd-config.json" effective;
 in
 {
@@ -72,6 +81,34 @@ in
               type = types.ints.positive;
               default = 30;
               description = "Expiry of restart evidence without usable target observations.";
+            };
+            rtnl_diagnostics = {
+              enable = mkEnableOption "automatic diagnostic RTNL hold captures, independent of the restart policy";
+              consecutive_slow_probes = mkOption {
+                type = types.ints.between 1 1000;
+                default = 3;
+                description = "Successive watchdog responses above the latency cutoff before capture.";
+              };
+              pending_seconds = mkOption {
+                type = types.ints.between 1 3600;
+                default = 5;
+                description = "Continuously observed age of an acknowledged pending request before capture.";
+              };
+              capture_seconds = mkOption {
+                type = types.ints.between 1 300;
+                default = 30;
+                description = "Duration of an automatic RTNL hold capture.";
+              };
+              max_holders = mkOption {
+                type = types.nullOr (types.ints.between 1 1024);
+                default = null;
+                description = "Maximum containers to log per capture, or null for all containers with completed holds.";
+              };
+              cooldown_seconds = mkOption {
+                type = types.ints.between 1 86400;
+                default = 300;
+                description = "Minimum seconds between automatic capture attempts, including failed attempts.";
+              };
             };
             rtnl_watchdog = {
               enable = mkEnableOption "RTNL watchdog activation of the existing OOM policy";
@@ -143,13 +180,17 @@ in
       }
       {
         assertion =
-          !raw.rtnl_watchdog.enable
+          !useWatchdog
           || (
             config.services.rtnl-watchdog.settings.latencyThresholdMs == raw.rtnl_watchdog.latency_threshold_ms
             && config.services.rtnl-watchdog.settings.intervalMs <= 1000
             && config.services.rtnl-watchdog.settings.tickMs <= 250
           );
-        message = "oomd RTNL control requires matching cutoff and producer interval<=1000ms/tick<=250ms";
+        message = "oomd RTNL monitoring requires matching cutoff and producer interval<=1000ms/tick<=250ms";
+      }
+      {
+        assertion = diagnostics.cooldown_seconds > diagnostics.capture_seconds + 5;
+        message = "oomd RTNL diagnostic cooldown must exceed capture plus five seconds";
       }
     ];
     warnings =
@@ -158,8 +199,8 @@ in
       ++ lib.optional (
         !raw.rtnl_watchdog.enable && raw.rtnl_watchdog ? restart_hits
       ) "Disabled legacy RTNL restart_hits is obsolete.";
-    services.rtnl-watchdog.enable = mkIf raw.rtnl_watchdog.enable true;
-    services.rtnl-watchdog.settings.latencyThresholdMs = mkIf raw.rtnl_watchdog.enable (
+    services.rtnl-watchdog.enable = mkIf useWatchdog true;
+    services.rtnl-watchdog.settings.latencyThresholdMs = mkIf useWatchdog (
       lib.mkDefault raw.rtnl_watchdog.latency_threshold_ms
     );
 

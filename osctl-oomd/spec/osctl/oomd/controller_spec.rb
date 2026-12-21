@@ -92,6 +92,45 @@ RSpec.describe OsCtl::Oomd::Controller do
 
   def score = controller.export.find { |ct| ct.id == 'a' }
 
+  describe 'automatic hold diagnostics' do
+    def trace(policy, mode)
+      permits.clear
+      active = policy == :rtnl
+      observed = { 'state' => 'healthy', 'observed_monotonic_ns' => ns(99), 'epoch' => 'observer',
+                   'latency_run' => { 'slow_count' => 3, 'last_probe' => 3, 'last_completed_ns' => ns(99) } }
+      allow(watchdog).to receive_messages(episode: ['observed', 1], validated_frame: observed)
+      config = { 'enable' => mode != :off, 'program' => '/test/rtnl-hold' }
+      run = described_class.new(interval:, cpu_percent: 90, memory_percent: 95, load_multiplier: 2,
+                                load_top: 2, restart_after_seconds: 90, stop_after_seconds: 600,
+                                load_enable: policy == :load, rtnl_watchdog: { 'enable' => active },
+                                rtnl_diagnostics: config, watchdog:, workers:, host_load:)
+      run.child_started
+      run.tick(now_ns: ns(99)) # no Top sample yet
+      scores = 7.times.map do |i|
+        t = 100 + (15 * i)
+        run.observe(frame(i + 1, t, loadavg: [300]), now_ns: ns(t))
+        run.export.map { |ct| [ct.restart_qualified_seconds, ct.stop_qualified_seconds] }
+      end
+      run.stop
+      [scores, permits.map { |permit| permit.slice(:action, :pool, :id, :run, :sequence) }]
+    end
+
+    %i[disabled load rtnl].each do |policy|
+      it "leaves scores and permits unchanged with #{policy} policy and successful or failed captures" do
+        baseline = trace(policy, :off)
+        expect(baseline.last.size).to eq(policy == :disabled ? 0 : 1)
+        helper = instance_double(OsCtl::Oomd::RtnlCapture)
+        allow(helper).to receive(:stopping=)
+        allow(OsCtl::Oomd::RtnlCapture).to receive(:new).and_return(helper)
+        allow(helper).to receive(:run).and_yield.and_return({ result: 'empty' })
+        expect(trace(policy, :success)).to eq(baseline)
+        allow(helper).to receive(:run).and_raise(Errno::ENOENT)
+        expect(trace(policy, :failure)).to eq(baseline)
+        expect(helper).to have_received(:run).twice
+      end
+    end
+  end
+
   context 'with real persistent host history' do
     def initial_loads = [1.0, 1.0, 1.0]
     def history_file = (@history_file ||= File.join(Dir.mktmpdir('oomd-partial-history-'), 'host-load.yml'))

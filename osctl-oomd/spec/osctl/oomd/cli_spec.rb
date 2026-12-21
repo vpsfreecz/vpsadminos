@@ -130,6 +130,7 @@ RSpec.describe OsCtl::Oomd::Cli do
         export_file: '/run/metrics/osctl-oomd.prom',
         dry_run: true,
         verbose: true,
+        rtnl_diagnostics: OsCtl::Oomd::RtnlDiagnostics::DEFAULTS,
         rtnl_watchdog: OsCtl::Oomd::Controller::DEFAULTS
       )
     end

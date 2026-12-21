@@ -27,7 +27,8 @@ module OsCtl::Oomd
         export_file: options['export_file'],
         dry_run: options['dry_run'],
         verbose: options['verbose'],
-        rtnl_watchdog: options['rtnl_watchdog']
+        rtnl_watchdog: options['rtnl_watchdog'],
+        rtnl_diagnostics: options['rtnl_diagnostics']
       )
     end
 
@@ -135,6 +136,7 @@ module OsCtl::Oomd
       options['restart_after_seconds'] ||= 90
       options['stop_after_seconds'] ||= 600
       options['rtnl_watchdog'] = Controller.settings(options['rtnl_watchdog'])
+      options['rtnl_diagnostics'] = RtnlDiagnostics.settings(options['rtnl_diagnostics'])
 
       %w[restart stop].each do |kind|
         old = "#{kind}_hits"

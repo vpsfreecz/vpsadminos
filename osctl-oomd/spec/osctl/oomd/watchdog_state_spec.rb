@@ -42,6 +42,24 @@ RSpec.describe OsCtl::Oomd::WatchdogState do
     end
   end
 
+  it 'exposes only fresh bound observations to diagnostics even with the policy gate closed' do
+    frame['state'] = 'pending'
+    frame['started_monotonic_ns'] = 1_900_000_000
+    read
+    expect(reader.validated_frame).to be_nil
+    expect(next_frame).to be_nil
+    expect(reader.validated_frame).to eq(frame)
+    frame['epoch'] = 'other'
+    next_frame
+    expect(reader.validated_frame).to be_nil
+    next_frame
+    read(5_000_000_000)
+    expect(reader.validated_frame).to be_nil
+    frame['latency_run']['valid'] = false
+    2.times { next_frame }
+    expect(reader.validated_frame).to be_nil
+  end
+
   it 'requires two ordered fresh frames per observer epoch including first-probe startup distress' do
     expect(read).to be_nil
     expect(next_frame).to be_a(Array)

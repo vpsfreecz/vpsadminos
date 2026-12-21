@@ -12,6 +12,7 @@ module OsCtl::Oomd
     SAMPLE_RECORDS = 256
     SAMPLE_BYTES = 1024 * 1024
     CONTROL_RECORDS = 8
+    DIAGNOSTIC_RECORDS = 1025 # One result plus at most one page per cgroup root.
 
     class Oversize < StandardError; end
 
@@ -24,6 +25,7 @@ module OsCtl::Oomd
       @changed = ConditionVariable.new
       @queue = []
       @records = @bytes = @sequence = @failures = 0
+      @diagnostics = @diagnostic_drops = 0
       @stopping = false
       @control = reserve(CONTROL_RECORDS, CONTROL_RECORDS * LINE_BYTES)
     end
@@ -95,6 +97,34 @@ module OsCtl::Oomd
       true
     end
 
+    def diagnostic(type, fields)
+      diagnostic_batch([fields.merge(type:)])
+    end
+
+    # Reserve two independent slots for a start and a complete result.
+    # Admit every page together so a full queue cannot truncate a capture.
+    def diagnostic_batch(records)
+      @mutex.synchronize do
+        return false if @stopping
+
+        if @diagnostics < 2 && records.size.between?(1, DIAGNOSTIC_RECORDS)
+          lines = records.each_with_index.map do |record, i|
+            JSON.generate(record.merge(evidence_schema: 1, process_epoch: @epoch,
+                                       event_sequence: @sequence + i + 1, diagnostic_drops: @diagnostic_drops)) << "\n"
+          end
+          if lines.all? { |line| line.bytesize <= LINE_BYTES }
+            @diagnostics += 1
+            @sequence += lines.size
+            lines.each_with_index { |line, i| @queue << [line, 0, :diagnostic, i == lines.size - 1] }
+            @changed.broadcast
+            return true
+          end
+        end
+        @diagnostic_drops += 1
+        false
+      end
+    end
+
     def control(type, fields = {})
       @mutex.synchronize do
         # A pause is admitted with a margin for resume, shutdown and loss. No
@@ -158,8 +188,11 @@ module OsCtl::Oomd
             if head[1] == head[0].bytesize
               @mutex.synchronize do
                 @queue.shift
-                @bytes -= head[0].bytesize
-                if head[2]
+                @bytes -= head[0].bytesize unless head[2] == :diagnostic
+                case head[2]
+                when :diagnostic
+                  @diagnostics -= 1 if head[3]
+                when true
                   @control[0] += 1
                   @control[1] += LINE_BYTES
                   @bytes += LINE_BYTES

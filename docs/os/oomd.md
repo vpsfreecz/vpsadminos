@@ -39,6 +39,105 @@ The CLI provides `--interval`, `--load-enable true|false`, `--load-multiplier`,
 `--restart-after-seconds`, `--stop-after-seconds` and
 `--restart-unknown-expiry-seconds`.
 
+## Capture RTNL holds automatically
+
+Enable diagnostics to have oomd run [rtnl-hold](rtnl-watchdog.md#find-which-containers-hold-rtnl)
+when local watchdog probes slow down. The following configuration keeps RTNL
+activation of the restart policy disabled. The existing host-load policy
+continues to operate.
+
+```nix
+{
+  osctl.oomd = {
+    enable = true;
+    settings = {
+      rtnl_watchdog.enable = false;
+      rtnl_diagnostics.enable = true;
+    };
+  };
+}
+```
+
+The module enables the watchdog service and supplies the absolute path to
+the collector. Outside the module, set `rtnl_diagnostics.program` to the
+absolute path of the matching `rtnl-hold` binary in the oomd config file.
+
+Oomd checks the local watchdog independently of Top, even during a stalled
+container sweep. It starts a capture when either condition holds.
+
+- Three consecutive valid responses each took **more than one second**.
+  The cutoff is shared with `rtnl_watchdog.latency_threshold_ms`. A faster
+  response or one exactly at the cutoff clears the streak.
+- One probe has remained pending for **at least five seconds** since its
+  acknowledged start or the beginning of continuous coverage, whichever
+  came later. A dispatch without a start acknowledgement does not qualify.
+
+These defaults apply under `osctl.oomd.settings.rtnl_diagnostics`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enable` | `false` | Run automatic captures |
+| `consecutive_slow_probes` | `3` | Number of successive slow completions |
+| `pending_seconds` | `5` | Minimum observed pending age |
+| `capture_seconds` | `30` | Capture length, from 1 to 300 seconds |
+| `max_holders` | `null` | Log all containers with completed holds, or set a limit from 1 to 1024 per capture |
+| `cooldown_seconds` | `300` | Minimum interval between attempts, including failures |
+
+Oomd uses the same freshness, epoch and coverage checks as the watchdog gate.
+It skips triggers while a capture runs and during cooldown. It never queues
+them or repeats a capture for the same pending probe. New qualifying probes
+can trigger another capture after cooldown. The cooldown must exceed the
+capture duration by more than five seconds. The boot-local lock at
+`/run/osctl-oomd-rtnl-hold.lock` preserves the last attempt across oomd
+restarts. Leave this file in place, even if an old child appears stuck.
+
+The worker allows five extra seconds for startup and reporting, then sends
+TERM and, if necessary, KILL to the collector. A kernel wait can delay exit.
+The inherited lock prevents another automatic capture while that child
+still holds it. To disable automatic capture, turn off `rtnl_diagnostics.enable`
+and restart oomd. No capture result affects scores, action workers or
+container notifications.
+
+### Read the capture log
+
+In `/var/log/osctl-oomd/current`, match `rtnl_capture_started` and
+`rtnl_capture_result` by `capture_id`. Oomd emits the start record once the
+collector confirms attachment. Both records identify the trigger, watchdog
+epoch and probe number. Check `active` for a hold still open at the end.
+The result reports host and unmapped work separately.
+
+The `holders` array lists containers by decreasing conservative hold time
+(`min_total_ns`), with the higher acquisition count first on ties. Each
+row identifies the pool, container and base cgroup. To log only the top
+ten, set `osctl.oomd.settings.rtnl_diagnostics.max_holders = 10;`.
+The limit applies only to completed container holds. `omitted` counts
+containers excluded by the limit.
+
+Only results with a `holders` array include `page`, `pages` and
+`holder_count`. The result itself is page 1. If `pages` exceeds one, collect the
+`rtnl_capture_holders` records with the same `capture_id` and append their
+`holders` arrays in `page` order. Check that every page is present once and
+the combined row count matches `holder_count`. A missing page leaves a
+gap even when `result` says `observed`. Check `rounding_ns` and `zero_count`
+before interpreting brief holds. The clock can round several short holds
+to zero. See [how the collector maps containers](rtnl-watchdog.md#find-which-containers-hold-rtnl)
+for the effect of starts and restarts during a capture.
+
+A capture that starts while a probe is blocked cannot see an earlier
+acquisition. Its release can appear as `unmatched`. A later holder may
+have had nothing to do with the original delay. A long hold can also
+include time spent waiting for other kernel work.
+
+Check `result` for `observed`, `empty`, `incomplete` (pairing errors) or
+`failed`. A failure before attachment has no start record. Lock contention,
+cooldown after restart or shutdown can also produce a result of `busy`,
+`suppressed` or `shutdown` without a start record. The logger has two
+extra slots for diagnostics. A start uses one slot and all pages of a
+result share one slot. Oomd queues the entire result together. If the
+queue is full or a line exceeds 3072 bytes, it drops the batch and
+reports the cumulative `diagnostic_drops` count on the next diagnostic record.
+Missing records cannot establish that the node was healthy.
+
 ## Enable the RTNL watchdog gate
 
 The watchdog is a separate service. It can export Prometheus metrics without
@@ -354,7 +453,7 @@ ineligible VPSes cannot support evaluating different CPU/memory/rank thresholds.
 
 ### Backpressure and action results
 
-The stdout queue holds at most 512 records and 2 MiB of payload, including
+The policy portion of the stdout queue holds at most 512 records and 2 MiB of payload, including
 staged, writer-owned and reserved records. A sample batch is limited to 256
 records and 1 MiB. Oomd reserves capacity before committing its scores or
 admitting actions. An oversized batch pauses processing instead of trimming

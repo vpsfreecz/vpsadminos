@@ -1,5 +1,6 @@
 require 'libosctl'
 require 'osctl/oomd/watchdog_state'
+require 'osctl/oomd/rtnl_diagnostics'
 require 'osctl/oomd/action_workers'
 
 module OsCtl::Oomd
@@ -58,7 +59,7 @@ module OsCtl::Oomd
     end
 
     def initialize(interval:, cpu_percent:, memory_percent:, load_multiplier:, load_top:, restart_after_seconds:, stop_after_seconds:,
-                   rtnl_watchdog:, load_enable: true, restart_unknown_expiry_seconds: 30, dry_run: false, host_load: nil, watchdog: nil, workers: nil, executor: nil, evidence: nil, verbose: false)
+                   rtnl_watchdog:, rtnl_diagnostics: nil, load_enable: true, restart_unknown_expiry_seconds: 30, dry_run: false, host_load: nil, watchdog: nil, workers: nil, executor: nil, evidence: nil, verbose: false)
       @settings = self.class.settings(rtnl_watchdog)
       @interval_ns = (interval * 1_000_000_000).to_i
       @sample_max_age_ns = (@settings.fetch('observation_max_age_seconds') * 1_000_000_000).to_i
@@ -90,6 +91,7 @@ module OsCtl::Oomd
                                                 sustain_seconds: @settings.fetch('sustain_seconds'), pending_seconds: @settings.fetch('pending_seconds'))
       @workers = workers || ActionWorkers.new(size: @settings.fetch('action_workers'), dry_run:, executor:)
       @evidence = evidence || @workers.evidence
+      @diagnostics = RtnlDiagnostics.build(rtnl_diagnostics, @evidence)
       @expiry_tickets = {}
       @paused = false
       @gap = nil
@@ -112,6 +114,7 @@ module OsCtl::Oomd
     def stop
       @stopping = true
       @evidence.control('controller_stopping', monotonic_ns: monotonic_ns, message: 'Stopping admissions; draining accepted evidence and actions')
+      @diagnostics&.stop
       @workers.stop { |permit, result| complete_action(permit, result) }
     end
 
@@ -126,6 +129,7 @@ module OsCtl::Oomd
     # Called independently of the sampler, including while commands are blocked.
     def tick(now_ns: monotonic_ns)
       @observed_episode = @watchdog.episode(now_ns:)
+      @diagnostics&.observe(@watchdog.validated_frame)
       next_episode = @settings['enable'] ? @observed_episode : nil
       if @last_gate_status != [next_episode, @settings['enable'] ? @watchdog.diagnostic : nil]
         @last_gate_status = [next_episode, @settings['enable'] ? @watchdog.diagnostic : nil]

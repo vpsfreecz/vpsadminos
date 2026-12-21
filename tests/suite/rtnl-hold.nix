@@ -23,6 +23,17 @@ import ../make-test.nix (
             boot.kernelVersion = lib.mkForce stableKernelVersion;
             boot.enableUnifiedCgroupHierarchy = lib.mkForce unified;
             boot.extraModulePackages = [ (import ./rtnl-watchdog/fixture.nix { inherit kernel pkgs; }) ];
+            osctl.oomd = {
+              enable = true;
+              settings = {
+                load_enable = false;
+                rtnl_diagnostics = {
+                  enable = true;
+                  # Leave time to attach before the fixture releases at nine seconds.
+                  pending_seconds = 2;
+                };
+              };
+            };
             boot.qemu = {
               memory = 4096;
               cpus = 4;
@@ -57,6 +68,7 @@ import ../make-test.nix (
             machine.wait_until_online
             expect(machine.succeeds('cat /run/osctl/cgroup.version')[1].strip).to eq('${version}')
             assert_stable_kernel_livepatch(machine, machine.succeeds('cat /etc/rtnl-hold-kernel-release')[1].strip)
+            machine.succeeds('sv stop osctl-oomd')
             machine.succeeds('modprobe rtnl_fixture')
           end
 
@@ -76,6 +88,12 @@ import ../make-test.nix (
             _, output = machine.succeeds('python3 /etc/rtnl-hold-test/load.py', timeout: 180)
             puts output
             expect(JSON.parse(output).length).to eq(20)
+          end
+
+          it 'captures later holders automatically without activating either policy gate' do
+            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/diagnostics.py', timeout: 140)
+            puts output
+            expect(JSON.parse(output).fetch('summary').fetch('result')).to eq('incomplete')
           end
 
           after(:context) do

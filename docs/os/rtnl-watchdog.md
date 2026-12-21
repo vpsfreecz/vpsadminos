@@ -243,8 +243,8 @@ lifecycle, and oomd consumer policy remains separately controlled.
 
 ## Find which containers hold RTNL
 
-When the watchdog reports slow requests, use the separate `rtnl-hold` tool
-on the host. A container with many blocked tasks may simply be waiting for
+Run the separate `rtnl-hold` tool on the host or configure
+[automatic capture in oomd](oomd.md#capture-rtnl-holds-automatically). A container with many blocked tasks may simply be waiting for
 another task to release RTNL.
 
 Build the tool with `nix build .#rtnl-hold` or include `pkgs.rtnl-hold` in
@@ -294,6 +294,13 @@ the end of capture.
   that may be acting on behalf of a container.
 - `unmapped` covers tasks under osctl without a matching root in the inventory,
   including containers created during capture.
+
+The inventory stays fixed for the capture. A stopped container keeps
+its recorded totals. If a restart recreates its base cgroup, the new
+root has a different ID. Its holds count as `unmapped` until the next
+capture, even when the pool and container name stay the same. If the
+base cgroup survives, holds from both runs share a row. Moving a task
+while it holds RTNL leaves that hold with the owner at acquisition.
 
 Treat the report as incomplete if `unmatched` or `overwritten` is nonzero.
 They count releases without a matching acquisition and acquisitions that

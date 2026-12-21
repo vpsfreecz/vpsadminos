@@ -28,3 +28,11 @@ reporting. `setup_ms` is wall time until the collector announces attachment.
 A `rate` of zero selects the unpaced burst. The measurements include VM
 scheduling noise and exclude most other host work. They do not predict
 an individual production node's overhead.
+
+The automatic capture example starts the installed oomd service with both
+action gates disabled. Only the diagnostic pending threshold is shortened
+to two seconds so the watchdog can trigger capture within the fixture's
+nine-second safety limit. The first release is unmatched. A second owner
+and twelve waiters exercise attribution under two busy readers in the
+default 30-second window. Check the structured result, continued sampling
+and absence of action records in the service log.

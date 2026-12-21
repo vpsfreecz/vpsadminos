@@ -8,6 +8,31 @@ RSpec.describe OsCtl::Oomd::Evidence do
     Timeout.timeout(2) { Thread.pass until block.call }
   end
 
+  it 'limits diagnostic evidence independently of controller reservations' do
+    output = +''
+    evidence = described_class.new(writer: lambda { |line|
+      output << line
+      line.bytesize
+    })
+    expect(evidence.diagnostic('started', {})).to be(true)
+    pages = [{ type: 'result' }, { type: 'holders' }, { type: 'holders' }]
+    expect(evidence.diagnostic_batch(pages)).to be(true)
+    expect(evidence.diagnostic('full', {})).to be(false)
+    ticket = evidence.reserve(504)
+    expect(ticket).not_to be_nil
+    evidence.release(ticket)
+    evidence.start
+    wait_for { evidence.status[:evidence_pending_records] == 0 }
+    expect(evidence.diagnostic_batch(pages + [{ type: 'oversize', message: 'x' * 3100 }])).to be(false)
+    expect(evidence.diagnostic('later', {})).to be(true)
+    evidence.stop
+    rows = output.lines.map { |line| JSON.parse(line) }
+    expect(rows.map { |r| r['type'] }).to eq(%w[started result holders holders later])
+    expect(rows.map { |r| r['event_sequence'] }).to eq([1, 2, 3, 4, 5])
+    expect(rows.last['diagnostic_drops']).to eq(2)
+    expect(evidence.status[:evidence_records]).to eq(8)
+  end
+
   it 'retains partial writes, EINTR, EAGAIN and errors in exact stream order' do
     output = +''
     attempts = 0
