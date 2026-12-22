@@ -41,6 +41,7 @@ nav:
         - 'Linux 6.12.48': 'os/livepatches/6.12.48.md'
         - 'Linux 6.12.113': 'os/livepatches/6.12.113.md'
         - 'Linux 6.12.120': 'os/livepatches/6.12.120.md'
+        - 'Linux 6.12.122': 'os/livepatches/6.12.122.md'
     - Deployment: 'os/deployment.md'
     - Runlevels: 'os/runlevels.md'
     - 'Kernel parameters': 'os/kernel-parameters.md'
