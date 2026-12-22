@@ -1445,10 +1445,10 @@ member = {'identity' => {'moduleName' => 'lp_selected'}, 'release' => '6.12.48.1
 ).each do |command, operation|
   raise 'direct mutation return changed' unless context.mutation_succeeds(member, operation, command) == [0, command]
 end
-raise 'mutation argv/60s changed' unless calls == [
-  ['insmod /exact/module.ko', 60],
-  ["sh -c 'echo 0 > /sys/kernel/livepatch/lp_selected/enabled'", 60],
-  ['rmmod lp_selected', 60],
+raise 'unexpected mutation command or timeout' unless calls == [
+  ['insmod /exact/module.ko', 180],
+  ["sh -c 'echo 0 > /sys/kernel/livepatch/lp_selected/enabled'", 180],
+  ['rmmod lp_selected', 180],
 ]
 puts 'generic actual mutation direct-call preservation matrix passed'
 
@@ -1488,7 +1488,7 @@ RUBY
     return [0, ''] if command.start_with?('test ')
 
     @ready.pop.join unless @mutation_observations.nil?
-    @now += timeout == 180 ? 75 : 45
+    @now += 75
     raise primary unless primary.nil?
 
     [0, 'primary result']
@@ -1547,12 +1547,10 @@ intel = '6.12.48.1--set-vendor-busy-transition--intel'
       VpsadminosFailureLogs.consumer = instance
       instance.load_set
       insertion = instance.calls.find { |call| call[1] == 'insmod /exact/module.ko' }
-      allowance = row == intel ? 180 : 60
-      raise 'exact insertion allowance changed' unless insertion[2] == allowance
+      raise 'unexpected insertion timeout' unless insertion[2] == 180
       convergence = instance.calls.find { |call| call.first == :convergence }
-      duration = allowance == 180 ? 75 : 45
       raise 'convergence did not start separately after insertion' unless
-        convergence[2..] == [180, (observed ? 30 : 0) + duration]
+        convergence[2..] == [180, (observed ? 30 : 0) + 75]
       raise 'observer count changed' unless instance.snapshots.length == (observed ? 1 : 0)
       if observed
         options = instance.snapshots.fetch(0)
@@ -1561,13 +1559,13 @@ intel = '6.12.48.1--set-vendor-busy-transition--intel'
       end
       instance.reverse_set
       reverse = instance.calls.select { |call| call.first == :command && call[1].match?(/^(sh -c|rmmod)/) }
-      raise 'reverse default allowance changed' unless reverse.length == 2 && reverse.all? { |call| call[2] == 60 }
+      raise 'unexpected reverse timeout' unless reverse.length == 2 && reverse.all? { |call| call[2] == 180 }
       raise 'duplicate mutation observer' unless instance.snapshots.length == (observed ? 3 : 0)
     end
   end
 end
 
-# A secondary snapshot failure cannot replace a primary180s insertion timeout.
+# A secondary snapshot failure cannot replace the insertion timeout.
 [false, true].each do |observed|
   klass = ActualMutationConsumer
   klass::ROW.replace('rowId' => intel)
@@ -1585,7 +1583,7 @@ end
   raise 'convergence followed failed insertion' if instance.calls.any? { |call| call.first == :convergence }
   raise 'primary timeout allowance changed' unless instance.calls.first[2] == 180
 end
-puts 'generic actual exact-row insertion180/separate convergence180/reverse60 matrix passed'
+puts 'generic mutation and separate convergence timeout matrix passed'
 
 puts 'generic primary exception and strict cleanup busy/aged matrix passed'
 puts 'generic aged-transition helper and consumer matrix passed'

@@ -62,7 +62,7 @@ class PredicateMachine
   end
 
   def succeeds(command, timeout: nil)
-    raise 'unexpected succeeds timeout' unless [60, nil].include?(timeout)
+    raise 'unexpected succeeds timeout' unless [180, nil].include?(timeout)
 
     if command.include?('echo 0 >')
       raise 'disable write did not target the exact patch' unless command.include?(patch_path.to_s)

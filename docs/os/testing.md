@@ -379,6 +379,17 @@ The stable entry points are `tools/livepatch/discover.sh`,
 commands, required AMD and Intel/KVM profiles, every-fix oracle coverage and
 whole-stack forward/reverse qualification.
 
+In `kernel/livepatch-set`, each normal insertion, disable and removal
+command has a 180-second timeout. The kernel can wait for a transition
+inside the command. Once the command succeeds, the test allows a separate
+180 seconds for the expected state to appear.
+
+In the busy and aged profiles, a command still pending after 30 seconds
+prompts the observer to try to collect a diagnostic snapshot. The observer
+records missed or skipped attempts. The validator checks each line of the
+decoded snapshot for kernel faults. A snapshot alone says nothing about
+whether the command succeeded.
+
 ## Stable-kernel NFS cancellation CI
 
 The `osctl/nfs-cancellation` test is part of the ordinary `ci` selector. It

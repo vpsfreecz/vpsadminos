@@ -321,10 +321,7 @@ else
                 expected_member = @set.fetch('members').fetch(index)
                 identity = member.fetch('identity')
                 baseline = workload_snapshot unless progress_log.nil?
-                mutation_succeeds(
-                  member, 'insmod', "insmod #{shell(identity.fetch('module'))}",
-                  timeout: ROW.fetch('rowId') == '6.12.48.1--set-vendor-busy-transition--intel' ? 180 : 60,
-                )
+                mutation_succeeds(member, 'insmod', "insmod #{shell(identity.fetch('module'))}")
                 wait_enabled(identity.fetch('moduleName'))
                 machine.succeeds("test \"$(uname -r)\" = #{shell(member.fetch('release'))}")
                 observations << {
@@ -359,7 +356,9 @@ else
               condition.wait(mutex, seconds)
             end
 
-            def mutation_succeeds(member, operation, command, timeout: 60)
+            def mutation_succeeds(member, operation, command)
+              # The syscall can wait for a transition before the separate state check starts.
+              timeout = 180
               return machine.succeeds(command, timeout: timeout) if @mutation_observations.nil?
 
               started = monotonic_seconds

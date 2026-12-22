@@ -395,7 +395,7 @@ RSpec.describe VpsadminosFailureLogs do
         condition.wait(mutex)
       }
       thread = Thread.current
-      allow(machine).to receive(:succeeds).with('insmod exact', timeout: 60) do
+      allow(machine).to receive(:succeeds).with('insmod exact', timeout: 180) do
         ready.pop
         expect(Thread.current).to equal(thread)
         [0, 'primary result']
@@ -421,7 +421,7 @@ RSpec.describe VpsadminosFailureLogs do
         expect(options[:python]).to eq('${pkgs.python3}/bin/python3')
         { status: 0, output: 'snapshot' }
       end
-      allow(machine).to receive(:succeeds).with('exact mutation', timeout: 60) do
+      allow(machine).to receive(:succeeds).with('exact mutation', timeout: 180) do
         ready.pop.join
         [0, 'primary']
       end
@@ -462,7 +462,7 @@ RSpec.describe VpsadminosFailureLogs do
         ready << true
         raise 'secondary diagnostic timeout'
       }
-      allow(machine).to receive(:succeeds).with('exact insmod', timeout: 60) {
+      allow(machine).to receive(:succeeds).with('exact insmod', timeout: 180) {
         ready.pop
         raise primary
       }
@@ -484,7 +484,7 @@ RSpec.describe VpsadminosFailureLogs do
         ready << Thread.current
       }
       allow(described_class).to receive(:livepatch_snapshot).and_raise(OsVm::UnrecoverableTimeoutError, 'diagnostic channel lost')
-      allow(machine).to receive(:succeeds).with('exact mutation', timeout: 60) {
+      allow(machine).to receive(:succeeds).with('exact mutation', timeout: 180) {
         ready.pop.join
         [0, 'primary']
       }
@@ -541,7 +541,7 @@ RSpec.describe VpsadminosFailureLogs do
           ready << true
           { status: 0, output: 'NMI skipped or partial' }
         end
-        allow(machine).to receive(:succeeds).with('exact mutation', timeout: 60) {
+        allow(machine).to receive(:succeeds).with('exact mutation', timeout: 180) {
           ready.pop
           [0, 'primary']
         }
