@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  CONFCTL_FLAKE: github:vpsfreecz/confctl/404450cc62dbdf13a6ab99de7e9d7f4ba15332ad#confctl
+  CONFCTL_FLAKE: github:vpsfreecz/confctl/3684ea7746b3d5c930d6c2fad25336230b88be56#confctl
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
