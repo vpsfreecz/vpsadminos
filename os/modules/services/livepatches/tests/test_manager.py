@@ -1421,14 +1421,25 @@ class StackManagerTest(unittest.TestCase):
         self.assert_prefix(1)
 
     def test_later_configured_and_unknown_row_io_failures_keep_partial_json(self):
+        def partial_status(directory):
+            # Python 3.14 returns False from is_file() on permission errors.
+            # Exercise the row-level exception separately from missing fields.
+            manager = cli.Manager(cli.load_config(MANAGER_CONFIG))
+            boolean = manager.boolean
+
+            def read_state(path):
+                if path == directory / "enabled":
+                    raise PermissionError(f"cannot read {path}")
+                return boolean(path)
+
+            output = io.StringIO()
+            with mock.patch.object(manager, "boolean", read_state), \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(1, manager.run(["status", "--json"]))
+            return json.loads(output.getvalue())
+
         self.load_all()
-        failed = self.patch_dir(2)
-        failed.chmod(0)
-        try:
-            result = self.run_manager("status", "--json", expected=1)
-        finally:
-            failed.chmod(0o700)
-        data = json.loads(result.stdout)
+        data = partial_status(self.patch_dir(2))
         self.assertFalse(data["complete"])
         self.assertIsNone(data["expectedRelease"])
         self.assertEqual([1, 3], [row["ordinal"] for row in data["modules"]])
@@ -1437,12 +1448,7 @@ class StackManagerTest(unittest.TestCase):
         unknown.mkdir()
         for field in ("enabled", "transition", "replace"):
             (unknown / field).write_text("0\n")
-        unknown.chmod(0)
-        try:
-            result = self.run_manager("status", "--json", expected=1)
-        finally:
-            unknown.chmod(0o700)
-        data = json.loads(result.stdout)
+        data = partial_status(unknown)
         self.assertFalse(data["complete"])
         self.assertIsNone(data["expectedRelease"])
         self.assertEqual([1, 2, 3], [row["ordinal"] for row in data["modules"]])
