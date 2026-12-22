@@ -30,51 +30,52 @@ let
       catalog = builtins.filter (unit: unit.batch.kernelVersion == binding.kernelVersion) (
         import ../../../os/livepatches/batches { inherit lib; }
       );
-      normalized = livepatchLib.normalizeCatalog {
-        inherit catalog builder;
-        target = configured.kernelTarget;
-      };
-      batch = (builtins.head normalized).batch;
-      actual = config.system.build.livePatchModules.${batch.release};
-      descriptor = (builtins.head catalog).batch;
-      predecessor = { inherit (batch) release payloadRevision; };
-      nextDescriptor = descriptor // {
-        release = "6.12.120.2";
-        lineage = descriptor.lineage // {
-          predecessorBatch = predecessor;
-          functions = map (
-            function: function // { predecessorOwner = predecessor; }
-          ) descriptor.build.expected.functions;
+      normalize =
+        catalog:
+        livepatchLib.normalizeCatalog {
+          inherit catalog builder;
+          target = configured.kernelTarget;
         };
+      prefix = normalize (builtins.filter (unit: unit.batch.release == "6.12.120.1") catalog);
+      normalized = normalize catalog;
+      prefixUnchanged = lib.take 1 normalized == prefix;
+      batches = map (entry: entry.batch) normalized;
+      releases = map (batch: batch.release) batches;
+      root = (builtins.head prefix).batch;
+      predecessor = {
+        inherit (root)
+          inputDigest
+          moduleName
+          payloadRevision
+          release
+          releaseOrdinal
+          ;
       };
-      extended = livepatchLib.normalizeBatches {
-        inherit builder;
-        target = configured.kernelTarget;
-        descriptors = [
-          descriptor
-          nextDescriptor
-        ];
-      };
-      successor = builtins.elemAt extended 1;
+      successor = lib.last batches;
+      actual = config.system.build.livePatchModules;
       manager = auditJSON config.system.build.livePatchManagerConfig.text;
     in
-    assert builtins.length normalized == 1 && batch.releaseOrdinal == 1;
-    assert batch == actual.batch;
-    assert (builtins.head extended) == actual.batch;
-    assert manager.batches != [ ] && builtins.length manager.batches == 1;
-    assert map (variant: variant.name) (builtins.head manager.batches).variants == [ batch.moduleName ];
-    assert (builtins.head normalized).compatibility == [ ];
-    assert successor.lineage.predecessorBatch.moduleName == batch.moduleName;
-    assert successor.lineage.predecessorBatch.inputDigest == batch.inputDigest;
-    assert successor.lineage.predecessorBatch.release == batch.release;
-    assert successor.lineage.predecessorBatch.payloadRevision == batch.payloadRevision;
-    assert successor.lineage.ancestors == [ successor.lineage.predecessorBatch ];
+    assert
+      releases == [
+        "6.12.120.1"
+        "6.12.120.2"
+      ];
+    assert prefixUnchanged && root.releaseOrdinal == 1;
+    assert successor.lineage.predecessorBatch == predecessor;
+    assert successor.lineage.ancestors == [ predecessor ];
+    assert builtins.attrNames actual == releases;
+    assert lib.all (batch: actual.${batch.release}.batch == batch) batches;
+    assert lib.all (entry: entry.compatibility == [ ]) normalized;
+    assert map (batch: batch.release) manager.batches == releases;
+    assert
+      map (batch: map (variant: variant.name) batch.variants) manager.batches
+      == map (batch: [ batch.moduleName ]) batches;
     (inspect config)
     // {
       successor = {
-        prefixUnchanged = true;
+        inherit prefixUnchanged;
         predecessor = successor.lineage.predecessorBatch;
-        ancestorCount = 1;
+        ancestorCount = builtins.length successor.lineage.ancestors;
       };
     };
 in

@@ -1,0 +1,43 @@
+From 22b531a15b21fb6631fecb059e1684163570d626 Mon Sep 17 00:00:00 2001
+From: Pavel Snajdr <snajpa@snajpa.net>
+Date: Tue, 22 Dec 2026 13:31:23 +0100
+Subject: [PATCH] [vpsAdminOS] sysinfo: use container load averages on 6.12
+
+On 6.12, sysinfo() always reports host load averages even when
+/proc/loadavg reports tracked container averages for the same caller.
+Tools using the syscall should read the caller's existing load domain
+rather than host load when that domain is tracked.
+
+Use the stable scheduler helper for current and fall back to global
+loads only when it reports no tracked domain. Keep a handled sample
+even if it is zero, and retain the unrounded sysinfo units and shift.
+Native and compat sysinfo() share this path; the other fields and proc
+accounting are unchanged.
+
+Backport only the do_sysinfo() selection hunk from the vpsAdminOS
+6.18 load-average change, commit 5ec7e8840282ff8a8f910a0fc17b721bd43cea24
+("[vpsAdminOS] proc: virtualize container load averages v30").
+Use 6.12's top-child lookup instead of importing the 6.18 owner,
+scheduler or namespace changes.
+
+Signed-off-by: Pavel Snajdr <snajpa@snajpa.net>
+Signed-off-by: Jakub Skokan <jakub.skokan@havefun.cz>
+---
+ kernel/sys.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 4209b7a6bdfee3e4878701bb8e431bd663346b54..cacfb722be3f821c9082523b288be963796c2a92 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2839,7 +2839,9 @@ static int do_sysinfo(struct sysinfo *info)
+ 	timens_add_boottime(&tp);
+ 	info->uptime = tp.tv_sec + (tp.tv_nsec ? 1 : 0);
+ 
+-	get_avenrun(info->loads, 0, SI_LOAD_SHIFT - FSHIFT);
++	if (!get_avenrun_fake(current, info->loads, 0,
++			      SI_LOAD_SHIFT - FSHIFT))
++		get_avenrun(info->loads, 0, SI_LOAD_SHIFT - FSHIFT);
+ 
+ 	info->procs = nr_threads;
+ 

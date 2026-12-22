@@ -104,13 +104,26 @@ semantic_dir=$(dirname -- "$semantic_log")
 source "$(dirname -- "${BASH_SOURCE[0]}")/../../../../../../../tools/livepatch/qualification-context.sh"
 qualification=$(livepatch_context "$plan" "$capture" "$row_id")
 row=$(jq -cer '.row' <<<"$qualification")
+set_id=$(jq -er '.setId' <<<"$row")
+
+case "$set_id" in
+  6.12.120.1) expected_releases='["6.12.120.1"]' ;;
+  6.12.120.2) expected_releases='["6.12.120.1","6.12.120.2"]' ;;
+  *) fail "unsupported affinity fixture set: $set_id" ;;
+esac
 
 jq -e \
   --arg fixId "$expected_fix_id" \
-  --arg oracleId "$expected_oracle_id" '
+  --arg oracleId "$expected_oracle_id" \
+  --arg rowId "$row_id" --arg setId "$set_id" \
+  --argjson releases "$expected_releases" '
   .planSet as $set
-  | $set.kernelVersion == "6.12.120"
-  and ($set.members | length) == 1
+  | .row.rowId == $rowId
+  and $set.kernelVersion == "6.12.120"
+  and $set.id == $setId
+  and .capturedSet.id == $setId
+  and ($set.members | map(.release)) == $releases
+  and (.capturedSet.members | map(.release)) == $releases
   and $set.members[0].release == "6.12.120.1"
   and $set.id == $set.tipRelease
   and $set.tipRelease == $set.members[-1].release
@@ -225,7 +238,7 @@ jq -e \
 
 jq -n \
   --arg rowId "$row_id" \
-  --arg setId "$(jq -er '.setId' <<<"$row")" \
+  --arg setId "$set_id" \
   --arg profileId "$(jq -er '.profileId' <<<"$row")" \
   --arg markerSha256 "$(sha256sum "$marker_tmp" | cut -d' ' -f1)" \
   --arg oracleId "$expected_oracle_id" \
@@ -250,14 +263,17 @@ jq -n \
     }
   }' > "$result_tmp"
 
-jq -e --arg rowId "$row_id" --arg oracleId "$expected_oracle_id" '
+jq -e --arg rowId "$row_id" --arg oracleId "$expected_oracle_id" \
+  --arg setId "$set_id" --argjson releases "$expected_releases" '
   .schemaVersion == 1
   and .rowId == $rowId
+  and .setId == $setId
   and .runnerStatus == 0
   and .accepted == true
   and .validator.id == $oracleId
   and .validator.status == "accepted"
-  and (.validator.members | type == "array" and length == 1)
+  and .validator.members == $releases
+  and .validator.tipRelease == $setId
   and .validator.tipRelease == .validator.members[-1]
   and (.validator.markerSha256 | test("^[0-9a-f]{64}$"))
   and (.validator.operations | type == "number" and floor == . and . > 0)

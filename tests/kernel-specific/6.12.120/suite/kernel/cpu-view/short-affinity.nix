@@ -12,7 +12,15 @@ import ../../../../../make-template.nix (
         };
         kernelBuildRevision = 1;
         kernel = availableKernels.kernels.${kernelVersion}.builds.${toString kernelBuildRevision};
-        releases = map (ordinal: "${kernelVersion}.${toString ordinal}") (lib.range 1 1);
+        releasesBySet = {
+          "6.12.120.1" = [ "6.12.120.1" ];
+          "6.12.120.2" = [
+            "6.12.120.1"
+            "6.12.120.2"
+          ];
+        };
+        requestedSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
+        expectedReleases = releasesBySet.${requestedSetId} or null;
 
         probes = import ../../../../../suite/kernel/vpsadminos/sched-getaffinity-probes.nix {
           inherit pkgs;
@@ -71,19 +79,23 @@ import ../../../../../make-template.nix (
             @patched = admission_status == 0
             if @patched
               admission = JSON.parse(machine.succeeds("cat #{admission_path}")[1])
-              expected_releases = ${builtins.toJSON releases}
+              expected_releases = ${
+                if expectedReleases == null then "nil" else builtins.toJSON expectedReleases
+              }
+              raise 'captured regression has no supported requested release' unless expected_releases
+              expected_tip = expected_releases.last
               expect(admission.fetch('schemaVersion')).to eq(1)
               expect(admission.fetch('kernelVersion')).to eq('${kernelVersion}')
-              expect(admission.fetch('setId')).to eq('${kernelVersion}.1')
-              expect(admission.fetch('tipRelease')).to eq('${kernelVersion}.1')
-              expect(admission.fetch('plan').fetch('id')).to eq('${kernelVersion}.1')
+              expect(admission.fetch('setId')).to eq(expected_tip)
+              expect(admission.fetch('tipRelease')).to eq(expected_tip)
+              expect(admission.fetch('plan').fetch('id')).to eq(expected_tip)
               expect(admission.fetch('plan').fetch('members').map { |m| m.fetch('release') }).to eq(expected_releases)
-              expect(admission.fetch('captured').fetch('id')).to eq('${kernelVersion}.1')
+              expect(admission.fetch('captured').fetch('id')).to eq(expected_tip)
               expect(admission.fetch('captured').fetch('members').map { |m| m.fetch('release') }).to eq(expected_releases)
               # The existing gate verifies exact captured module bytes and the full
               # enabled, converged, additive inventory before test-shell readiness.
               machine.succeeds('test -f /run/livepatch-regression/verified')
-              expect(machine.succeeds('uname -r')[1].strip).to eq('${kernelVersion}.1')
+              expect(machine.succeeds('uname -r')[1].strip).to eq(expected_tip)
             else
               expect(machine.succeeds('uname -r')[1].strip).to eq('${kernelVersion}')
               machine.succeeds('test -z "$(find /sys/kernel/livepatch -mindepth 1 -maxdepth 1 -type d -print)"')

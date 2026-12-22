@@ -199,10 +199,20 @@ let
     require 'json'
     require 'shellwords'
 
-    def validate_affinity_capture_relation(plan_set, captured_set)
+    def validate_affinity_capture_relation(row, plan_set, captured_set)
+      set_id = row.fetch('setId')
+      expected_releases = {
+        '6.12.120.1' => ['6.12.120.1'],
+        '6.12.120.2' => ['6.12.120.1', '6.12.120.2'],
+      }.fetch(set_id) { raise "unsupported affinity fixture set #{set_id}" }
       planned_members = plan_set.fetch('members')
       captured_members = captured_set.fetch('members')
-      raise 'planned set must contain only release 6.12.120.1' unless planned_members.length == 1
+      raise 'planned set ID does not match selected row' unless plan_set.fetch('id') == set_id
+      raise 'captured set ID does not match selected row' unless captured_set.fetch('id') == set_id
+      planned_releases = planned_members.map { |member| member.fetch('release') }
+      unless planned_releases == expected_releases
+        raise "planned releases for #{set_id}: expected #{expected_releases.inspect}, got #{planned_releases.inspect}"
+      end
       raise 'capture member count does not match plan' unless captured_members.length == planned_members.length
       raise 'planned set does not start at 6.12.120.1' unless planned_members.first.fetch('release') == '6.12.120.1'
       raise 'planned set ID does not match its tip' unless plan_set.fetch('id') == planned_members.last.fetch('release')
@@ -229,7 +239,7 @@ let
     raise 'qualification row does not match helper' unless ROW == @qualification.fetch('row')
     plan_set = @qualification.fetch('planSet')
     captured_set = @qualification.fetch('capturedSet')
-    validate_affinity_capture_relation(plan_set, captured_set)
+    validate_affinity_capture_relation(ROW, plan_set, captured_set)
     planned_members = plan_set.fetch('members')
     captured_members = captured_set.fetch('members')
     expect(captured_members.map { |member| member.fetch('release') }).to eq(
