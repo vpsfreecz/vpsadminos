@@ -16,11 +16,11 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32.1.1
 
       - name: Setup git
         run: |
@@ -29,7 +29,7 @@ jobs:
 
       - name: Update gem dependencies
         run: |
-          nix develop .#vpsadminos --command bash -lc 'make gems'
+          nix develop .#gem-update --command make gems
 
           git add os/packages/*/Gemfile os/packages/*/Gemfile.lock os/packages/*/gemset.nix
           git diff --cached --quiet && exit 0

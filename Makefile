@@ -135,7 +135,7 @@ ruby-version:
 	  echo "Switching to Ruby $$DOT_VER_PATCH"; \
 	\
 	sed -ri "s/ruby_[0-9]+_[0-9]+/ruby_$${UNDERSCORE_VER}/g" \
-		os/overlays/ruby.nix shell.nix; \
+		os/overlays/ruby.nix nix/flake/dev-shells.nix; \
 	\
 	sed -ri "s/(ruby-version:[[:space:]]*)'?[0-9]+\.[0-9]+'?/\\1'$$DOT_VER'/" \
 		.github/workflows/rubocop.yml; \

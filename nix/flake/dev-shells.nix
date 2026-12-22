@@ -148,6 +148,18 @@
       vpsadminos = vpsadminosShell;
       rspec = mkVpsadminosShell [ ];
 
+      # Keep the repository's bundix revision without rebuilding its Nix
+      # dependency with the host OS overlays on GitHub runners.
+      gem-update = pkgsBase.mkShell {
+        packages = with pkgsBase; [
+          (pkgsBase.extend (import ../../os/overlays/ruby.nix)).bundix
+          git
+          gnumake
+          nixfmt
+          ruby_3_4
+        ];
+      };
+
       ctptywrapper = pkgsBase.mkShell {
         name = "ctptywrapper";
         packages = with pkgsBase; [
