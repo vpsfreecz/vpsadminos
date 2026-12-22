@@ -215,6 +215,7 @@ jq '
   | .sets[0].id = "6.12.113.5" | .sets[0].tipRelease = "6.12.113.5"
   | .rows |= map(.setId = "6.12.113.5")
   | ($original.sets[0] | .id = "6.12.48.1" | .tipRelease = .id | .kernelVersion = "6.12.48"
+      | .targetRequirements.kernelVersion = .kernelVersion
       | .members[0].release = .id | .members[0].kernelVersion = .kernelVersion) as $other
   | .sets = [$other] + .sets
   | .rows = ($original.rows | map(.rowId = ("other-" + .rowId) | .setId = $other.id)) + .rows
@@ -287,6 +288,7 @@ context_plan_refuse duplicate-set '.sets += [.sets[1]]'
 context_plan_refuse missing-set '.sets = [.sets[0]]'
 context_plan_refuse wrong-row-set '(.rows[] | select(.rowId == "generic-lifecycle-amd") | .setId) = "missing-set"'
 context_plan_refuse wrong-target '.sets[0].members[0].kernelVersion = "wrong-target"'
+context_plan_refuse wrong-requirements '.sets[0].targetRequirements.kernelVersion = .sets[1].kernelVersion'
 context_plan_refuse wrong-release '.releases[0].release = "wrong-release"'
 context_plan_refuse wrong-matrix '.matrix.include[0].profileId = "wrong-profile"'
 context_plan_refuse wrong-platform '.rows[0].platform.runnerClass = "wrong-runner"'
