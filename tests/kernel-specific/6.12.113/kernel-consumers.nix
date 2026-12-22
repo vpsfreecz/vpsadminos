@@ -30,23 +30,27 @@ let
       catalog = builtins.filter (unit: unit.batch.kernelVersion == binding.kernelVersion) (
         import ../../../os/livepatches/batches { inherit lib; }
       );
-      normalized = livepatchLib.normalizeCatalog {
-        inherit catalog;
-        builder = {
-          kpatchBuild = toString kpatch;
-          kpatchRevision = kpatch.src.rev;
+      prefixReleases = map (ordinal: "6.12.113.${toString ordinal}") (lib.range 1 7);
+      prefixCatalog = builtins.filter (unit: builtins.elem unit.batch.release prefixReleases) catalog;
+      normalize =
+        catalog:
+        livepatchLib.normalizeCatalog {
+          inherit catalog;
+          builder = {
+            kpatchBuild = toString kpatch;
+            kpatchRevision = kpatch.src.rev;
+          };
+          target = configured.kernelTarget;
         };
-        target = configured.kernelTarget;
-      };
+      prefix = normalize prefixCatalog;
+      normalized = normalize catalog;
+      releases = map (entry: entry.batch.release) normalized;
+      actual = config.system.build.livePatchModules;
       published = import ../../../os/livepatches/batches/6.12.113/1/compatibility.nix;
       managerConfig = auditJSON config.system.build.livePatchManagerConfig.text;
       monitor = auditJSON config.environment.etc."vpsadminos/livepatch-monitor.json".text;
-      # Test-only next descriptor; the product catalogue remains seven releases.
-      tip = lib.last normalized;
-      prefix = map (entry: entry.batch) normalized;
-      descriptors = map (unit: unit.batch) catalog;
-      tipReference = {
-        inherit (tip.batch)
+      reference = batch: {
+        inherit (batch)
           inputDigest
           moduleName
           payloadRevision
@@ -54,31 +58,9 @@ let
           releaseOrdinal
           ;
       };
-      nextDescriptor = (lib.last descriptors) // {
-        release = "6.12.113.8";
-        lineage = (lib.last descriptors).lineage // {
-          predecessorBatch = {
-            release = tip.batch.release;
-            payloadRevision = tip.batch.payloadRevision;
-          };
-          functions = map (f: {
-            inherit (f) object symbol sympos;
-            predecessorOwner = {
-              release = tip.batch.release;
-              payloadRevision = tip.batch.payloadRevision;
-            };
-          }) tip.batch.build.expected.functions;
-        };
-      };
-      nextBatches = livepatchLib.normalizeBatches {
-        target = configured.kernelTarget;
-        builder = {
-          kpatchBuild = toString kpatch;
-          kpatchRevision = kpatch.src.rev;
-        };
-        descriptors = descriptors ++ [ nextDescriptor ];
-      };
-      next = lib.last nextBatches;
+      next = (lib.last normalized).batch;
+      ancestors = map (entry: reference entry.batch) prefix;
+      prefixUnchanged = lib.take (builtins.length prefixReleases) normalized == prefix;
       changedBuilderBatch = builtins.head (
         livepatchLib.normalizeBatches {
           target = configured.kernelTarget;
@@ -86,38 +68,34 @@ let
             kpatchBuild = "${kpatch}-different-builder";
             kpatchRevision = kpatch.src.rev;
           };
-          inherit descriptors;
+          descriptors = map (unit: unit.batch) prefixCatalog;
         }
       );
     in
+    assert releases == prefixReleases ++ [ "6.12.113.8" ];
+    assert prefixUnchanged;
+    assert next.lineage.predecessorBatch == lib.last ancestors;
+    assert next.lineage.ancestors == ancestors;
+    assert builtins.attrNames actual == releases;
+    assert lib.all (entry: actual.${entry.batch.release}.batch == entry.batch) normalized;
+    assert map (entry: entry.release) managerConfig.batches == releases;
+    assert
+      map (entry: map (variant: variant.name) entry.variants) managerConfig.batches == map (
+        entry: [ entry.batch.moduleName ] ++ map (variant: variant.artifact.moduleName) entry.compatibility
+      ) normalized;
     assert
       binding.definition.recipe != "retained-113"
       || !config.boot.zfsBuiltin
-      || (
-        builtins.length nextBatches == 8
-        && lib.take 7 nextBatches == prefix
-        && next.lineage.predecessorBatch == tipReference
-        && next.lineage.ancestors == tip.batch.lineage.ancestors ++ [ (tipReference) ]
-        && refused (
-          livepatchLib.normalizeCompatibility {
-            batch = changedBuilderBatch;
-            declaration = published;
-          }
-        )
+      || refused (
+        livepatchLib.normalizeCompatibility {
+          batch = changedBuilderBatch;
+          declaration = published;
+        }
       );
     assert
       if config.boot.zfsBuiltin then
         lib.all (entry: entry.canonical.targetId == configured.kernelTarget.id) published.variants
-        &&
-          map (entry: builtins.length entry.variants) managerConfig.batches == [
-            2
-            1
-            1
-            1
-            1
-            1
-            1
-          ]
+        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 7 1
         && builtins.elem (builtins.head published.variants).artifact.moduleName (
           map (variant: variant.name) (builtins.head managerConfig.batches).variants
         )
@@ -135,7 +113,7 @@ let
       successor =
         if config.boot.zfsBuiltin then
           {
-            prefixUnchanged = lib.take 7 nextBatches == prefix;
+            inherit prefixUnchanged;
             predecessor = next.lineage.predecessorBatch;
             ancestorCount = builtins.length next.lineage.ancestors;
           }
