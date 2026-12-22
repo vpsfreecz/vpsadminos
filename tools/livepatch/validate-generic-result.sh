@@ -158,8 +158,32 @@ semantic_noise="$fatal_noise|WARNING:"
 if grep -E "$runner_noise" "$runner_log" >/dev/null; then
   fail "runner log contains fatal kernel noise"
 fi
-if grep -E "$semantic_noise" "$semantic_log" >/dev/null; then
+
+marker_tmp=
+result_tmp=
+noise_tmp=
+cleanup() {
+  rm -f -- "$noise_tmp" "$marker_tmp" "$result_tmp"
+}
+trap cleanup EXIT HUP INT TERM
+marker_tmp=$(mktemp "$state_dir/.generic-marker.XXXXXX")
+result_tmp=$(mktemp "$state_dir/.generic-result.XXXXXX")
+noise_tmp=$(mktemp "$state_dir/.generic-noise.XXXXXX")
+chmod 0600 "$marker_tmp" "$result_tmp" "$noise_tmp"
+
+# The observer serializes many guest lines into one JSON record. Matching
+# that record directly pairs the livepatch heading with e.g. error.cpu.
+# Scan the decoded strings line by line, keeping the original log for receipts.
+jq -Rr --arg prefix 'Generic livepatch mutation diagnostic: ' '
+  if startswith($prefix) then
+    ltrimstr($prefix) | fromjson
+    | if type == "object" then .. | strings else error("expected diagnostic object") end
+  else . end
+' "$semantic_log" >"$noise_tmp" || fail "invalid livepatch mutation diagnostic"
+if grep -aE "$semantic_noise" "$noise_tmp" >/dev/null; then
   fail "semantic log contains fatal kernel noise"
+else
+  [[ $? == 1 ]] || fail "cannot scan semantic log"
 fi
 
 marker_prefix='VPSADMINOS_LIVEPATCH_GENERIC_RESULT '
@@ -168,13 +192,6 @@ mapfile -t marker_lines < <(grep -F "$marker_prefix" "$semantic_log" || true)
 [[ ${marker_lines[0]} == "$marker_prefix"* ]] || fail "generic result marker is malformed"
 marker_json=${marker_lines[0]#"$marker_prefix"}
 
-marker_tmp=$(mktemp "$state_dir/.generic-marker.XXXXXX")
-result_tmp=$(mktemp "$state_dir/.generic-result.XXXXXX")
-cleanup() {
-  rm -f -- "$marker_tmp" "$result_tmp"
-}
-trap cleanup EXIT HUP INT TERM
-chmod 0600 "$marker_tmp" "$result_tmp"
 printf '%s\n' "$marker_json" >"$marker_tmp"
 
 jq -e --argjson row "$row" --argjson set "$plan_set" '
@@ -335,5 +352,3 @@ jq -e --arg rowId "$row_id" '
 ' "$result_tmp" >/dev/null
 
 mv -T -- "$result_tmp" "$output"
-trap - EXIT HUP INT TERM
-rm -f -- "$marker_tmp"

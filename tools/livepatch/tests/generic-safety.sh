@@ -1767,7 +1767,12 @@ expect_accept() {
   local summary=${4-$summary_positive}
   local plan=${5-$work/plan.json}
   local runner_extra=${6-}
-  run_validator "$label" "$row_id" "$marker" 0 "$summary" "$runner_extra" 1 1 '' "$plan"
+  local semantic_extra=${7-}
+  run_validator "$label" "$row_id" "$marker" 0 "$summary" "$runner_extra" 1 1 "$semantic_extra" "$plan"
+  local tmp
+  for tmp in "$work/case-$label"/.generic-*; do
+    [[ ! -e "$tmp" ]] || { echo "unexpected validator file: $tmp" >&2; exit 1; }
+  done
   jq -e --arg rowId "$row_id" '
     .schemaVersion == 1
     and .rowId == $rowId
@@ -1813,6 +1818,13 @@ expect_accept scheduler-warning generic-lifecycle-amd "$work/lifecycle.json" \
 expect_accept application-warning generic-lifecycle-amd "$work/lifecycle.json" \
   "$summary_positive" "$work/plan.json" \
   'WARNING: application cache is cold'
+diagnostic='Generic livepatch mutation diagnostic: '
+expect_accept slow-mutation generic-busy-amd "$work/busy.json" \
+  "$summary_positive" "$work/plan.json" '' \
+  "$diagnostic"'{"operation":"insmod","snapshot":{"output":"/sys/kernel/livepatch/lp/transition: 1\nerror.cpu: missing/raced\nwatchdog\nunrelated timeout\nmodule verification failed"}}'
+expect_accept snapshot-error generic-aged-amd "$work/aged.json" \
+  "$summary_positive" "$work/plan.json" '' \
+  "$diagnostic"'{"operation":"disable","error":"diagnostic channel unavailable"}'
 expect_aged_plan_refuse aged-release-with-development-plan \
   "$work/plan.json" "$work/aged-release.json"
 expect_aged_plan_refuse aged-development-with-release-plan \
@@ -1869,6 +1881,14 @@ expect_refuse runner-kernel-warning-at generic-lifecycle-amd "$work/lifecycle.js
   "$summary_positive" 'relay prefix: WARNING: at synthetic.c:2 synthetic_function+0x1/0x2'
 expect_refuse semantic-kernel-warning generic-lifecycle-amd "$work/lifecycle.json" 0 \
   "$summary_positive" '' 1 1 'WARNING: synthetic guest warning'
+expect_refuse snapshot-livepatch-error generic-busy-amd "$work/busy.json" 0 \
+  "$summary_positive" '' 1 1 "$diagnostic"'{"snapshot":{"output":"before\nlivepatch: patching failed\nafter"}}'
+expect_refuse snapshot-warning generic-busy-amd "$work/busy.json" 0 \
+  "$summary_positive" '' 1 1 "$diagnostic"'{"snapshot":{"output":"WARNING: synthetic guest warning"}}'
+expect_refuse snapshot-malformed generic-busy-amd "$work/busy.json" 0 \
+  "$summary_positive" '' 1 1 "$diagnostic"'{"snapshot":'
+expect_refuse snapshot-non-object generic-busy-amd "$work/busy.json" 0 \
+  "$summary_positive" '' 1 1 "$diagnostic"'null'
 expect_refuse runner-rss-failure generic-lifecycle-amd "$work/lifecycle.json" 0 \
   "$summary_positive" 'BUG: Bad rss-counter state mm:0000000000000001 type:MM_FILEPAGES val:11'
 expect_refuse semantic-rss-failure generic-lifecycle-amd "$work/lifecycle.json" 0 \
