@@ -91,10 +91,17 @@ capture duration by more than five seconds. The boot-local lock at
 `/run/osctl-oomd-rtnl-hold.lock` preserves the last attempt across oomd
 restarts. Leave this file in place, even if an old child appears stuck.
 
-The worker allows five extra seconds for startup and reporting, then sends
-TERM and, if necessary, KILL to the collector. A kernel wait can delay exit.
+The worker allows 30 seconds for startup. Once the collector confirms
+attachment, it has the configured capture duration plus 30 seconds to
+send its report. The extra time lets a busy host finish reporting without
+extending the measurement. Oomd queues the validated report immediately
+and allows another 30 seconds for cleanup.
+
+On timeout, the worker queues the timeout record before sending TERM
+and, if necessary, KILL to the collector. A kernel wait can delay exit.
 The inherited lock prevents another automatic capture while that child
-still holds it. To disable automatic capture, turn off `rtnl_diagnostics.enable`
+still holds it.
+To disable automatic capture, turn off `rtnl_diagnostics.enable`
 and restart oomd. No capture result affects scores, action workers or
 container notifications.
 
@@ -104,7 +111,12 @@ In `/var/log/osctl-oomd/current`, match `rtnl_capture_started` and
 `rtnl_capture_result` by `capture_id`. Oomd emits the start record once the
 collector confirms attachment. Both records identify the trigger, watchdog
 epoch and probe number. Check `active` for a hold still open at the end.
-The result reports host and unmapped work separately.
+The result reports host and unmapped work separately. A `capture startup
+timeout` means the worker received no attachment confirmation. A `capture
+report timeout` means the collector attached but the worker received no
+complete report in time. If the collector fails or times out after the
+report, look for `rtnl_capture_cleanup_failed` with the same `capture_id`.
+The original result remains valid.
 
 The `holders` array lists containers by decreasing conservative hold time
 (`min_total_ns`), with the higher acquisition count first on ties. Each
@@ -132,8 +144,9 @@ Check `result` for `observed`, `empty`, `incomplete` (pairing errors) or
 `failed`. A failure before attachment has no start record. Lock contention,
 cooldown after restart or shutdown can also produce a result of `busy`,
 `suppressed` or `shutdown` without a start record. The logger has two
-extra slots for diagnostics. A start uses one slot and all pages of a
-result share one slot. Oomd queues the entire result together. If the
+slots for diagnostics and room for one extra cleanup warning. A start
+uses one slot and all pages of a result share one slot.
+Oomd queues the entire result together. If the
 queue is full or a line exceeds 3072 bytes, it drops the batch and
 reports the cumulative `diagnostic_drops` count on the next diagnostic record.
 Missing records cannot establish that the node was healthy.

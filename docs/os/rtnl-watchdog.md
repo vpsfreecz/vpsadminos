@@ -255,10 +255,12 @@ For a ten-second capture, run the following command from the build directory.
 ./result/bin/rtnl-hold 10
 ```
 
-Choose a window of 1 to 300 seconds. The command attaches eBPF probes for
-that window, detaches them and prints one JSON object. Interrupting the
-command releases its probes and discards the sample. Installing the tool
-starts no service and leaves the watchdog and oomd settings unchanged.
+Choose a window of 1 to 300 seconds. The command attaches eBPF probes,
+stops counting at the kernel deadline and writes one JSON line before
+detaching. The report is complete as soon as the line ends, even if the
+kernel takes time to release the probes. Discard any partial line if the
+command stops early. Installing the tool starts no service and leaves
+the watchdog and oomd settings unchanged.
 
 Check `active` first. If a task still held RTNL at the end of the window,
 this object gives its host PID and TID, owner and observed age in nanoseconds.
@@ -311,8 +313,11 @@ The tool requires a vpsAdminOS x86-64 kernel with the clock setting above,
 BTF, tracing support and access to the
 `rtnl_mutex` symbol in `/proc/kallsyms`. It reads the cgroup v2 hierarchy
 on both [unified and hybrid hosts](cgroups.md). Pure cgroup v1 hosts lack
-this hierarchy. The command fails if it cannot attach all four probes or
-detects a pending update when it reads the result.
+this hierarchy. The command fails if it cannot attach all four probes.
+After disabling updates, it waits up to one second for a probe still
+writing to finish. If an update remains in progress, it discards the
+sample. A process alarm limits the collector to the capture duration
+plus 60 seconds from attachment. Kernel waits can delay exit.
 
 The kernel can inline the RTNL wrappers in netlink handlers. To include
 these calls, the probes match the global mutex address at successful return

@@ -101,13 +101,14 @@ module OsCtl::Oomd
       diagnostic_batch([fields.merge(type:)])
     end
 
-    # Reserve two independent slots for a start and a complete result.
+    # Allow one cleanup warning even if the start and result are still queued.
     # Admit every page together so a full queue cannot truncate a capture.
     def diagnostic_batch(records)
       @mutex.synchronize do
         return false if @stopping
 
-        if @diagnostics < 2 && records.size.between?(1, DIAGNOSTIC_RECORDS)
+        limit = records.one? && records.first[:type] == 'rtnl_capture_cleanup_failed' ? 3 : 2
+        if @diagnostics < limit && records.size.between?(1, DIAGNOSTIC_RECORDS)
           lines = records.each_with_index.map do |record, i|
             JSON.generate(record.merge(evidence_schema: 1, process_epoch: @epoch,
                                        event_sequence: @sequence + i + 1, diagnostic_drops: @diagnostic_drops)) << "\n"

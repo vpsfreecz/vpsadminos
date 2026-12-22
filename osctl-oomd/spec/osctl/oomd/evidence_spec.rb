@@ -18,6 +18,8 @@ RSpec.describe OsCtl::Oomd::Evidence do
     pages = [{ type: 'result' }, { type: 'holders' }, { type: 'holders' }]
     expect(evidence.diagnostic_batch(pages)).to be(true)
     expect(evidence.diagnostic('full', {})).to be(false)
+    expect(evidence.diagnostic('rtnl_capture_cleanup_failed', {})).to be(true)
+    expect(evidence.diagnostic('rtnl_capture_cleanup_failed', {})).to be(false)
     ticket = evidence.reserve(504)
     expect(ticket).not_to be_nil
     evidence.release(ticket)
@@ -27,9 +29,9 @@ RSpec.describe OsCtl::Oomd::Evidence do
     expect(evidence.diagnostic('later', {})).to be(true)
     evidence.stop
     rows = output.lines.map { |line| JSON.parse(line) }
-    expect(rows.map { |r| r['type'] }).to eq(%w[started result holders holders later])
-    expect(rows.map { |r| r['event_sequence'] }).to eq([1, 2, 3, 4, 5])
-    expect(rows.last['diagnostic_drops']).to eq(2)
+    expect(rows.map { |r| r['type'] }).to eq(%w[started result holders holders rtnl_capture_cleanup_failed later])
+    expect(rows.map { |r| r['event_sequence'] }).to eq([1, 2, 3, 4, 5, 6])
+    expect(rows.last['diagnostic_drops']).to eq(3)
     expect(evidence.status[:evidence_records]).to eq(8)
   end
 

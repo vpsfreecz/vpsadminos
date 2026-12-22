@@ -17,6 +17,8 @@ use std::{
     mem::MaybeUninit,
     process::ExitCode,
     sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -77,7 +79,21 @@ fn report(
     }))
 }
 
-fn measure(seconds: u32) -> Result<Value> {
+fn disarm(deadline: &AtomicU64, writers: &AtomicU64) -> Result<()> {
+    // Each probe increments writers before reading the deadline. After the
+    // store any new entrant sees zero and cannot touch the report.
+    deadline.store(0, Ordering::SeqCst);
+    let limit = Instant::now() + Duration::from_secs(1);
+    while writers.load(Ordering::SeqCst) != 0 {
+        if Instant::now() >= limit {
+            return Err("RTNL probe still writing, discarding capture".into());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+fn measure(seconds: u32) -> Result<()> {
     let inv = Inventory::host()?;
     let rounding = inventory::rounding()?;
     let mut object = MaybeUninit::uninit();
@@ -132,7 +148,7 @@ fn measure(seconds: u32) -> Result<Value> {
     // Arm before publishing readiness, even if the stderr pipe is full.
     // SAFETY: this standalone process owns its alarm.
     unsafe {
-        libc::alarm(seconds + 5);
+        libc::alarm(seconds + 60);
     }
     deadline.store(end, Ordering::SeqCst);
     eprintln!("Collecting RTNL holds for {seconds} s");
@@ -145,23 +161,21 @@ fn measure(seconds: u32) -> Result<Value> {
             std::ptr::null_mut(),
         )
     };
-    deadline.store(0, Ordering::SeqCst);
-    skel.links = Default::default();
+    disarm(deadline, writers)?;
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc).into());
-    }
-    // A preempted probe can outlive its link. A late entrant sees deadline zero.
-    if writers.load(Ordering::SeqCst) != 0 {
-        return Err("RTNL probe still writing at detach, discarding capture".into());
-    }
-    // SAFETY: cancel our process-local fail-safe once links have been released.
-    unsafe {
-        libc::alarm(0);
     }
     if inventory::rounding()? != rounding {
         return Err("BPF clock rounding changed during capture".into());
     }
-    report(&inv, &data.result, start, end, rounding)
+    // Link release can block in the kernel under load. Commit the complete
+    // line to the supervisor before closing any link, even when stdout is a pipe.
+    let value = report(&inv, &data.result, start, end, rounding)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{value}")?;
+    out.flush()?;
+    drop(skel);
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -183,7 +197,7 @@ fn main() -> ExitCode {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
-    match measure(seconds).and_then(|value| Ok(writeln!(io::stdout().lock(), "{value}")?)) {
+    match measure(seconds) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rtnl-hold: {e}");
@@ -195,6 +209,23 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disarms_before_waiting_for_a_preempted_writer() {
+        let deadline = AtomicU64::new(1);
+        let writers = AtomicU64::new(1);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while deadline.load(Ordering::SeqCst) != 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                writers.fetch_sub(1, Ordering::SeqCst);
+            });
+            disarm(&deadline, &writers).unwrap();
+            assert_eq!(writers.load(Ordering::SeqCst), 0);
+        });
+    }
+
     #[test]
     fn report_separates_open_and_completed_holds() {
         let inv = Inventory::default();

@@ -7,7 +7,7 @@ module OsCtl::Oomd
     LOCK = '/run/osctl-oomd-rtnl-hold.lock'.freeze
     MAX_OUTPUT = 2 * 1024 * 1024
     MAX_ROOTS = 1024
-    MARGIN = 5
+    GRACE_SECONDS = 30
     SECOND = 1_000_000_000
 
     def initialize(settings, lock_path: LOCK)
@@ -21,7 +21,7 @@ module OsCtl::Oomd
 
     attr_writer :stopping
 
-    def run(trigger, &on_ready)
+    def run(trigger, on_result: nil, on_error: nil, &on_ready)
       File.open(@path, File::RDWR | File::CREAT | File::NOFOLLOW | File::NONBLOCK, 0o600) do |lock|
         stat = lock.stat
         raise 'unsafe capture lock' unless stat.file? && stat.uid == Process.euid && stat.mode.nobits?(0o077)
@@ -32,8 +32,7 @@ module OsCtl::Oomd
         return { result: 'suppressed', next_ns: } if next_ns
         return { result: 'shutdown' } if @stopping
 
-        output = collect(lock, &on_ready)
-        summarize(JSON.parse(output))
+        collect(lock, on_result, on_error, &on_ready)
       end
     end
 
@@ -63,8 +62,9 @@ module OsCtl::Oomd
       nil
     end
 
-    def collect(lock)
-      deadline = now + ((@seconds + MARGIN) * SECOND)
+    def collect(lock, on_result, on_error)
+      phase = 'startup'
+      deadline = now + (GRACE_SECONDS * SECOND)
       reader, writer = IO.pipe
       errors, stderr = IO.pipe
       pid = Process.spawn(@program, @seconds.to_s, in: lock, out: writer, err: stderr, close_others: true)
@@ -74,10 +74,10 @@ module OsCtl::Oomd
       output = ''.b
       error_output = ''.b
       readiness = "Collecting RTNL holds for #{@seconds} s\n"
+      result = nil
       total = 0
       loop do
         raise 'shutdown' if @stopping
-        raise 'capture timeout' if now >= deadline
 
         if streams.empty?
           if (finished = Process.wait2(pid, Process::WNOHANG))
@@ -87,14 +87,25 @@ module OsCtl::Oomd
               raise "capture failed (#{finished.last}) #{reason}"
             end
 
-            return output
+            raise 'missing or incomplete capture report' unless result
+
+            return result
           end
+          raise "capture #{phase} timeout" if now >= deadline
+
           sleep(0.02)
           next
         end
 
-        ready = IO.select(streams, nil, nil, 0.1)
-        next unless ready
+        # Drain buffered data first if the worker woke up late. Even a
+        # continuously writing helper is bounded by MAX_OUTPUT.
+        remaining = deadline - now
+        ready = IO.select(streams, nil, nil, remaining > 0 ? 0.1 : 0)
+        unless ready
+          raise "capture #{phase} timeout" if now >= deadline
+
+          next
+        end
 
         ready.first.each do |stream|
           chunk = stream.read_nonblock(16_384, exception: false)
@@ -105,6 +116,8 @@ module OsCtl::Oomd
             raise 'excessive capture output' if total > MAX_OUTPUT
 
             if stream == reader
+              raise 'unexpected output after capture report' if result
+
               output << chunk
             else
               error_output << chunk
@@ -112,13 +125,32 @@ module OsCtl::Oomd
               # Keep enough trailing bytes for a line split across pipe reads.
               if readiness && error_output.include?(readiness)
                 readiness = nil
-                yield
+                phase = 'report'
+                deadline = now + ((@seconds + GRACE_SECONDS) * SECOND)
+                yield if block_given?
               end
               error_output = error_output.byteslice(-256..) if error_output.bytesize > 256
             end
           end
         end
+
+        # Stdout and the readiness pipe can be readable in either order.
+        # A complete line commits the snapshot independently of child exit.
+        next if result || !output.end_with?("\n")
+        next if readiness && streams.include?(errors)
+
+        result = summarize(JSON.parse(output))
+        phase = 'cleanup'
+        deadline = now + (GRACE_SECONDS * SECOND)
+        on_result&.call(result)
       end
+    rescue StandardError => e
+      # Report the failure while the worker still owns the child. Even
+      # after SIGKILL the wait in terminate can take an unbounded time.
+      raise unless on_error
+
+      on_error.call(e)
+      nil
     ensure
       [reader, writer, errors, stderr].compact.each(&:close)
       terminate(pid) if pid

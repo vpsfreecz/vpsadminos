@@ -105,9 +105,102 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
     worker&.join(2)
   end
 
-  it 'times out an overdue capture without waiting for it to write' do
+  it 'times out startup when the child never attaches' do
     helper('sleep 30')
-    allow(capture).to receive(:now).and_return(100, 100, 7_000_000_100)
-    expect { capture.run(trigger) { nil } }.to raise_error('capture timeout')
+    allow(capture).to receive(:now).and_return(100, 100, 31_000_000_100)
+    expect { capture.run(trigger) }.to raise_error('capture startup timeout')
+  end
+
+  it 'times out a missing report after attachment' do
+    helper("warn 'Collecting RTNL holds for 1 s'\nsleep 30")
+    clock = 0
+    allow(capture).to receive(:now) { clock }
+    expect { capture.run(trigger) { clock += 32_000_000_000 } }.to raise_error('capture report timeout')
+  end
+
+  it 'reports the timeout before waiting for a stuck collector to exit' do
+    helper("warn 'Collecting RTNL holds for 1 s'\nsleep 30")
+    clock = 0
+    allow(capture).to receive(:now) { clock }
+    errors = Queue.new
+    terminating = Queue.new
+    release = Queue.new
+    allow(capture).to receive(:terminate).and_wrap_original do |terminate, pid|
+      terminating << pid
+      release.pop
+      terminate.call(pid)
+    end
+    worker = Thread.new do
+      capture.run(trigger, on_error: ->(e) { errors << e.message }) { clock += 32_000_000_000 }
+    end
+    pid = Timeout.timeout(3) { terminating.pop }
+    expect(errors.pop(true)).to eq('capture report timeout')
+    expect(described_class.new(settings, lock_path: lock).run(trigger)).to eq(result: 'busy')
+    release << true
+    expect(worker.join(2).value).to be_nil
+    expect { Process.wait(pid, Process::WNOHANG) }.to raise_error(Errno::ECHILD)
+  ensure
+    release << true
+    worker&.join(2)
+  end
+
+  it 'accepts a buffered report after the worker wakes past its deadline' do
+    ready = File.join(dir, 'written')
+    helper(<<~RUBY)
+      warn 'Collecting RTNL holds for 1 s'
+      puts #{JSON.generate(report).inspect}
+      STDOUT.flush
+      File.write(#{ready.inspect}, 'done')
+    RUBY
+    clock = 0
+    allow(capture).to receive(:now) { clock }
+    result = capture.run(trigger) do
+      Timeout.timeout(3) { sleep(0.01) until File.exist?(ready) }
+      clock += 40_000_000_000
+    end
+    expect(result['holders'].size).to eq(5)
+  end
+
+  it 'publishes a large snapshot while the lock is held and reaps a stuck child' do
+    child = File.join(dir, 'child')
+    data = report
+    data['roots'] = 1024
+    row = data['completed'].first
+    data['completed'] = Array.new(1024) { |i| row.merge('id' => i.to_s, 'cgroup_id' => i) }
+    helper(<<~RUBY)
+      File.write(#{child.inspect}, Process.pid)
+      warn 'Collecting RTNL holds for 1 s'
+      puts #{JSON.generate(data).inspect}
+      STDOUT.flush
+      sleep 30
+    RUBY
+    clock = 0
+    allow(capture).to receive(:now) { clock }
+    published = []
+    receive_report = lambda do |snapshot|
+      expect(described_class.new(settings, lock_path: lock).run(trigger)).to eq(result: 'busy')
+      expect(Process.wait(Integer(File.read(child)), Process::WNOHANG)).to be_nil
+      published << snapshot['holders'].size
+      clock += 31_000_000_000
+    end
+    expect { capture.run(trigger, on_result: receive_report) }.to raise_error('capture cleanup timeout')
+    expect(published).to eq([1024])
+    expect { Process.wait(Integer(File.read(child)), Process::WNOHANG) }.to raise_error(Errno::ECHILD)
+  end
+
+  it 'never publishes a missing or unterminated report' do
+    helper("print #{JSON.generate(report).inspect}")
+    expect { capture.run(trigger, on_result: ->(_) { raise 'published' }) }.to raise_error('missing or incomplete capture report')
+    File.truncate(lock, 0)
+    helper('exit 1')
+    expect { capture.run(trigger, on_result: ->(_) { raise 'published' }) }.to raise_error(/capture failed/)
+  end
+
+  it 'retains a complete report when cleanup exits unsuccessfully' do
+    helper("warn 'Collecting RTNL holds for 1 s'\nputs #{JSON.generate(report).inspect}\nexit 1")
+    published = []
+    expect { capture.run(trigger, on_result: ->(snapshot) { published << snapshot }) }.to raise_error(/capture failed/)
+    expect(published.size).to eq(1)
+    expect(published.first['holders'].size).to eq(5)
   end
 end

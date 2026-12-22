@@ -28,7 +28,7 @@ module OsCtl::Oomd
       { 'consecutive_slow_probes' => 1000, 'pending_seconds' => 3600, 'capture_seconds' => 300, 'cooldown_seconds' => 86_400 }.each do |key, limit|
         raise ArgumentError, "invalid rtnl_diagnostics.#{key}" unless cfg[key].is_a?(Integer) && cfg[key].between?(1, limit)
       end
-      if cfg['cooldown_seconds'] <= cfg['capture_seconds'] + RtnlCapture::MARGIN
+      if cfg['cooldown_seconds'] <= cfg['capture_seconds'] + 5
         raise ArgumentError, 'rtnl_diagnostics cooldown must exceed capture plus five seconds'
       end
       if cfg['enable'] && !(cfg['program'].is_a?(String) && cfg['program'].start_with?('/') && !cfg['program'].include?("\0"))
@@ -103,24 +103,50 @@ module OsCtl::Oomd
 
     def capture(trigger)
       id = SecureRandom.hex(12)
-      result = begin
-        @capture.run(trigger) do
+      reported = false
+      failed = false
+      publish = lambda do |snapshot|
+        log_result(id, trigger, snapshot)
+        reported = true
+      end
+      failure = lambda do |e|
+        # A termination error must not duplicate a timeout already logged.
+        next if failed
+
+        failed = true
+        error = { error: e.class.name, message: e.message.byteslice(0, 200).scrub }
+        if reported
+          @evidence.diagnostic('rtnl_capture_cleanup_failed', error.merge(capture_id: id))
+        else
+          log_result(id, trigger, error.merge(result: 'failed'))
+        end
+      end
+      begin
+        result = @capture.run(trigger, on_result: publish, on_error: failure) do
           @evidence.diagnostic('rtnl_capture_started', trigger.merge(capture_id: id, capture_seconds: @seconds))
         end
       rescue StandardError => e
-        { result: 'failed', error: e.class.name, message: e.message.byteslice(0, 200).scrub }
+        # Errors opening or claiming the lock precede child supervision.
+        failure.call(e)
+        return
       end
+      return if reported || !result
+
       # On restart, a skipped trigger must not extend the previous attempt's cooldown.
       @next_ns = result[:next_ns] if result[:result] == 'suppressed'
+      log_result(id, trigger, result)
+    rescue StandardError
+      # oomd enables Thread.abort_on_exception. No optional output error may
+      # escape this worker and bring down the policy controller.
+      nil
+    end
+
+    def log_result(id, trigger, result)
       frame = @latest
       summary = result.merge(capture_id: id, epoch: trigger[:epoch], probe: trigger[:probe], reason: trigger[:reason],
                              finished_ns: Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond),
                              watchdog_state: frame&.fetch('state'), slow_count: frame&.dig('latency_run', 'slow_count'))
       @evidence.diagnostic_batch(result_pages(summary))
-    rescue StandardError
-      # oomd enables Thread.abort_on_exception. No optional output error may
-      # escape this worker and bring down the policy controller.
-      nil
     end
 
     def result_pages(summary)

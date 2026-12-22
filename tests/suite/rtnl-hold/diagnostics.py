@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -58,6 +59,7 @@ def check():
         wait_slot(first, True)
         # The service only emits this after the helper reports attachment.
         started = wait_event('rtnl_capture_started', 9, previous)
+        attached = time.monotonic()
         assert started['reason'] == 'pending' and started['capture_seconds'] == 30, started
         assert started['preexisting_holder_unknown'], started
         assert first.is_alive(), 'initial lock expired before capture'
@@ -81,6 +83,21 @@ def check():
     join(second)
     for waiter in waiters:
         join(waiter)
+    # Simulate the collector being descheduled across the end of the
+    # measurement and past the old 35-second supervisor and alarm limits.
+    pid = int(subprocess.check_output(['pgrep', '-x', 'rtnl-hold']))
+    fd = os.pidfd_open(pid)
+    try:
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        try:
+            time.sleep(max(0, attached + 38 - time.monotonic()))
+            # The BPF deadline must exclude this extra acquisition even
+            # while the userspace collector cannot disarm the probes.
+            join(task(waiting, 'lock 0'))
+        finally:
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+    finally:
+        os.close(fd)
     summary = wait_event('rtnl_capture_result', 40, previous)
     assert summary['capture_id'] == started['capture_id'], summary
     assert summary['result'] == 'incomplete' and summary['unmatched'] >= 1, summary

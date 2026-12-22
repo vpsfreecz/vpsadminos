@@ -117,6 +117,44 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
     expect(event).to include('result' => 'empty')
   end
 
+  it 'logs the result once even if the child exits successfully after publishing' do
+    allow(capture).to receive(:run) do |_, on_result:, **, &started|
+      started.call
+      snapshot = { 'result' => 'empty', 'holders' => [] }
+      on_result.call(snapshot)
+      snapshot
+    end
+    scheduler.observe(completed(3, 40))
+    expect(event['type']).to eq('rtnl_capture_started')
+    expect(event).to include('type' => 'rtnl_capture_result', 'result' => 'empty')
+    scheduler.stop
+    evidence.stop
+    expect(events).to be_empty
+  end
+
+  it 'keeps the result and reports cleanup separately without overlapping captures' do
+    release = Queue.new
+    allow(capture).to receive(:run) do |_, on_result:, on_error:, &started|
+      started.call
+      on_result.call({ 'result' => 'observed', 'holders' => [{ 'id' => '42' }] })
+      on_error.call(RuntimeError.new('capture cleanup timeout'))
+      release.pop
+      raise 'reap failed'
+    end
+    scheduler.observe(completed(3, 40))
+    id = event.fetch('capture_id')
+    expect(event).to include('type' => 'rtnl_capture_result', 'capture_id' => id, 'holders' => [{ 'id' => '42' }])
+    expect(event).to include('type' => 'rtnl_capture_cleanup_failed', 'capture_id' => id, 'message' => 'capture cleanup timeout')
+    scheduler.observe(completed(4, 400))
+    release << true
+    scheduler.stop
+    evidence.stop
+    expect(events).to be_empty
+    expect(capture).to have_received(:run).once
+  ensure
+    release << true
+  end
+
   it 'continues observing without queuing a second child and contains worker failures' do
     release = Queue.new
     allow(capture).to receive(:run) do |_, &started|
