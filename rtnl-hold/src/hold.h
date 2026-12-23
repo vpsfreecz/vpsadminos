@@ -25,9 +25,16 @@ struct totals {
   __u64 max_ns;
 };
 
+struct unmatched_reasons {
+  __u64 missing_start;
+  __u64 owner_mismatch;
+  __u64 invalid_timestamp;
+  __u64 invalid_slot;
+};
+
 struct capture {
   struct owner active;
-  __u64 unmatched;
+  struct unmatched_reasons unmatched;
   __u64 overwritten;
   struct totals rows[FIRST_ROOT + MAX_ROOTS];
 };

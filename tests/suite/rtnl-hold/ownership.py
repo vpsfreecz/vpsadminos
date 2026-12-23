@@ -123,6 +123,10 @@ def check():
     join(holder)
     partial = finish(tool)
     assert partial['unmatched'] >= 1 and partial['active'] is None, partial
+    assert partial['unmatched_reasons'] == {
+        'missing_start': partial['unmatched'], 'owner_mismatch': 0,
+        'invalid_timestamp': 0, 'invalid_slot': 0,
+    }, partial
     print(json.dumps(dict(coverage='ok', completed=rows, active=active)))
 
 

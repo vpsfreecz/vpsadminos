@@ -51,9 +51,22 @@ static __always_inline void released(__u64 now)
 {
   struct owner held = result.active;
   result.active.started_ns = 0;
-  if (!held.started_ns || now < held.started_ns || held.pid_tgid != bpf_get_current_pid_tgid() ||
-      held.slot >= FIRST_ROOT + MAX_ROOTS) {
-    result.unmatched++;
+  // A caller already blocked inside mutex_lock at attachment also misses
+  // the fexit probe, even if it acquires RTNL during this window.
+  if (!held.started_ns) {
+    result.unmatched.missing_start++;
+    return;
+  }
+  if (now < held.started_ns) {
+    result.unmatched.invalid_timestamp++;
+    return;
+  }
+  if (held.pid_tgid != bpf_get_current_pid_tgid()) {
+    result.unmatched.owner_mismatch++;
+    return;
+  }
+  if (held.slot >= FIRST_ROOT + MAX_ROOTS) {
+    result.unmatched.invalid_slot++;
     return;
   }
   struct totals *row = &result.rows[held.slot];
