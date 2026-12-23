@@ -304,10 +304,22 @@ capture, even when the pool and container name stay the same. If the
 base cgroup survives, holds from both runs share a row. Moving a task
 while it holds RTNL leaves that hold with the owner at acquisition.
 
-Treat the report as incomplete if `unmatched` or `overwritten` is nonzero.
-They count releases without a matching acquisition and acquisitions that
-replaced a recorded holder. A release just after capture starts can account
-for an unmatched event.
+`unmatched` counts releases the collector could not pair with an acquisition.
+These releases contribute no hold time. The counters in `unmatched_reasons`
+add up to `unmatched`.
+
+- `missing_start` means the collector had no acquisition on record. This
+  can happen for the current holder and every caller already waiting when
+  the probes attach. The kernel sets up the return probe when a caller
+  enters the mutex function, so it can miss an acquisition even after
+  capture starts. The counter alone cannot confirm why a start is missing.
+- `owner_mismatch` means a different task released the lock.
+- `invalid_timestamp` means the release timestamp preceded the acquisition.
+- `invalid_slot` means the recorded owner index was out of bounds.
+
+`overwritten` counts acquisitions that replaced a recorded holder before
+the collector saw its release. Check this counter separately. Even a single
+missed hold can account for much of the delay.
 
 The tool requires a vpsAdminOS x86-64 kernel with the clock setting above,
 BTF, tracing support and access to the

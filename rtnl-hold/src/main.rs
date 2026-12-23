@@ -72,9 +72,18 @@ fn report(
             .into();
         item
     };
+    let misses = &data.unmatched;
+    let unmatched = misses.missing_start
+        + misses.owner_mismatch
+        + misses.invalid_timestamp
+        + misses.invalid_slot;
     Ok(json!({
         "start_ns": start, "end_ns": end, "rounding_ns": rounding, "roots": inv.roots.len(),
-        "unmatched": data.unmatched, "overwritten": data.overwritten,
+        "unmatched": unmatched, "overwritten": data.overwritten,
+        "unmatched_reasons": {
+            "missing_start": misses.missing_start, "owner_mismatch": misses.owner_mismatch,
+            "invalid_timestamp": misses.invalid_timestamp, "invalid_slot": misses.invalid_slot
+        },
         "active": active, "completed": completed
     }))
 }
@@ -224,6 +233,23 @@ mod tests {
             disarm(&deadline, &writers).unwrap();
             assert_eq!(writers.load(Ordering::SeqCst), 0);
         });
+    }
+
+    #[test]
+    fn report_preserves_the_unmatched_total_and_explains_each_miss() {
+        let mut data = types::capture::default();
+        data.unmatched.missing_start = 54;
+        data.unmatched.owner_mismatch = 1;
+        data.unmatched.invalid_timestamp = 2;
+        data.unmatched.invalid_slot = 3;
+        data.overwritten = 4;
+        let result = report(&Inventory::default(), &data, 100, 110, 5).unwrap();
+        assert_eq!(result["unmatched"], 60);
+        assert_eq!(result["overwritten"], 4);
+        assert_eq!(
+            result["unmatched_reasons"],
+            json!({"missing_start":54,"owner_mismatch":1,"invalid_timestamp":2,"invalid_slot":3})
+        );
     }
 
     #[test]
