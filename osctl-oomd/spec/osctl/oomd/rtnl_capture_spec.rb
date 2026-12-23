@@ -29,12 +29,81 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
       'active' => { 'kind' => 'unmapped', 'age_ns' => 212, 'pid' => 7, 'tid' => 8 } }
   end
 
-  it 'drains both pipes and preserves all holders, active and incomplete evidence by default' do
+  def collect_report(data)
+    helper("puts #{JSON.generate(data).inspect}")
+    capture.run(trigger) { nil }
+  end
+
+  def queued
+    reasons = { 'missing_start' => 55, 'owner_mismatch' => 0, 'invalid_timestamp' => 0, 'invalid_slot' => 0 }
+    report.merge('unmatched' => 55, 'unmatched_reasons' => reasons)
+  end
+
+  it 'drains both pipes and treats legacy unmatched releases as incomplete' do
     helper("abort unless ARGV == ['1']\nwarn('e' * 100_000)\nputs #{JSON.generate(report).inspect}")
     result = capture.run(trigger) { nil }
     expect(result).to include('result' => 'incomplete', 'omitted' => 0, 'unmatched' => 1,
                               'active' => report['active'], 'host' => report['completed'].last)
     expect(result['holders'].map { |row| row['id'] }).to eq(%w[5 4 3 2 1])
+  end
+
+  it 'reports completed holds despite missing starts' do
+    result = collect_report(queued.merge('active' => nil))
+    expect(result).to include('result' => 'observed', 'unmatched' => 55, 'unmatched_reasons' => queued['unmatched_reasons'])
+    expect(result['holders'].size).to eq(5)
+  end
+
+  it 'counts an open hold as evidence even without completed holds' do
+    expect(collect_report(queued.merge('completed' => []))['result']).to eq('observed')
+  end
+
+  it 'reports only missing starts as incomplete' do
+    expect(collect_report(queued.merge('completed' => [], 'active' => nil))['result']).to eq('incomplete')
+  end
+
+  it 'rejects a completed row with no holds' do
+    row = { 'kind' => 'host', 'count' => 0, 'zero_count' => 0, 'max_ns' => 0, 'total_ns' => 0, 'min_total_ns' => 0 }
+    data = queued.merge('completed' => [row], 'active' => nil)
+    expect { collect_report(data) }.to raise_error('bad hold count')
+  end
+
+  it 'counts a hold even if its duration rounded to zero' do
+    row = { 'kind' => 'host', 'count' => 1, 'zero_count' => 1, 'max_ns' => 0, 'total_ns' => 0, 'min_total_ns' => 0 }
+    expect(collect_report(queued.merge('completed' => [row], 'active' => nil))['result']).to eq('observed')
+  end
+
+  it 'reports a quiet window as empty' do
+    data = queued.merge('unmatched' => 0, 'completed' => [], 'active' => nil)
+    data['unmatched_reasons']['missing_start'] = 0
+    expect(collect_report(data)['result']).to eq('empty')
+  end
+
+  it 'keeps overwritten holds incomplete even alongside useful observations' do
+    expect(collect_report(queued.merge('overwritten' => 1))['result']).to eq('incomplete')
+  end
+
+  %w[owner_mismatch invalid_timestamp invalid_slot].each do |reason|
+    it "keeps #{reason} incomplete alongside missing starts" do
+      data = queued.merge('unmatched' => 56)
+      data['unmatched_reasons'][reason] = 1
+      expect(collect_report(data)['result']).to eq('incomplete')
+    end
+  end
+
+  it 'rejects a breakdown that disagrees with the total' do
+    expect { collect_report(queued.merge('unmatched' => 54)) }.to raise_error('bad unmatched reasons')
+  end
+
+  it 'rejects missing counters even when the remaining counts add up' do
+    data = queued
+    data['unmatched_reasons'].delete('owner_mismatch')
+    expect { collect_report(data) }.to raise_error('bad unmatched reasons')
+  end
+
+  it 'rejects negative counts even when the sum agrees' do
+    data = queued.merge('unmatched' => 54)
+    data['unmatched_reasons']['owner_mismatch'] = -1
+    expect { collect_report(data) }.to raise_error('bad unmatched reasons')
   end
 
   it 'applies the configured limit to completed containers only and breaks ties by count' do

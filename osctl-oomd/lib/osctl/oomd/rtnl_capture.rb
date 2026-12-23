@@ -7,6 +7,7 @@ module OsCtl::Oomd
     LOCK = '/run/osctl-oomd-rtnl-hold.lock'.freeze
     MAX_OUTPUT = 2 * 1024 * 1024
     MAX_ROOTS = 1024
+    UNMATCHED_REASONS = %w[missing_start owner_mismatch invalid_timestamp invalid_slot].freeze
     GRACE_SECONDS = 30
     SECOND = 1_000_000_000
 
@@ -175,6 +176,16 @@ module OsCtl::Oomd
       raise 'bad capture fields' unless result.size == 6 && result.values.all? { |n| counter?(n) }
       raise 'bad capture duration' unless result['end_ns'] - result['start_ns'] == @seconds * SECOND
 
+      if data.has_key?('unmatched_reasons')
+        reasons = data['unmatched_reasons']
+        unless reasons.is_a?(Hash) && reasons.size == UNMATCHED_REASONS.size &&
+               UNMATCHED_REASONS.all? { |key| counter?(reasons[key]) } && reasons.values.sum == result['unmatched']
+          raise 'bad unmatched reasons'
+        end
+
+        result['unmatched_reasons'] = reasons
+      end
+
       rows = data.fetch('completed')
       raise 'bad capture rows' unless rows.is_a?(Array) && rows.size <= result['roots'] + 2 && result['roots'] <= MAX_ROOTS
 
@@ -183,6 +194,7 @@ module OsCtl::Oomd
       containers = []
       rows.each do |row|
         item = owner(row, %w[count zero_count total_ns min_total_ns max_ns])
+        raise 'bad hold count' if item['count'] == 0
         raise 'bad hold totals' if item['zero_count'] > item['count'] || item['min_total_ns'] > item['total_ns'] || item['max_ns'] > item['total_ns']
 
         if item['kind'] == 'container'
@@ -195,14 +207,17 @@ module OsCtl::Oomd
 
       result['holders'] = containers.max_by(@max_holders || containers.size) { |row| [row['min_total_ns'], row['count']] }
       result['omitted'] = containers.size - result['holders'].size
-      result['result'] = if result['unmatched'] > 0 || result['overwritten'] > 0
-                           'incomplete'
-                         elsif rows.empty? && !active
-                           'empty'
-                         else
-                           'observed'
-                         end
+      result['result'] = capture_result(result, active || !rows.empty?)
       result
+    end
+
+    def capture_result(result, observed)
+      # Older collectors cannot distinguish missing starts from pairing errors.
+      missing = result.dig('unmatched_reasons', 'missing_start') || 0
+      return 'incomplete' if result['overwritten'] > 0 || result['unmatched'] > missing
+      return 'observed' if observed
+
+      missing > 0 ? 'incomplete' : 'empty'
     end
 
     def counter?(value) = value.is_a?(Integer) && value.between?(0, (1 << 64) - 1)

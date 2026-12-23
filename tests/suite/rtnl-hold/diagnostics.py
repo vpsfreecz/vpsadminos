@@ -100,7 +100,9 @@ def check():
         os.close(fd)
     summary = wait_event('rtnl_capture_result', 40, previous)
     assert summary['capture_id'] == started['capture_id'], summary
-    assert summary['result'] == 'incomplete' and summary['unmatched'] >= 1, summary
+    assert summary['result'] == 'observed' and summary['overwritten'] == 0, summary
+    # Both the holder and the blocked watchdog entered the lock before attachment.
+    assert summary['unmatched'] == summary['unmatched_reasons']['missing_start'] >= 2, summary
     assert summary['end_ns'] - summary['start_ns'] == 30_000_000_000
     holders = {r['id']: r for r in summary['holders'] if r['pool'] == 'diagnostic'}
     assert 'before' not in holders, holders

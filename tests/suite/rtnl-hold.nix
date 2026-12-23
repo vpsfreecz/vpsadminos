@@ -93,7 +93,7 @@ import ../make-test.nix (
           it 'captures later holders automatically without activating either policy gate' do
             _, output = machine.succeeds('python3 /etc/rtnl-hold-test/diagnostics.py', timeout: 140)
             puts output
-            expect(JSON.parse(output).fetch('summary').fetch('result')).to eq('incomplete')
+            expect(JSON.parse(output).fetch('summary').fetch('result')).to eq('observed')
           end
 
           after(:context) do

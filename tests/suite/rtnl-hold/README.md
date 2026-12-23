@@ -32,7 +32,9 @@ an individual production node's overhead.
 The automatic capture example starts the installed oomd service with both
 action gates disabled. Only the diagnostic pending threshold is shortened
 to two seconds so the watchdog can trigger capture within the fixture's
-nine-second safety limit. The first release is unmatched. A second owner
+nine-second safety limit. The first holder and the blocked watchdog both
+entered the lock function before attachment. Their releases count as
+missing starts, and the later holds make the result `observed`. A second owner
 and twelve waiters exercise attribution under two busy readers in the
 default 30-second window. The test suspends the collector until eight
 seconds past the end of that window. A further acquisition by a waiter
