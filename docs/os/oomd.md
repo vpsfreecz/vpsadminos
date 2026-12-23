@@ -135,13 +135,23 @@ before interpreting brief holds. The clock can round several short holds
 to zero. See [how the collector maps containers](rtnl-watchdog.md#find-which-containers-hold-rtnl)
 for the effect of starts and restarts during a capture.
 
-A capture that starts while a probe is blocked cannot see an earlier
-acquisition. Its release can appear as `unmatched`. A later holder may
-have had nothing to do with the original delay. A long hold can also
-include time spent waiting for other kernel work.
+The original holder and callers already waiting when tracing starts
+can all release RTNL without a recorded acquisition. Check `unmatched`
+and its [breakdown by reason](rtnl-watchdog.md#find-which-containers-hold-rtnl).
+A later holder may have had nothing to do with the original delay. A long
+hold can also include time spent waiting for other kernel work.
 
-Check `result` for `observed`, `empty`, `incomplete` (pairing errors) or
-`failed`. A failure before attachment has no start record. Lock contention,
+| `result` | Meaning |
+| --- | --- |
+| `observed` | The collector recorded at least one completed or open hold. Missing starts are the only pairing gaps allowed. |
+| `empty` | The collector saw no lock activity. |
+| `incomplete` | The collector saw only unmatched releases, overwrote a holder or reported a pairing error other than a missing start. |
+| `failed` | Oomd could not collect a valid report. |
+
+If an older collector omits `unmatched_reasons`, any unmatched release
+makes the result `incomplete`.
+
+A failure before attachment has no start record. Lock contention,
 cooldown after restart or shutdown can also produce a result of `busy`,
 `suppressed` or `shutdown` without a start record. The logger has two
 slots for diagnostics and room for one extra cleanup warning. A start
