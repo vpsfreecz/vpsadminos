@@ -248,6 +248,7 @@ let
       qemuCfg = vpsadminos.config.boot.qemu;
     in
     {
+      _kernelVersion = vpsadminos.config.boot.kernelVersion;
       _livepatchRegression = {
         directVpsadminos = true;
         vpsadminos = true;
@@ -371,17 +372,26 @@ let
         + "product=${toString topologyCpus}"
       );
 
-  machineTestConfigsWithRegression = lib.mapAttrs (
+  machineTestConfigsWithMetadata = lib.mapAttrs (
     name: machine: validateMachineTopology name (machineTestConfig name machine)
   ) machineAttrs;
   machineTestConfigs = lib.mapAttrs (
-    _name: machine: builtins.removeAttrs machine [ "_livepatchRegression" ]
-  ) machineTestConfigsWithRegression;
+    _name: machine:
+    builtins.removeAttrs machine [
+      "_kernelVersion"
+      "_livepatchRegression"
+    ]
+  ) machineTestConfigsWithMetadata;
+
+  # Only direct vpsAdminOS guests have a base kernel version from this evaluation.
+  kernelVersions = lib.mapAttrs (_name: machine: machine._kernelVersion) (
+    lib.filterAttrs (_name: machine: machine ? _kernelVersion) machineTestConfigsWithMetadata
+  );
 
   livepatchRegressionDecision =
     let
       metadata = map (machine: machine._livepatchRegression) (
-        lib.attrValues machineTestConfigsWithRegression
+        lib.attrValues machineTestConfigsWithMetadata
       );
       vpsadminosMachines = builtins.filter (machine: machine.vpsadminos) metadata;
       directVpsadminosMachines = builtins.filter (machine: machine.directVpsadminos) metadata;
@@ -431,7 +441,7 @@ let
       cpus = sum cpus;
     };
 
-  testScripts =
+  declaredTestScripts =
     testAttrs.testScripts or {
       default = {
         script = testAttrs.testScript;
@@ -439,6 +449,26 @@ let
         labels = { };
       };
     };
+
+  scriptAvailable =
+    name: script:
+    if !(script ? whenKernel) then
+      true
+    else
+      let
+        context = "Test '${testAttrs.name}' script '${name}' whenKernel";
+        available = script.whenKernel kernelVersions;
+      in
+      if !builtins.isFunction script.whenKernel then
+        throw "${context} must be a function"
+      else if !builtins.isBool available then
+        throw "${context} must return a boolean"
+      else
+        available;
+
+  testScripts = lib.mapAttrs (_name: script: builtins.removeAttrs script [ "whenKernel" ]) (
+    lib.filterAttrs scriptAvailable declaredTestScripts
+  );
 
   renderedTestConfig = {
     inherit (testAttrs) name description;
@@ -449,7 +479,7 @@ let
     tags = testAttrs.tags or [ ];
     labels =
       (testAttrs.labels or { })
-      // lib.optionalAttrs livepatchRegressionEnabled {
+      // lib.optionalAttrs (livepatchRegressionEnabled && testScripts != { }) {
         livepatch-regression = livepatchRegressionDecision.status;
         livepatch-regression-reason = livepatchRegressionDecision.reason;
       };

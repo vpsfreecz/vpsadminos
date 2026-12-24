@@ -714,6 +714,29 @@ Script name is separated from test name by a hash (`#`). Test scripts of
 one test are run in the same environment and share the same virtual machines.
 By default, they run one after the other in random order.
 
+Use `whenKernel` on an individual script when it only applies to certain
+guest kernels. The function receives an attribute set keyed by the names of
+direct-boot vpsAdminOS machines. Its values are the configured base kernel
+versions, without live patch suffixes. For example, in a test with a direct-boot
+machine named `machine`, this condition selects versions from 6.12 up to, but
+not including, 6.13:
+
+```nix
+whenKernel = { machine, ... }:
+  pkgs.lib.versionAtLeast machine "6.12" && pkgs.lib.versionOlder machine "6.13";
+```
+
+The loadavg script applies to base kernels starting at 6.12.113, inclusive.
+On 6.12.113 the test needs the live patch that makes `sysinfo()` return
+container load averages. Meeting the version requirement selects the script;
+it does not prove that the fix is present.
+
+Returning `false` omits only that script. If all scripts are omitted, the
+parent remains in the test registry with no scripts. Script listings show no
+entries for it, and requesting the parent or one of its scripts by exact path
+reports that no scripts are available for this configuration without starting
+a VM.
+
 Tests can opt into parallel test script execution with `testScriptJobs`:
 
 ```nix

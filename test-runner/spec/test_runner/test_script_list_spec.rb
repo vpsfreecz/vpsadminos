@@ -21,6 +21,26 @@ RSpec.describe TestRunner::TestScriptList do
     expect(described_class.new.all.map(&:name)).to contain_exactly('smoke', 'full')
   end
 
+  context 'when a test has no available scripts' do
+    let(:test) { build_test(scripts: {}) }
+
+    it 'expands to no scripts' do
+      allow(test_list).to receive(:all).and_return([test])
+
+      expect(described_class.new.all).to be_empty
+    end
+
+    ['suite/example', 'suite/example#smoke'].each do |path|
+      it "reports unavailability for #{path}" do
+        allow(test_list).to receive(:by_path).with('suite/example').and_return(test)
+
+        expect do
+          described_class.new.by_path(path)
+        end.to raise_error(RuntimeError, 'Test suite/example has no scripts available for this configuration')
+      end
+    end
+  end
+
   it 'filters expanded scripts' do
     test = build_test(
       scripts: {
