@@ -121,10 +121,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "18fwy5yqnvgixq3cn0h63lm8jaxsjjxkmj8rhiv8wpzv9271d43c";
+      sha256 = "02ap8snpql8c8vfdz1yqyzw6b1v72hbj0x2p768f79bihw871abw";
       type = "gem";
     };
-    version = "2.7.5";
+    version = "2.8.1";
   };
   osctl = {
     dependencies = [
@@ -206,10 +206,10 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "1plgkz6jsf9ilmlqayi2y732wwbg33n65gkc70zcmzmxidhs0v93";
+      sha256 = "1c6pzvxf3qgh2gacf33sdwp62lbfph07ccxk0ya0jc9kl8md6zfc";
       type = "gem";
     };
-    version = "8.2.0";
+    version = "8.2.1";
   };
   rack = {
     groups = [ "default" ];
