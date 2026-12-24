@@ -326,6 +326,126 @@ class CheckTest(unittest.TestCase):
                 checker.compare({**old, "6.12.121": version(old_build)},
                                 {**new, "6.12.121": version(old_build)}, old_files, new_files)
 
+    def test_exact_6_12_123_slot_one_replacement(self):
+        version = "6.12.123"
+        catalog = f"os/packages/linux/catalog/{version}.nix"
+        zfs_patch = "os/packages/zfs/zfs235-free-account.patch"
+        old_build = {
+            "recipe": "v2",
+            "nixpkgs": {
+                "rev": "278fc0985ac9e8660f513971a9192699f0b63dd1",
+                "narHash": "sha256-UgwRsfGoNoMjKFOyAY/xWPsF2XcxUUAt54h///W4ceU=",
+            },
+            "rev": "3a5b415a9f267ea289cb5b208c2f5ffe9f1ec1df",
+            "sha256": "sha256-L2QtUa+UTFAjVgPHKfh/b/C88Xz8oONxFDcAOVGAzN4=",
+            "zfs": {
+                "rev": "481845fca6ae3f61ca2262c1a5693a58ae364650",
+                "sha256": "sha256-/zeZH5EJYa0zaNcbMUoeHp6UnHNAMUrjgok/VgWI88A=",
+                "patches": [zfs_patch],
+            },
+        }
+        new_build = {
+            **old_build,
+            "recipe": "git-tar",
+            "nixpkgs": {
+                "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
+                "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
+            },
+            "rev": "22b531a15b21fb6631fecb059e1684163570d626",
+            "sha256": "sha256-UzAMrVkPgGahunRXXo0C4oI0+9OSNbEgD5rETRC37/0=",
+        }
+
+        def entry(build, sibling=None, *, kernel_version=version, day="2026-12-20"):
+            builds = {"1": build}
+            if sibling is not None:
+                builds["2"] = sibling
+            return {kernel_version: {"dateAdded": day, "builds": builds}}
+
+        linux = "os/packages/linux"
+        v2 = f"{linux}/recipes/v2"
+        git_tar = f"{linux}/recipes/git-tar"
+        builder = f"{linux}/default.nix"
+        regular = ("100644", "blob")
+        policy = json.loads((CHECKER.parents[1] / git_tar / "policy.json").read_bytes())
+        v2_policy = f"{v2}/policy.json"
+        self.write(Path(v2_policy), json.dumps({
+            **policy, "protectedSources": [builder],
+        }))
+        recipe_paths = [f"{git_tar}/{name}" for name in ("environment.nix", "policy.json", "source.nix")]
+        recipe_files = {}
+        different_blobs = {}
+        for path in recipe_paths:
+            fixture = self.repo / path
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            data = (CHECKER.parents[1] / path).read_bytes()
+            fixture.write_bytes(data)
+            recipe_files[path] = (*regular, self.git("hash-object", "-w", path))
+            fixture.write_bytes(data + b"\n")
+            different_blobs[path] = (*regular, self.git("hash-object", "-w", path))
+        old_files = {
+            **{path: (*regular, "a" * 40) for path in policy["protectedSources"] if path not in recipe_paths},
+            v2_policy: (*regular, self.git("hash-object", "-w", v2_policy)),
+            f"{v2}/environment.nix": (*regular, "a" * 40),
+            zfs_patch: (*regular, "a" * 40),
+            catalog: (*regular, "23921f27bca569ddf809e1428de81b3d33789f76"),
+        }
+        t1_files = {**old_files, **recipe_files}
+        new_files = {
+            **t1_files,
+            catalog: (*regular, "2bbe16f4f0d19d23d0e7ae56ffaebc535e1a19d7"),
+        }
+        old, new = entry(old_build), entry(new_build)
+        immutable = r"6\.12\.123\.builds\.1 is immutable"
+
+        with patch.object(checker, "git", self.git):
+            checker.require_sources(new, new_files)
+            checker.compare(old, new, old_files, new_files)
+            checker.compare(old, new, t1_files, new_files)
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare(new, old, new_files, old_files)
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare(old, entry(new_build, old_build), old_files, new_files)
+            with self.assertRaisesRegex(ValueError, immutable):
+                checker.compare(new, entry({**new_build, "rev": old_build["rev"]}), new_files, new_files)
+            with self.assertRaisesRegex(ValueError, "cannot remove a revision"):
+                checker.compare(entry(old_build, new_build), new, old_files, new_files)
+            with self.assertRaisesRegex(ValueError, r"6\.12\.120\.builds\.1 is immutable"):
+                checker.compare(entry(old_build, kernel_version="6.12.120"),
+                                entry(new_build, kernel_version="6.12.120"), old_files, new_files)
+            with self.assertRaisesRegex(ValueError, "dateAdded cannot change"):
+                checker.compare(old, entry(new_build, day="2026-12-21"), old_files, new_files)
+            for key, value in (("recipe", "v2"), ("rev", "d" * 40), ("sha256", old_build["sha256"]),
+                               ("nixpkgs", old_build["nixpkgs"]), ("features", {"x": True}),
+                               ("zfs", {**new_build["zfs"], "patches": []})):
+                with self.subTest(field=key), self.assertRaisesRegex(ValueError, immutable):
+                    checker.compare(old, entry({**new_build, key: value}), old_files, new_files)
+            for label, base_blob, candidate_blob in (
+                    ("old blob", (*regular, "d" * 40), new_files[catalog]),
+                    ("old mode", ("100755", *old_files[catalog][1:]), new_files[catalog]),
+                    ("new mode", old_files[catalog], ("100755", *new_files[catalog][1:])),
+                    ("new blob", old_files[catalog], (*regular, "d" * 40))):
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, immutable):
+                    checker.compare(old, new, {**old_files, catalog: base_blob},
+                                    {**new_files, catalog: candidate_blob})
+            for path in (builder, f"{v2}/environment.nix", zfs_patch):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "retained recipe/patch source"):
+                    checker.compare(old, new, old_files, {**new_files, path: (*regular, "d" * 40)})
+            for path in recipe_paths:
+                missing = {name: row for name, row in new_files.items() if name != path}
+                with self.subTest(path=path, mutation="missing"):
+                    with self.assertRaisesRegex(ValueError, "source must be a tracked regular file"):
+                        checker.require_sources(new, missing)
+                    with self.assertRaisesRegex(ValueError, immutable):
+                        checker.compare(old, new, old_files, missing)
+                for label, row in (("blob", different_blobs[path]), ("mode", ("100755", *new_files[path][1:]))):
+                    with self.subTest(path=path, mutation=label):
+                        changed = {**new_files, path: row}
+                        checker.require_sources(new, changed)
+                        with self.assertRaisesRegex(ValueError, immutable):
+                            checker.compare(old, new, old_files, changed)
+                        with self.assertRaisesRegex(ValueError, "retained recipe/patch source"):
+                            checker.compare(new, new, new_files, changed)
+
     def test_shared_recipe_and_patch_immutability_and_last_owner(self):
         self.write(Path("patch.diff"), "patch\n")
         patched = ENTRY.replace('recipe = "v1";', 'recipe = "v1"; postConfigPatches = [ ../../../patch.diff ];')
