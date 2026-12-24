@@ -139,6 +139,15 @@ let
           features = definition.features or { };
           kernelPatches = definition.kernelPatches or [ ];
         }
+        // lib.optionalAttrs (definition.recipe == "git-tar") {
+          # Keep the shared builder's file contract without changing other recipes.
+          fetchurl =
+            _:
+            import ./recipes/git-tar/source.nix {
+              inherit (kernelBuild) pkgs;
+              inherit (definition) rev sha256;
+            };
+        }
         // extra
       );
 

@@ -63,6 +63,19 @@ let
     assert kernel.kernelBuild.definition == binding.definition;
     assert builtin.kernelBuild.definition == binding.definition;
     assert
+      binding.definition.recipe != "git-tar"
+      || (
+        let
+          expected = import ../os/packages/linux/recipes/git-tar/source.nix {
+            inherit (binding) pkgs;
+            inherit (binding.definition) rev sha256;
+          };
+        in
+        kernel.src.drvPath == expected.drvPath
+        && builtin.src.drvPath == expected.drvPath
+        && builtins.elem ../os/packages/linux/recipes/git-tar/source.nix binding.recipeSources
+      );
+    assert
       if version == "6.12.48" then
         !(builtin.features.zfsBuiltin or false) && builtin.config.CONFIG_ZFS == "m"
       else if binding.definition.recipe == "v1" then
@@ -261,6 +274,38 @@ let
 in
 {
   inherit checks historicalChecks;
+  gitTarSourceChecks =
+    let
+      rev = "0123456789abcdef0123456789abcdef01234567";
+      sha256 = lib.fakeHash;
+      args = { inherit pkgs rev sha256; };
+      source = import ../os/packages/linux/recipes/git-tar/source.nix args;
+      pkgs = osPkgs // {
+        fetchgit =
+          options:
+          assert
+            options == {
+              name = "source";
+              url = "https://github.com/vpsfreecz/linux.git";
+              inherit rev;
+              hash = sha256;
+              fetchSubmodules = false;
+              fetchLFS = false;
+              leaveDotGit = false;
+            };
+          osPkgs.writeTextDir "tracked" "fixture";
+      };
+    in
+    assert source.name == "linux-${rev}.tar.gz";
+    assert source.sourceTree.drvPath == (osPkgs.writeTextDir "tracked" "fixture").drvPath;
+    assert (source.outputHash or null) == null;
+    assert !(source.preferLocalBuild or false) && (source.allowSubstitutes or true);
+    assert
+      !(builtins.tryEval (
+        (import ../os/packages/linux/recipes/git-tar/source.nix (args // { rev = "refs/heads/main"; }))
+        .drvPath
+      )).success;
+    true;
   # Inspect this finite plan only; never realize it in the source/eval gate.
   plan = [
     primary.${stableVersion}.kernel
