@@ -12,12 +12,76 @@ Keep exact revisions, generated inventories, conflict decisions and check result
 in the existing Markdown release or session tracker. Derive the patch inventory
 from the selected source range on every run.
 
+## Build and validate locally
+
+Start with a clean candidate checkout and the normal development Nix daemon.
+Record the OS and Linux commits, target version, build revision and ZFS mode.
+Create a new directory outside the checkout and set `roots` to its absolute
+path for the source and build outputs. Run each step in order:
+
+1. Verify and preserve the exact Linux commit. Use a complete local Git clone
+   to [pin and seed the source tree](#pin-the-linux-source) for `git-tar`. Use
+   an [authorized preparation branch](#publish-the-final-source-and-register-it)
+   when the commit needs to be available for remote checks. For an unchanged
+   build, keep its recipe and pins.
+2. [Evaluate the selected product](#verify-the-selected-product), then realize
+   and root only the selected `kernel.src` before compiling. For `git-tar`,
+   build the canonical archive from the rooted tree. Verify the archive and
+   record its hashes separately from the tree pin. For a new `git-tar` kernel
+   source, [verify signed readback and cold substitution](binary-cache.md#kernel-source-archives)
+   before triggering its first CI run. Obtain separate cache-write approval if
+   the verified archive is not already published.
+3. Set `target_version` and `kernel_build_revision` to the requested values;
+   set `zfs_mode` to `builtin` or `external` as evaluated in step 2.
+
+        kernel_output_version=$(printf '%s' "$target_version" | tr '.-' '__')
+        attr="ci-toplevel-kernel-$kernel_output_version-r$kernel_build_revision"
+        if [ "$zfs_mode" = external ]; then
+            attr="$attr-external-zfs"
+        fi
+
+    For a numbered livepatch alone, set `attr` to its producer instead, such as
+    `livepatch-release-6_12_122_1`. Plan and build the same output using the
+    machine's normal build budget:
+
+        nix build --dry-run ".#$attr"
+
+    If the plan matches the request:
+
+        nix build --out-link "$roots/$attr" ".#$attr" &&
+        out=$(readlink -f "$roots/$attr")
+
+4. For a toplevel, check the kernel, initrd and module directory and match the
+   recorded Linux and ZFS inputs to the evaluated selection. For a direct
+   livepatch producer, check its manifest, module hash, livepatch flag,
+   vermagic and closure evidence for the requested release and target. Keep
+   the roots and record the results. These checks do not prove boot or a
+   livepatch transition.
+5. For runtime smoke, run an [existing focused VM test](testing.md#running-tests)
+   in isolation. Check that the guest boots the intended artifact before
+   interpreting the result. Follow the [product verification](#verify-the-selected-product)
+   and older-boot procedures for qualification before delivery or rollout.
+
+Stop if the selected input is wrong, a required check fails, or the plan adds
+unexplained build work. Expected local compilation or module packaging is
+normal. If you see an unrelated failure, reproduce it on the unchanged base
+with the same inputs and run the affected assertions separately; do not report
+that broader check as passing.
+
+When `services.live-patches.enable` is on, compatible configured batches load
+at boot by default. `services.live-patches.loadOnSwitch` defaults to off. Follow
+[the automatic loading policy](livepatches/process.md#automatic-loading). A
+local build does not authorize activation, publication, integration or deployment.
+Keep the [rollback inputs and generations](#compatibility-and-recovery).
+
 ## Immutable build revisions
 
 Each `catalog/<version>.nix` records the version's original `dateAdded`, optional
 `keepUntil` and numbered `builds`. Build `"1"` is required. Each build records the
-Linux `rev` and archive `sha256`, paired `zfs` source and patches, immutable
-`nixpkgs = { rev; narHash; }` pin, `recipe` selection, configuration and features.
+Linux `rev` and recipe-specific `sha256`, paired `zfs` source and patches,
+immutable `nixpkgs = { rev; narHash; }` pin, `recipe` selection, configuration
+and features. For `git-tar`, the Linux hash pins the recursive checkout, not
+an archive; retained `fetchurl` recipes still pin archive bytes.
 Declare applicable kernel patches in `kernelPatches` and `postConfigPatches`.
 These inputs belong to the build and must not change through a shared lookup.
 
@@ -36,6 +100,13 @@ in-place repin, changed configuration or changed referenced recipe/patch blob
 for surviving builds. Keep each recorded pin when moving a selector or updating
 only the OS lock. Restore a retired version with its original build definitions,
 dates and referenced inputs as described under [kernel retention](#operate-weekly-kernel-retention).
+
+With explicit approval, an unused, unreleased build can be replaced without
+adding another revision. First verify that no consumer or rollback generation
+needs it. Check the role, version-only and explicit selectors, artifact
+identities and retained pins. Follow the specific transition allowed by the
+entry checker; do not bypass the checker or repin a shipped build. Keep
+published Linux version refs intact.
 
 The fixed resolver imports the selected tree for the native platform with empty
 configuration and overlays. Kernel, configuration, kernel-side ZFS, external
@@ -80,8 +151,8 @@ Require the returned `hash` to equal the lock's `narHash`. Copy the lock's pair
 literally into the build's `nixpkgs` attribute. An unavailable source blocks the
 update. If the locked package set lacks a required API, select and verify an
 existing compatible immutable recipe with the new build, adding and qualifying a
-new recipe version only if needed. The Linux `fetchurl` pin hashes
-archive bytes as described under [source publication](#publish-the-final-source-and-register-it).
+new recipe version only if needed. This nixpkgs tree hash is independent of
+both the [Linux source pin](#pin-the-linux-source) and the Linux archive hashes.
 
 ### Initial pinned baseline
 
@@ -299,9 +370,12 @@ preserving every carried patch and its behavior before declaring the update read
 
 ## Publish the final source and register it
 
-A dated preparation branch may publish the candidate through the authorized
-feature workflow so its immutable archive is available for review and product
-checks. Keep that branch and the backup refs available for recovery. After the
+If the exact Linux commit is not available on the canonical remote, publish it
+on a dated preparation branch through the authorized feature workflow. Read
+that branch back with `git ls-remote --heads origin "refs/heads/$prep_branch"` and
+require the full SHA to match `new_head` before relying on that remote ref.
+A complete local clone can seed `git-tar` before an authorized remote check.
+Keep the preparation branch and backup refs for recovery. After the
 patch-series policy's review and exact-head validation gates pass, publish the
 verified Linux head on the selected version branch. Use
 `vpsadminos-<upstream-version>` for the first publication. Do not merge the stack
@@ -313,8 +387,8 @@ original branch at its published head and prepare the fix in Linux history.
 Inspect the existing refs and use the next version branch for that upstream
 release, such as `vpsadminos-<upstream-version>-2` or `-3`. Make the candidate
 available on the dated preparation branch and verify its exact remote SHA.
-Pin that commit and its archive-byte hash in the candidate OS build and remove
-the duplicate package patch if present. Review and qualify the exact Linux and
+Pin that commit and its [recipe-specific source hash](#pin-the-linux-source)
+in the candidate OS build and remove the duplicate package patch if present. Review and qualify the exact Linux and
 OS inputs, then publish the verified Linux head on the new version branch.
 Confirm its remote SHA before integrating the OS change into `staging`. Follow
 the [product verification procedure](#verify-the-selected-product).
@@ -338,18 +412,75 @@ upstream release tags remains part of source discovery. Record the canonical
 remote, full version-branch ref, freshly verified remote SHA, final tested Linux
 SHA and consuming OS catalog revision/hash in the existing tracker.
 
-The Linux builder uses `fetchurl`, so hash the GitHub archive **bytes**, not an
-unpacked NAR or source tree. For the published candidate or final `new_head`:
+### Pin the Linux source
+
+Use the full, reviewed commit as `new_head`. With `git-tar`, use a complete,
+verified local clone with the commit under a durable ref and an independent
+backup. Do not use a partial clone for an offline seed. Set `git_dir` to the
+absolute path of the complete bare clone, and `nixpkgs_source` to the verified
+unpacked tree for the build's selected [nixpkgs pin](#choose-the-nixpkgs-pin-for-a-new-build).
+Set `git_bin` to the `bin` directory of Git from that package set. Run its
+stock `fetchgit` checkout script in an isolated environment with no network
+access and no host Git configuration. This recipe does not use submodules,
+Git LFS or checkout transforms. Use a new directory under `roots` and the
+same output name as the canonical fetcher:
+
+```sh
+(
+    set -eu
+    mkdir "$roots/seed" "$roots/seed/home"
+    resolved=$("$git_bin/git" --git-dir="$git_dir" rev-parse --verify "$new_head^{commit}")
+    test "$resolved" = "$new_head"
+    env -i HOME="$roots/seed/home" PATH="$git_bin:$PATH" LC_ALL=C \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_LAZY_FETCH=1 \
+        bash "$nixpkgs_source/pkgs/build-support/fetchgit/nix-prefetch-git" \
+        --builder --url "file://$git_dir" --out "$roots/seed/source" \
+        --rev "$new_head" --name source
+    nix hash path --sri --type sha256 "$roots/seed/source"
+)
+```
+
+Verify the checked-out tracked paths, executable bits, symlinks and source
+changes against `new_head`. Check that the checkout has no `.git` directory or unsupported
+checkout features. Do not substitute a worktree copy or a GitHub archive.
+Record the recursive SRI as the catalog's Linux `sha256`, not the archive's
+flat SHA-256. Preserve the Git backup, commit, OS revision and lock.
+
+After [evaluating the selected build](#verify-the-selected-product), set
+`tree` to its canonical `linuxTree` and `tree_hash` to the reviewed catalog SRI.
+Import the verified directory named `source` in the store used by the build
+and root the exact output:
+
+```sh
+(
+    set -eu
+    test "$(nix hash path --sri --type sha256 "$roots/seed/source")" = "$tree_hash"
+    imported=$(nix-store --add-fixed --recursive sha256 "$roots/seed/source")
+    test "$imported" = "$tree"
+    nix-store --realise "$tree" --add-root "$roots/linux-tree" --indirect
+    test "$(readlink -f "$roots/linux-tree")" = "$tree"
+)
+```
+
+The local checkout seeds the canonical fixed-output tree. Do not rewrite the
+canonical fetcher's URL or pack a separate archive from the local checkout.
+Keep both the rooted tree and its Git backup for recovery.
+
+#### Retained `fetchurl` recipes
+
+For a build whose recipe uses `fetchurl`, the Linux hash still covers the
+GitHub archive **bytes**, not an unpacked NAR or source tree:
 
 ```sh
 archive_url="https://github.com/vpsfreecz/linux/archive/$new_head.tar.gz"
 nix store prefetch-file --json "$archive_url"
 ```
 
-Pin the full `new_head` and returned hash in the candidate catalog build. Realize
-the actual package source to confirm the pin. Do not use `--unpack`. A changed
-final source head requires a new archive hash; keep a single final pin rather
-than intermediate repins.
+Pin the full `new_head` and returned SRI `hash` in the candidate catalog build.
+Do not use `--unpack`. [Realize the selected source](#verify-the-selected-product)
+to confirm the pin. If the Linux commit changes during preparation, recompute
+the hash for its recipe. Keep a single final pin rather than intermediate
+repins; never change a retained pin to get past a fetch failure.
 
 Add a regular `os/packages/linux/catalog/<version>.nix` file. Use the exact
 `X.Y.Z` version as the filename stem and return an attribute set from the
@@ -512,13 +643,20 @@ nix eval --json --impure --expr '
             system.vpsadminos.enableUnstable = unstable;
           } ];
         }).config;
+        src = c.boot.kernelPackage.src;
       in {
         selected = c.boot.kernelVersion;
         buildRevision = c.boot.kernelBuildRevision;
         nixpkgsPin = c.boot.kernelBuild.definition.nixpkgs;
         nixpkgsSource = toString c.boot.kernelBuild.nixpkgsSource;
         linuxVersion = c.boot.kernelPackage.version;
-        linuxSource = toString c.boot.kernelPackage.src;
+        linuxSource = toString src;
+        linuxSourceDrv = src.drvPath;
+        linuxTree = if src ? sourceTree then toString src.sourceTree else null;
+        linuxTreeDrv = if src ? sourceTree then src.sourceTree.drvPath else null;
+        linuxGit = if src ? sourceTree then {
+          inherit (src.sourceTree) url rev outputHash outputHashMode;
+        } else null;
         linuxDrv = c.boot.kernelPackage.drvPath;
         zfsUserSource = toString c.boot.zfsUserPackage.src;
         zfsBuiltinSource = toString c.boot.zfsBuiltinPkg.src;
@@ -527,9 +665,13 @@ nix eval --json --impure --expr '
 '
 ```
 
-Compare the selected entry's Linux revision and archive hash with the evaluated
-source derivation's URL and hash. Check that the requested role resolves to the
-target and confirm the other role and retained entries against the base. For
+Compare the selected entry's Linux revision and source hash with the inputs to
+the evaluated source derivation. For `git-tar`, `linuxGit` must show the
+canonical Git URL, exact revision and catalog SRI with `outputHashMode` set to
+`recursive`. The tree and archive have different derivations. For `fetchurl`,
+compare the URL and fixed-output archive-byte hash. Check that the requested
+role resolves to the target, and confirm the other role and retained entries
+against the base. For
 add-only or explicit-pin checks, add
 `{ boot.kernelVersion = "TARGET"; boot.kernelBuildRevision = 1; }` to the
 evaluated modules with the actual version and revision substituted. Evaluate
@@ -543,10 +685,56 @@ these values at authoring, at review on the final committed head, and again
 after refreshing the integration base. If the pair drifts, resolve it in the
 still-unmerged change and repeat affected source, recipe and product checks.
 
-Realize only `c.boot.kernelPackage.src` from the same system expression with
-`nix build --no-link --impure --expr` to verify the fixed-output archive without
-starting compilation. Preserve the source path/derivation and relevant flake
-inputs. Run Nix formatting and required hooks. For process changes, validate the
+Set `src` and `src_drv` to the intended selection's `linuxSource` and
+`linuxSourceDrv`. Use the same daemon for evaluation, realization and product
+builds. Set `roots` as in the [local build procedure](#build-and-validate-locally).
+For `git-tar`, verify the canonical tree path against the rooted offline seed
+before running this source-only build. For an offline pack, use an isolated
+store with the pack tools and verified tree available, no network or
+substituters, and confirm the plan builds only the archive. Do not pack the
+local fetcher directly: the shared kernel and livepatch consumers must use
+the exact archive produced by the canonical derivation.
+
+```sh
+(
+    set -eu
+    nix-store --realise "$src_drv" --add-root "$roots/linux-source" --indirect
+    test "$(readlink -f "$roots/linux-source")" = "$src"
+    test -f "$src"
+    test ! -L "$src"
+    test ! -x "$src"
+    nix hash file --sri --type sha256 "$src"
+    nix path-info --json --json-format 1 "$src"
+    refs=$(nix-store --query --references "$src")
+    test -z "$refs"
+)
+```
+
+Stop on failure. With `git-tar`, verify the gzip stream with `gzip -t "$src"`.
+Before extracting, inspect `tar -tvzf "$src"` for a single `linux-<rev>/` root
+and only files, directories and symlinks within it. Reject duplicate paths,
+absolute paths and links that escape the root. Then extract as an
+unprivileged user and compare the extracted tree with the catalog pin:
+
+```sh
+(
+    set -eu
+    unpacked=$(mktemp -d "$roots/unpacked.XXXXXX")
+    tar -xzf "$src" -C "$unpacked"
+    extracted_hash=$(nix hash path --sri --type sha256 "$unpacked/linux-$new_head")
+    test "$extracted_hash" = "$tree_hash"
+)
+```
+
+When establishing or changing the recipe, verify that two independent builds
+from the same verified tree produce identical archive bytes; another
+realization of an existing output is not a rebuild. The tar is
+an ordinary derivation, not a second fixed-output pin. Record its derivation,
+output, size, flat hash, NAR hash and references. For `fetchurl`, require the
+flat hash to match the catalog pin. For cache seeding, publish only the exact
+verified archive through the [binary cache procedure](binary-cache.md#kernel-source-archives).
+
+Run Nix formatting and required hooks. For process changes, validate the
 skill using skill-creator's `quick_validate.py`, inspect metadata, links and
 examples, and run `make doc` in the declared environment.
 
@@ -558,20 +746,9 @@ history/migration provenance in that review.
 The kernel workflow derives its matrix from every `lib.kernelBuilds` entry and
 both built-in/external ZFS modes. Pushes to any branch trigger it when the changed
 paths match the filters in `.github/workflows/kernels.yml`. Each job builds and
-uploads a separate toplevel for its selected kernel build and ZFS mode. Evaluate
-the generated target output, then build the exact pinned closure using the
-existing entry point:
-
-```sh
-kernel_output_version=$(printf '%s' "$target_version" | tr '.-' '__')
-kernel_build_revision=1
-kernel_output="ci-toplevel-kernel-$kernel_output_version-r$kernel_build_revision"
-nix eval --raw ".#$kernel_output.drvPath"
-make OUTPUT="$kernel_output" toplevel
-# External ZFS uses the same selected revision:
-make OUTPUT="$kernel_output-external-zfs" toplevel
-```
-
+uploads a separate toplevel for its selected kernel build and ZFS mode. Use the
+[local build procedure](#build-and-validate-locally) to evaluate the plan and
+root the exact output before testing.
 The version-only `ci-toplevel-kernel-X_Y_Z` name remains a build-1 built-in alias.
 Canonical cache profiles include version, build revision and ZFS mode; this change
 does not delete older unqualified profile generations.
@@ -583,6 +760,8 @@ compiler/binutils, direct native/build/module dependencies and local patches.
 When livepatching is enabled in that selected configuration, it also roots the
 selected kpatch builder, source and direct inputs. Ordinary closure copying then
 carries those references through the existing signed cache/profile mechanism.
+For `git-tar`, the source link keeps the canonical tar, not the build-only
+Git tree. Root the tree separately and retain its Git provenance and backup.
 
 Each CI toplevel retains the build inputs for its selected kernel and ZFS mode.
 Per-kernel CI systems disable the livepatch service, so caching these inputs does
@@ -634,8 +813,10 @@ are a rollback path only while new persisted state and ZFS pool features remain
 compatible; do not enable new pool features as part of a kernel-only update.
 
 The reviewed and verified version branch completes Linux source publication. The
-OS catalog continues to pin the full immutable Linux commit and archive-byte
-hash, never the moving branch name. OS integration and other repositories retain
+OS catalog continues to pin the full immutable Linux commit and the hash for
+its selected recipe, never the moving branch name. For `git-tar`, keep the
+reviewed Git objects and exact OS recipe and lock so the same archive can be
+rebuilt. Recover the original build rather than repinning a retained slot. OS integration and other repositories retain
 their own explicit approval, final-head review and check requirements. Deployment
 is a separate action. Tune this process from demonstrated execution gaps and
 keep individual run results in the tracker.
