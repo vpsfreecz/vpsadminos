@@ -328,6 +328,49 @@ def moves_undeployed_6_12_122_patch_to_linux(before, after, old_files, new_files
     )
 
 
+def replaces_undeployed_6_12_123_build(before, after, old_files, new_files):
+    # Replace the unused v2 build with the patched Git tree and its tar recipe.
+    path = "os/packages/linux/catalog/6.12.123.nix"
+    recipe = "os/packages/linux/recipes/git-tar"
+    # The base may not use git-tar yet, so retained-file checks cannot pin it.
+    recipe_blobs = {
+        "environment.nix": "6488a91df5e66c3ae125ca1239f37355e1a89a1b",
+        "policy.json": "4a3808c02234a4e2af55da5aabb34c3b97067411",
+        "source.nix": "07100738d1869c7e39eca0bbab1ac06f53a593ad",
+    }
+    original = normalized_build({
+        "recipe": "v2",
+        "rev": "3a5b415a9f267ea289cb5b208c2f5ffe9f1ec1df",
+        "sha256": "sha256-L2QtUa+UTFAjVgPHKfh/b/C88Xz8oONxFDcAOVGAzN4=",
+        "nixpkgs": {
+            "rev": "278fc0985ac9e8660f513971a9192699f0b63dd1",
+            "narHash": "sha256-UgwRsfGoNoMjKFOyAY/xWPsF2XcxUUAt54h///W4ceU=",
+        },
+        "zfs": {
+            "rev": "481845fca6ae3f61ca2262c1a5693a58ae364650",
+            "sha256": "sha256-/zeZH5EJYa0zaNcbMUoeHp6UnHNAMUrjgok/VgWI88A=",
+            "patches": ["os/packages/zfs/zfs235-free-account.patch"],
+        },
+    })
+    return (
+        old_files.get(path) == ("100644", "blob", "23921f27bca569ddf809e1428de81b3d33789f76")
+        and new_files.get(path) == ("100644", "blob", "2bbe16f4f0d19d23d0e7ae56ffaebc535e1a19d7")
+        and all(new_files.get(f"{recipe}/{name}") == ("100644", "blob", blob)
+                for name, blob in recipe_blobs.items())
+        and before == original
+        and {
+            **original,
+            "recipe": "git-tar",
+            "rev": "22b531a15b21fb6631fecb059e1684163570d626",
+            "sha256": "sha256-UzAMrVkPgGahunRXXo0C4oI0+9OSNbEgD5rETRC37/0=",
+            "nixpkgs": {
+                "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
+                "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
+            },
+        } == after
+    )
+
+
 def compare(previous, current, old_files, new_files):
     for key in sorted(previous.keys() & current.keys()):
         before, after = previous[key], current[key]
@@ -351,14 +394,17 @@ def compare(previous, current, old_files, new_files):
                 replacement = normalized_build(new_builds[revision])
                 removed_paths = set()
                 if original != replacement:
-                    if not (
-                        key == "6.12.122"
-                        and revision == "1"
-                        and old_builds.keys() == new_builds.keys() == {"1"}
+                    only_revision_one = revision == "1" and old_builds.keys() == new_builds.keys() == {"1"}
+                    if (
+                        only_revision_one and key == "6.12.122"
                         and moves_undeployed_6_12_122_patch_to_linux(original, replacement, old_files, new_files)
                     ):
+                        removed_paths = {GCC16_PATCH}
+                    elif not (
+                        only_revision_one and key == "6.12.123"
+                        and replaces_undeployed_6_12_123_build(original, replacement, old_files, new_files)
+                    ):
                         raise ValueError(f"{key}.builds.{revision} is immutable; add a new revision")
-                    removed_paths = {GCC16_PATCH}
                 paths.update(build_paths(build, old_files) - removed_paths)
         for path in sorted(paths):
             if old_files.get(path) != new_files.get(path):
