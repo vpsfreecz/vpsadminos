@@ -42,6 +42,7 @@ module TestRunner
       test_path, script_name = path.split('#')
 
       test = @test_list.by_path(test_path)
+      raise "Test #{test_path} has no scripts available for this configuration" if test.test_scripts.empty?
 
       if script_name
         script = test.test_scripts[script_name]
