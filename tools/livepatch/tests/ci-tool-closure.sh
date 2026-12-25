@@ -237,10 +237,12 @@ done
   fail 'qualification matrix source changed'
 [[ $(grep -Ec '^    continue-on-error: false$' "$qualify_job") -eq 1 ]] ||
   fail 'qualification row failure policy changed'
-[[ $(grep -Ec '^      fail-fast: true$' "$affected_job") -eq 1 ]] ||
-  fail 'affected regression failure policy changed'
-[[ $(grep -Ec '^      max-parallel: 1$' "$affected_job") -eq 1 ]] ||
-  fail 'affected regression matrix is no longer serial'
+[[ $(grep -Ec '^      fail-fast: false$' "$affected_job") -eq 1 ]] ||
+  fail 'affected regression matrix must keep later rows schedulable'
+[[ $(grep -Ec '^      max-parallel:' "$affected_job") -eq 0 ]] ||
+  fail 'affected regression matrix must use default runner scheduling'
+[[ $(grep -Fxc '      TEST_STATE_ORDINARY_ROW: o${{ strategy.job-index }}' "$affected_job") -eq 1 ]] ||
+  fail 'affected regression matrix must scope test state to each job index'
 [[ $(grep -Fc "    if: \${{ always() && needs.discover.outputs.selected-sets != '0' }}" "$results_job") -eq 1 ]] ||
   fail 'result closure no longer runs after qualification failure'
 [[ $(grep -Ec '^      - qualify$' "$results_job") -eq 1 ]] ||
