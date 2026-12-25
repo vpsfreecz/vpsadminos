@@ -198,6 +198,18 @@ let
         };
         target = configured.kernelTarget;
       };
+      expectedHistoricalStack = [
+        {
+          release = "6.12.48.1";
+          releaseOrdinal = 1;
+          payloadRevision = 2;
+        }
+        {
+          release = "6.12.48.2";
+          releaseOrdinal = 2;
+          payloadRevision = 1;
+        }
+      ];
       batch = (builtins.head normalized).batch;
       managerConfig = auditJSON config.system.build.livePatchManagerConfig.text;
       monitor = auditJSON config.environment.etc."vpsadminos/livepatch-monitor.json".text;
@@ -223,10 +235,17 @@ let
     assert
       binding.kernelVersion != "6.12.48"
       || (
-        batch.release == "6.12.48.1"
-        && batch.releaseOrdinal == 1
-        && batch.payloadRevision == 2
-        && builtins.length normalized == 1
+        map (unit: {
+          inherit (unit.batch) release releaseOrdinal payloadRevision;
+        }) normalized == expectedHistoricalStack
+        &&
+          map (entry: {
+            inherit (entry) release ordinal;
+            moduleName = (builtins.head entry.variants).name;
+          }) managerConfig.batches == map (unit: {
+            inherit (unit.batch) release moduleName;
+            ordinal = unit.batch.releaseOrdinal;
+          }) normalized
       );
     assert
       map toString config.system.extraDependencies

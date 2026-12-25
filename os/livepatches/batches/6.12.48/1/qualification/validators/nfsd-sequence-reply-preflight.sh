@@ -100,6 +100,7 @@ qualification=$(livepatch_context "$plan" "$capture" "$row_id")
 row=$(jq -cer '.row' <<<"$qualification")
 planned_set=$(jq -cer '.planSet' <<<"$qualification")
 captured_set=$(jq -cer '.capturedSet' <<<"$qualification")
+bindings=$(jq -cer '.bindings' <<<"$qualification")
 
 jq -e '
   .scope == "fix" and .role == "operation-safety"
@@ -115,11 +116,19 @@ jq -e '
 ' <<<"$row" >/dev/null
 
 jq -e '
-  .kernelVersion == "6.12.48" and .tipRelease == "6.12.48.1"
-  and (.members | length) == 1
-  and .members[0].release == .tipRelease
-  and .members[0].kernelVersion == .kernelVersion
-  and (.oracleIds | index("nfsd-sequence-operation-safety")) != null
+  . as $set
+  | .kernelVersion == "6.12.48" and .targetRequirements.kernelBuildRevision == 1
+    and (.members | length) > 0 and .members[0].payloadRevision == 2
+    and .tipRelease == .members[-1].release
+    and (.oracleIds | index("nfsd-sequence-operation-safety")) != null
+    and all(.members | to_entries[];
+      .key as $index | .value
+      | .kernelVersion == $set.kernelVersion
+        and .releaseOrdinal == ($index + 1)
+        and .release == "\($set.kernelVersion).\($index + 1)"
+        and has("predecessorRelease")
+        and .predecessorRelease == (if $index == 0 then null else $set.members[$index - 1].release end)
+        and (.payloadRevision | type == "number" and floor == . and . >= 1))
 ' <<<"$planned_set" >/dev/null
 
 grep -F '1 tests successful' "$runner_log" >/dev/null || fail "runner summary is missing"
@@ -143,24 +152,46 @@ chmod 0600 "$marker_tmp" "$result_tmp"
 printf '%s\n' "$marker_json" > "$marker_tmp"
 jq -es 'length == 1 and (.[0] | type == "object")' "$marker_tmp" >/dev/null
 
-jq -e --argjson row "$row" --argjson set "$planned_set" --argjson captured "$captured_set" '
+jq -e --argjson row "$row" --argjson set "$planned_set" \
+  --argjson captured "$captured_set" --argjson bindings "$bindings" '
   def counter: type == "number" and floor == . and . > 0;
-  .schemaVersion == 1 and .oracleId == "nfsd-sequence-operation-safety"
-  and .rowId == $row.rowId and .setId == $row.setId
-  and .platformId == $row.platformId and .runnerClass == $row.runnerClass
-  and .release == $set.tipRelease and .nativeRelease == $set.kernelVersion
-  and .identity == $captured.members[0].identity
-  and .workload.protocol == "4.1" and .workload.transport == "tcp"
-  and .workload.mounts == 1 and .workload.freshMounts == 2
-  and .workload.continuous == true
-  and (.workload.integritySha256 | type == "string" and test("^[0-9a-f]{64}$"))
-  and (.workload.progress | [.native, .forward, .beforeReverse, .reverse, .final] | all(counter))
-  and (.workload.progress | .native < .forward and .forward < .beforeReverse
-    and .beforeReverse < .reverse and .reverse <= .final)
-  and .forward == {enabled: 1, transition: 0, replace: 0, release: $set.tipRelease}
-  and .reverse == {moduleRemoved: true, release: $set.kernelVersion}
-  and .cleanup == {workerStopped: true, mountsRemoved: true, serverStopped: true}
-  and .kernelHealth == "clean"
+  def release($names; $depth): if $depth == 0 then $set.kernelVersion else $names[$depth - 1] end;
+  def step($names; $direction; $ord; $depth; $checksum): {
+    direction: $direction, ordinal: $ord, release: release($names; $depth),
+    activeReleases: $names[:$depth], integritySha256: $checksum
+  };
+  ($set.members | length) as $depth
+  | [$set.members[].release] as $releases
+  | [$captured.members[].identity.moduleName] as $names
+  | .workload.integritySha256 as $checksum
+  | .workload.progress as $progress
+  | .steps as $steps
+  | .schemaVersion == 2 and .oracleId == "nfsd-sequence-operation-safety"
+    and .rowId == $row.rowId and .setId == $row.setId
+    and .platformId == $row.platformId and .runnerClass == $row.runnerClass
+    and .release == $set.tipRelease and .nativeRelease == $set.kernelVersion
+    and .bindings == $bindings
+    and ($names | length) == ($names | unique | length)
+    and all($names[]; test("^[a-zA-Z0-9_]+$"))
+    and .members == [$set.members | to_entries[] | .key as $i | .value | {
+      ordinal: .releaseOrdinal, release, payloadRevision, identity: $captured.members[$i].identity
+    }]
+    and .workload.protocol == "4.1" and .workload.transport == "tcp"
+    and .workload.mounts == 1 and .workload.freshMounts == (2 * $depth)
+    and .workload.continuous == true
+    and ($checksum | type == "string" and test("^[0-9a-f]{64}$"))
+    and ($steps | type == "array")
+    and [$steps[] | del(.operations)] == (
+      [range(1; $depth + 1) as $i | step($releases; "load"; $i; $i; $checksum)]
+      + [range($depth; 0; -1) as $i | step($releases; "unload"; $i; $i - 1; $checksum)]
+    )
+    and ([$progress.native, $progress.beforeReverse, $progress.final, $steps[].operations] | all(counter))
+    and ($steps[$depth - 1].operations < $progress.beforeReverse and $progress.beforeReverse < $steps[$depth].operations)
+    and ([$progress.native, $steps[].operations] as $counts
+      | all(range(1; $counts | length); . as $i | $counts[$i - 1] < $counts[$i]))
+    and $steps[-1].operations <= $progress.final
+    and .cleanup == {workerStopped: true, mountsRemoved: true, serverStopped: true}
+    and .kernelHealth == "clean"
 ' "$marker_tmp" >/dev/null
 
 jq -n --argjson row "$row" \
@@ -171,7 +202,7 @@ jq -n --argjson row "$row" \
     validator: {
       id: "nfsd-sequence-operation-safety", status: "accepted",
       markerSha256: $markerSha256, platformId: $marker[0].platformId,
-      progress: $marker[0].workload.progress,
+      progress: $marker[0].workload.progress, steps: $marker[0].steps,
       integritySha256: $marker[0].workload.integritySha256
     }
   }' > "$result_tmp"

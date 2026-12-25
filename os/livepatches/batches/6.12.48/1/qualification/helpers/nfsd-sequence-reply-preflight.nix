@@ -19,6 +19,21 @@ let
   rubyJson = import ../../../../../../../tests/suite/kernel/livepatch-ruby-json.nix {
     inherit (pkgs) lib;
   };
+  localCheckTimeout = 15;
+  checkpointTimeout = 30;
+  transitionTimeout = 240;
+  freshTimeout = 90;
+  stopTimeout = 60;
+  memberCount = builtins.length qualification.planSet.members;
+  # Reserve both checkpoint calls and the wait loop's last retry/sleep.
+  checkpointBudget = 2 * checkpointTimeout + 2;
+  # Each transition checks five server and three client predicates, plus
+  # at most seven server commands per member (all active is the worst case).
+  cycleBudget =
+    transitionTimeout + freshTimeout + checkpointBudget + localCheckTimeout * (8 + 7 * memberCount);
+  # Start, initial and pre-reverse checkpoints, stop/integrity and slack.
+  workerBudget =
+    2 * memberCount * cycleBudget + localCheckTimeout + 2 * checkpointBudget + stopTimeout + 120;
   operationTool = pkgs.writeShellScriptBin "nfsd-sequence-operation" ''
     set -euo pipefail
     state=/run/nfsd-sequence-operation
@@ -54,6 +69,10 @@ let
 
     monotonic_seconds() {
       awk '{ print int($1) }' /proc/uptime
+    }
+
+    before_deadline() {
+      test "$(monotonic_seconds)" -lt "$1" || fail "workload deadline exceeded"
     }
 
     readiness_snapshot() {
@@ -124,29 +143,41 @@ let
         ;;
       worker)
         operations=0
-        deadline=$((SECONDS + 600))
-        trap 'status failed "$operations" -' ERR
+        trap 'if test "$?" -ne 0; then status failed "$operations" - || :; fi' EXIT
+        started=$(monotonic_seconds)
+        deadline=$((started + ${toString workerBudget}))
+        printf '%s\n' "$deadline" > "$state/deadline"
         while test ! -e "$state/stop"; do
-          test "$SECONDS" -lt "$deadline" || fail "workload deadline exceeded"
+          before_deadline "$deadline"
           mounted
           printf 'ordinary-nfs-operation-%08d\n' "$operations" > "$state/payload"
           dd if="$state/payload" of="$mount_main/operation.tmp" conv=fsync status=none
           mv -T "$mount_main/operation.tmp" "$mount_main/operation"
           cmp "$state/payload" "$mount_main/operation"
           integrity
+          before_deadline "$deadline"
           operations=$((operations + 1))
           status running "$operations" "$actual"
           sleep 0.05
         done
         integrity
+        before_deadline "$deadline"
         status stopped "$operations" "$actual"
         ;;
       checkpoint)
         mounted
-        kill -0 "$(cat "$state/pid")" || fail "worker stopped"
+        pid=$(cat "$state/pid")
+        kill -0 "$pid" || fail "worker stopped"
         grep -Fx 'status=running' "$state/status" >/dev/null
+        deadline=$(cat "$state/deadline")
+        before_deadline "$deadline"
         integrity
-        cat "$state/status"
+        # Admit one status snapshot taken after the integrity read.
+        record=$(cat "$state/status")
+        [[ "$record" == status=running$'\n'* ]] || fail "worker is not running"
+        kill -0 "$pid" || fail "worker stopped"
+        before_deadline "$deadline"
+        printf '%s\n' "$record"
         ;;
       fresh)
         mounted
@@ -190,8 +221,14 @@ let
     plan_set = @qualification.fetch('planSet')
     captured_set = @qualification.fetch('capturedSet')
     expect(plan_set.fetch('kernelVersion')).to eq('6.12.48')
-    expect(plan_set.fetch('members').length).to eq(1)
-    expect(captured_set.fetch('members').length).to eq(plan_set.fetch('members').length)
+    expect(plan_set.fetch('targetRequirements').fetch('kernelBuildRevision')).to eq(1)
+    native_release = plan_set.fetch('kernelVersion')
+    planned_members = plan_set.fetch('members')
+    captured_members = captured_set.fetch('members')
+    expect(captured_members.map { |member| member.fetch('release') }).to eq(planned_members.map { |member| member.fetch('release') })
+    raise 'empty qualification prefix' if planned_members.empty?
+    expect(plan_set.fetch('tipRelease')).to eq(planned_members.last.fetch('release'))
+    expect(planned_members.first.fetch('payloadRevision')).to eq(2)
     expect(ROW.fetch('scope')).to eq('fix')
     expect(ROW.fetch('role')).to eq('operation-safety')
     expect(ROW.fetch('oracleIds')).to eq(['nfsd-sequence-operation-safety'])
@@ -199,36 +236,53 @@ let
     expect(ROW.fetch('runnerClass')).to eq('amd-livepatch')
     expect(ROW.fetch('supported')).to eq(true)
 
-    member = captured_set.fetch('members').fetch(0)
-    planned_member = plan_set.fetch('members').fetch(0)
-    expect(planned_member.fetch('kernelVersion')).to eq(plan_set.fetch('kernelVersion'))
-    expect(member.fetch('release')).to eq(planned_member.fetch('release'))
-    expect(member.fetch('release')).to eq('6.12.48.1')
-    identity = member.fetch('identity')
-    expect(identity.keys.sort).to eq(%w[
-      closureSha256 flakeLockSha256 inputDigest inspectionSha256 manifestSha256
-      module moduleName moduleSha256 producer sourceRevision targetId vermagic
-    ].sort)
-    module_name = identity.fetch('moduleName')
-    module_shell = Shellwords.escape(module_name)
-    patch_dir = "/sys/kernel/livepatch/#{module_name}"
-    evidence = "#{Shellwords.escape(identity.fetch('producer'))}/share/vpsadminos-livepatch"
+    members = planned_members.each_with_index.map do |planned, index|
+      ordinal = index + 1
+      release = "#{native_release}.#{ordinal}"
+      expect(planned.values_at('kernelVersion', 'releaseOrdinal', 'release', 'predecessorRelease')).to eq(
+        [native_release, ordinal, release, index.zero? ? nil : planned_members[index - 1].fetch('release')]
+      )
+      revision = planned.fetch('payloadRevision')
+      raise 'invalid payload revision' unless revision.is_a?(Integer) && revision.positive?
+      identity = captured_members.fetch(index).fetch('identity')
+      expect(identity.keys.sort).to eq(%w[
+        closureSha256 flakeLockSha256 inputDigest inspectionSha256 manifestSha256
+        module moduleName moduleSha256 producer sourceRevision targetId vermagic
+      ].sort)
+      { 'ordinal' => ordinal, 'release' => release, 'payloadRevision' => revision, 'identity' => identity }
+    end
+    names = members.map { |member| member.fetch('identity').fetch('moduleName') }
+    raise 'invalid or repeated captured module name' unless names.uniq == names && names.all? { |name| /\A[a-zA-Z0-9_]+\z/.match?(name) }
+
     vendor = machine.succeeds("awk -F: '/vendor_id/{gsub(/ /, \"\", $2); print $2; exit}' /proc/cpuinfo")[1].strip
     expect(vendor).to eq('AuthenticAMD')
+    members.each do |member|
+      identity = member.fetch('identity')
+      evidence = "#{Shellwords.escape(identity.fetch('producer'))}/share/vpsadminos-livepatch"
+      batch = JSON.generate({ release: member.fetch('release'), releaseOrdinal: member.fetch('ordinal'), payloadRevision: member.fetch('payloadRevision') })
+      module_name, target_id, input_digest = identity.values_at('moduleName', 'targetId', 'inputDigest').map { |value| Shellwords.escape(value) }
+      machine.all_succeed(
+        "test \"$(sha256sum #{Shellwords.escape(identity.fetch('module'))} | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('moduleSha256'))}",
+        "test \"$(sha256sum #{evidence}/manifest.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('manifestSha256'))}",
+        "test \"$(sha256sum #{evidence}/inspection.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('inspectionSha256'))}",
+        "test \"$(sha256sum #{evidence}/closure.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('closureSha256'))}",
+        "jq -e --argjson batch #{Shellwords.escape(batch)} --arg name #{module_name} --arg target #{target_id} --arg digest #{input_digest} '.batch == $batch and .moduleName == $name and .kernelTarget.id == $target and .inputDigest == $digest and .mode == \"additive\"' #{evidence}/manifest.json",
+        "jq -e '.matches == true and .mismatches == {}' #{evidence}/closure.json",
+        "jq -e --arg name #{module_name} '.module.name == $name and .buildInvocation.nonReplaceRequested == true' #{evidence}/inspection.json",
+      )
+    end
     machine.all_succeed(
-      "test \"$(sha256sum #{Shellwords.escape(identity.fetch('module'))} | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('moduleSha256'))}",
-      "test \"$(sha256sum #{evidence}/manifest.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('manifestSha256'))}",
-      "test \"$(sha256sum #{evidence}/inspection.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('inspectionSha256'))}",
-      "test \"$(sha256sum #{evidence}/closure.json | cut -d' ' -f1)\" = #{Shellwords.escape(identity.fetch('closureSha256'))}",
-      "jq -e '.matches == true and .mismatches == {}' #{evidence}/closure.json",
-      "jq -e --arg name #{module_shell} '.module.name == $name and .buildInvocation.nonReplaceRequested == true' #{evidence}/inspection.json",
       'test "$(uname -r)" = 6.12.48',
-      "test ! -e #{Shellwords.escape(patch_dir)} && test ! -e /sys/module/#{module_shell}",
       'sv check nfsd',
     )
 
-    def nfsd_inventory(machine, module_name, state, current_release)
-      data = JSON.parse(machine.succeeds('live-patches status --json')[1])
+    def nfsd_release(members, depth, native_release)
+      depth.zero? ? native_release : members.fetch(depth - 1).fetch('release')
+    end
+
+    def nfsd_inventory(machine, members, depth, native_release)
+      current_release = nfsd_release(members, depth, native_release)
+      data = JSON.parse(machine.succeeds('live-patches status --json', timeout: ${toString localCheckTimeout})[1])
       expected_keys = %w[
         complete currentRelease errors expectedRelease kind modules schemaVersion
       ]
@@ -237,32 +291,75 @@ let
       raise 'manager status reported errors' unless data.fetch('errors') == []
       raise 'manager release mismatch' unless data.values_at('currentRelease', 'expectedRelease') == [current_release, current_release]
 
-      rows = data.fetch('modules')
-      raise 'unexpected manager inventory' unless rows.length == 1
-      expected = {
-        'ordinal' => 1,
-        'release' => '6.12.48.1',
-        'module' => module_name,
-        'configured' => true,
-        'present' => state == 'active',
-        'enabled' => state == 'active' ? 1 : 'missing',
-        'transition' => state == 'active' ? 0 : 'missing',
-        'replace' => state == 'active' ? 0 : 'missing',
-        'state' => state,
-        'canonicalModule' => module_name,
-        'acceptedVariant' => 'canonical',
-      }
-      raise 'manager inventory does not equal the captured module state' unless rows.fetch(0) == expected
-      data
+      expected = members.map do |member|
+        ordinal, release = member.values_at('ordinal', 'release')
+        module_name = member.fetch('identity').fetch('moduleName')
+        active = ordinal <= depth
+        {
+          'ordinal' => ordinal,
+          'release' => release,
+          'module' => module_name,
+          'configured' => true,
+          'present' => active,
+          'enabled' => active ? 1 : 'missing',
+          'transition' => active ? 0 : 'missing',
+          'replace' => active ? 0 : 'missing',
+          'state' => active ? 'active' : 'configured-not-loaded',
+          'canonicalModule' => module_name,
+          'acceptedVariant' => 'canonical',
+        }
+      end
+      raise 'manager inventory does not equal the captured module state' unless data.fetch('modules') == expected
     end
 
-    def nfsd_progress(client, previous = 0)
+    def nfsd_local_checks(machine, *commands)
+      commands.each { |command| machine.succeeds(command, timeout: ${toString localCheckTimeout}) }
+    end
+
+    def nfsd_prefix(machine, members, depth, native_release, boot_tree)
+      nfsd_inventory(machine, members, depth, native_release)
+      release = nfsd_release(members, depth, native_release)
+      nfsd_local_checks(
+        machine,
+        "test \"$(uname -r)\" = #{Shellwords.escape(release)}",
+        'sv check nfsd',
+      )
+      expect(nfsd_boot_tree(machine)).to eq(boot_tree)
+      members.each do |member|
+        name = Shellwords.escape(member.fetch('identity').fetch('moduleName'))
+        patch = "/sys/kernel/livepatch/#{name}"
+        link = "/lib/modules/#{Shellwords.escape(member.fetch('release'))}"
+        if member.fetch('ordinal') <= depth
+          nfsd_local_checks(
+            machine,
+            "test -d /sys/module/#{name}",
+            "test \"$(cat #{patch}/enabled)\" = 1",
+            "test \"$(cat #{patch}/transition)\" = 0",
+            "test \"$(cat #{patch}/replace)\" = 0",
+            "test -L #{link}",
+          )
+          expect(machine.succeeds("readlink #{link}", timeout: ${toString localCheckTimeout})[1].strip).to eq(boot_tree.fetch(1))
+          expect(machine.succeeds("readlink -e #{link}", timeout: ${toString localCheckTimeout})[1].strip).to eq(boot_tree.fetch(1))
+        else
+          nfsd_local_checks(
+            machine,
+            "test ! -e #{patch} && test ! -e /sys/module/#{name}",
+            "test ! -e #{link} && test ! -L #{link}",
+          )
+        end
+      end
+    end
+
+    def nfsd_progress(client, checksum, previous = 0)
       client.wait_until_succeeds(
         "nfsd-sequence-operation checkpoint | awk -F= '/^operations=/{if ($2 > #{previous}) ok=1} END {exit !ok}'",
-        timeout: 30,
+        timeout: ${toString checkpointTimeout},
       )
-      checkpoint = client.succeeds('nfsd-sequence-operation checkpoint')[1]
-      Integer(checkpoint.match(/^operations=([0-9]+)$/).captures.fetch(0), 10)
+      checkpoint = client.succeeds('nfsd-sequence-operation checkpoint', timeout: ${toString checkpointTimeout})[1]
+      expect(checkpoint.match(/^checksum=([0-9a-f]{64})$/).captures.fetch(0)).to eq(checksum)
+      operations = Integer(checkpoint.match(/^operations=([0-9]+)$/).captures.fetch(0), 10)
+      raise 'operations did not advance' unless operations > previous
+      operations
     end
 
     def nfsd_server_snapshot(server, phase)
@@ -280,7 +377,8 @@ let
     end
 
     def nfsd_client_native(client)
-      client.all_succeed(
+      nfsd_local_checks(
+        client,
         'test "$(uname -r)" = ${stableKernelVersion}',
         "grep -F '\"kernelSourceRevision\":\"${stableKernel.rev}\"' /etc/vpsadminos/security-evidence.json",
         'test ! -d /sys/kernel/livepatch || test -z "$(ls -A /sys/kernel/livepatch)"',
@@ -288,16 +386,15 @@ let
     end
 
     def nfsd_boot_tree(server)
-      booted = server.succeeds('readlink -e /run/booted-system')[1].strip
-      native = server.succeeds('readlink -e /run/booted-system/kernel-modules/lib/modules/6.12.48')[1].strip
+      booted = server.succeeds('readlink -e /run/booted-system', timeout: ${toString localCheckTimeout})[1].strip
+      native = server.succeeds('readlink -e /run/booted-system/kernel-modules/lib/modules/6.12.48', timeout: ${toString localCheckTimeout})[1].strip
       raise 'booted generation is not immutable' unless booted.match?(%r{\A/nix/store/[^/]+\z})
       raise 'native module tree is not immutable' unless native.match?(%r{\A/nix/store/[^/]+/lib/modules/6\.12\.48\z})
       [booted, native]
     end
 
     boot_tree = nfsd_boot_tree(machine)
-    machine.succeeds('test ! -e /lib/modules/6.12.48.1 && test ! -L /lib/modules/6.12.48.1')
-    nfsd_inventory(machine, module_name, 'configured-not-loaded', '6.12.48')
+    nfsd_prefix(machine, members, 0, native_release, boot_tree)
     dmesg_start = machine.succeeds('dmesg | wc -l')[1].to_i
     nfs_client.start
     nfs_client.wait_until_online
@@ -312,41 +409,36 @@ let
     end
     nfsd_server_snapshot(machine, 'after-prepare')
     checksum = prepared.match(/^checksum=([0-9a-f]{64})$/).captures.fetch(0)
-    nfs_client.succeeds('nfsd-sequence-operation start')
-    native_progress = nfsd_progress(nfs_client)
-
-    machine.succeeds('live-patches load 1', timeout: 240)
-    machine.all_succeed(
-      "test \"$(cat #{Shellwords.escape(patch_dir)}/enabled)\" = 1",
-      "test \"$(cat #{Shellwords.escape(patch_dir)}/transition)\" = 0",
-      "test \"$(cat #{Shellwords.escape(patch_dir)}/replace)\" = 0",
-      'test "$(uname -r)" = 6.12.48.1',
-      'sv check nfsd',
-    )
-    expect(nfsd_boot_tree(machine)).to eq(boot_tree)
-    expect(machine.succeeds('readlink -e /lib/modules/6.12.48.1')[1].strip).to eq(boot_tree.fetch(1))
-    nfsd_inventory(machine, module_name, 'active', '6.12.48.1')
-    nfsd_client_native(nfs_client)
-    forward_progress = nfsd_progress(nfs_client, native_progress)
-    nfs_client.succeeds('nfsd-sequence-operation fresh', timeout: 90)
-    before_reverse = nfsd_progress(nfs_client, forward_progress)
-
-    machine.succeeds('live-patches unload 1', timeout: 240)
-    machine.all_succeed(
-      "test ! -e #{Shellwords.escape(patch_dir)} && test ! -e /sys/module/#{module_shell}",
-      'test "$(uname -r)" = 6.12.48',
-      'sv check nfsd',
-    )
-    expect(nfsd_boot_tree(machine)).to eq(boot_tree)
-    machine.succeeds('test ! -e /lib/modules/6.12.48.1 && test ! -L /lib/modules/6.12.48.1')
-    nfsd_inventory(machine, module_name, 'configured-not-loaded', '6.12.48')
-    nfsd_client_native(nfs_client)
-    reverse_progress = nfsd_progress(nfs_client, before_reverse)
-    nfs_client.succeeds('nfsd-sequence-operation fresh', timeout: 90)
-    stopped = nfs_client.succeeds('nfsd-sequence-operation stop', timeout: 60)[1]
+    nfs_client.succeeds('nfsd-sequence-operation start', timeout: ${toString localCheckTimeout})
+    native_progress = nfsd_progress(nfs_client, checksum)
+    progress = native_progress
+    steps = []
+    before_reverse = nil
+    [["load", members], ["unload", members.reverse]].each do |direction, order|
+      order.each do |member|
+        ordinal = member.fetch('ordinal')
+        depth = direction == 'load' ? ordinal : ordinal - 1
+        machine.succeeds("live-patches #{direction} #{ordinal}", timeout: ${toString transitionTimeout})
+        nfsd_prefix(machine, members, depth, native_release, boot_tree)
+        nfsd_client_native(nfs_client)
+        progress = nfsd_progress(nfs_client, checksum, progress)
+        nfs_client.succeeds('nfsd-sequence-operation fresh', timeout: ${toString freshTimeout})
+        steps << {
+          direction: direction, ordinal: ordinal, release: nfsd_release(members, depth, native_release),
+          activeReleases: members.take(depth).map { |entry| entry.fetch('release') }, operations: progress,
+          integritySha256: checksum,
+        }
+        if direction == 'load' && depth == members.length
+          # Preserve the singleton oracle's extra progress check before the first removal.
+          progress = nfsd_progress(nfs_client, checksum, progress)
+          before_reverse = progress
+        end
+      end
+    end
+    stopped = nfs_client.succeeds('nfsd-sequence-operation stop', timeout: ${toString stopTimeout})[1]
     expect(stopped.match(/^checksum=([0-9a-f]{64})$/).captures.fetch(0)).to eq(checksum)
     final_progress = Integer(stopped.match(/^operations=([0-9]+)$/).captures.fetch(0), 10)
-    expect(final_progress).to be >= reverse_progress
+    expect(final_progress).to be >= progress
     nfs_client.succeeds('nfsd-sequence-operation cleanup', timeout: 120)
     machine.all_succeed(
       'timeout 30 exportfs -ua',
@@ -360,22 +452,17 @@ let
     expect(machine.succeeds("dmesg | tail -n +#{dmesg_start + 1}")[1]).not_to match(noise)
     expect(nfs_client.succeeds("dmesg | tail -n +#{client_dmesg_start + 1}")[1]).not_to match(noise)
     marker = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       oracleId: 'nfsd-sequence-operation-safety',
       platformId: ROW.fetch('platformId'), runnerClass: ROW.fetch('runnerClass'),
       rowId: ROW.fetch('rowId'), setId: ROW.fetch('setId'),
-      release: member.fetch('release'), nativeRelease: plan_set.fetch('kernelVersion'),
-      identity: identity,
+      release: plan_set.fetch('tipRelease'), nativeRelease: native_release,
+      bindings: @qualification.fetch('bindings'), members: members, steps: steps,
       workload: {
-        protocol: '4.1', transport: 'tcp', mounts: 1, freshMounts: 2,
+        protocol: '4.1', transport: 'tcp', mounts: 1, freshMounts: steps.length,
         continuous: true, integritySha256: checksum,
-        progress: {
-          native: native_progress, forward: forward_progress,
-          beforeReverse: before_reverse, reverse: reverse_progress, final: final_progress,
-        },
+        progress: { native: native_progress, beforeReverse: before_reverse, final: final_progress },
       },
-      forward: { enabled: 1, transition: 0, replace: 0, release: member.fetch('release') },
-      reverse: { moduleRemoved: true, release: plan_set.fetch('kernelVersion') },
       cleanup: { workerStopped: true, mountsRemoved: true, serverStopped: true },
       kernelHealth: 'clean',
     }
