@@ -103,6 +103,8 @@ in
 
   testScripts = {
     loadavg = {
+      whenKernel = { cgv2, ... }: pkgs.lib.versionAtLeast cgv2 "6.12.113";
+
       description = ''
         Test load average virtualization
       '';

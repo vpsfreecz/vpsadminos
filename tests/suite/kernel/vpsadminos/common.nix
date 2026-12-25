@@ -96,6 +96,7 @@ let
   mkMachine =
     {
       cgroupsVersion,
+      preferUnstable ? true,
       extraConfig ? ({ ... }: { }),
     }:
     import ../../../machines/vpsadminos/with-tank.nix {
@@ -107,7 +108,7 @@ let
 
           # These contracts exercise the selected 6.18 downstream interfaces,
           # which are not provided by the older stable kernel line.
-          system.vpsadminos.enableUnstable = true;
+          system.vpsadminos.enableUnstable = lib.mkIf preferUnstable true;
 
           boot.qemu = {
             cpus = vmCpuCount;

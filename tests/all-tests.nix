@@ -192,6 +192,7 @@ let
             ];
           }
           "kernel/cpu-view/cgroups-v2"
+          "kernel/loadavg"
           "kernel/vpsadminos"
           "kernel/module-autoload"
           "kernel/misc"

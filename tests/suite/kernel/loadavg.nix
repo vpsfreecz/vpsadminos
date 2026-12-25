@@ -17,6 +17,7 @@ import ../../make-test.nix (
 
     machines.cgv2 = common.mkMachine {
       cgroupsVersion = 2;
+      preferUnstable = false;
       extraConfig = loadavg.machineConfig;
     };
 

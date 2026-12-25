@@ -726,6 +726,11 @@ whenKernel = { machine, ... }:
   pkgs.lib.versionAtLeast machine "6.12" && pkgs.lib.versionOlder machine "6.13";
 ```
 
+The loadavg script applies to base kernels starting at 6.12.113, inclusive.
+On 6.12.113 the test needs the live patch that makes `sysinfo()` return
+container load averages. Meeting the version requirement selects the script;
+it does not prove that the fix is present.
+
 Returning `false` omits only that script. If all scripts are omitted, the
 parent remains in the test registry with no scripts. Script listings show no
 entries for it, and requesting the parent or one of its scripts by exact path
