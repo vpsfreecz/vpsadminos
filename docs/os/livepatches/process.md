@@ -593,9 +593,15 @@ generation from the same source revision. Reuse requires matching source and
 lock identities, automatic-load policy, target ID, ordered releases, producer
 and module store paths, and module names. On a push, an exact match records
 that normal CI covers that ordinary workload row. Any missing or unequal value
-runs the serial affected-target row instead. A manual exact-target dispatch
-always runs its ordinary row. This comparison selects coverage; it does not
-establish that normal CI has passed.
+runs the affected-target row instead. A manual exact-target dispatch always
+runs its ordinary row. This comparison selects coverage; it does not establish
+that normal CI has passed.
+
+GitHub Actions schedules ordinary regression rows as matching runners become
+available, without a fixed per-matrix cap. A failed row fails the workflow
+but does not cancel the other rows in that matrix.
+Each row uses separate test state so a later row cannot overwrite retained
+logs whose upload failed.
 
 An affected-target row downloads the existing plan and capture, verifies them
 again after transfer, and runs the eligible ordinary `ci` scripts with the

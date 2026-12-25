@@ -580,9 +580,10 @@ jobs:
     runs-on: self-hosted
     timeout-minutes: 360
     strategy:
-      fail-fast: true
-      max-parallel: 1
+      fail-fast: false
       matrix: ${{ fromJSON(needs.capture.outputs.workload-matrix) }}
+    env:
+      TEST_STATE_ORDINARY_ROW: o${{ strategy.job-index }}
 
     steps:
       - uses: actions/checkout@v7

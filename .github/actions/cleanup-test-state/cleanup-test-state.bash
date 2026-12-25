@@ -26,7 +26,11 @@ if [[ "$state_root" != /* || "$state_root" == / ]]; then
 fi
 
 state_root=$(readlink -m -- "$state_root")
-expected_directory="${state_root%/}/os-test-runner-${TEST_STATE_REPOSITORY_ID}-${TEST_STATE_RUN_ID}-${TEST_STATE_RUN_ATTEMPT}"
+action_directory=${BASH_SOURCE[0]%/*}
+# shellcheck source=../test-state-basename.bash
+source "$action_directory/../test-state-basename.bash"
+state_basename=$(test_state_basename)
+expected_directory="${state_root%/}/$state_basename"
 
 if [[ "$TEST_STATE_DIRECTORY" != "$expected_directory" ]]; then
   echo "::error::Refusing to clean unexpected test state directory '$TEST_STATE_DIRECTORY'"
@@ -49,8 +53,6 @@ if [[ "$cleanup" != true ]]; then
   echo "::notice::Preserving unpublished test state at $TEST_STATE_DIRECTORY"
   exit 0
 fi
-
-action_directory=${BASH_SOURCE[0]%/*}
 
 if ! bash "$action_directory/../test-state-processes.bash" cleanup; then
   echo "::error::Refusing to clean test state while its processes remain"

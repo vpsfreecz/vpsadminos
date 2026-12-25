@@ -28,7 +28,10 @@ if [[ "$state_root" != /* || "$state_root" == / ]]; then
 fi
 
 state_root=$(readlink -m -- "$state_root")
-expected_basename="os-test-runner-${TEST_STATE_REPOSITORY_ID}-${TEST_STATE_RUN_ID}-${TEST_STATE_RUN_ATTEMPT}"
+action_directory=${BASH_SOURCE[0]%/*}
+# shellcheck source=test-state-basename.bash
+source "$action_directory/test-state-basename.bash"
+expected_basename=$(test_state_basename) || exit 2
 expected_directory="$state_root/$expected_basename"
 
 read_start_time() {
@@ -128,7 +131,7 @@ consider_path_reference() {
     invalid_current_reference=true
   fi
 
-  if [[ ! "$component" =~ ^os-test-runner-([0-9]+)-([0-9]+)-([0-9]+)$ ]]; then
+  if [[ ! "$component" =~ $test_state_basename_pattern ]]; then
     invalid_reference=true
     return 0
   fi
