@@ -96,6 +96,10 @@ import ../../make-template.nix (
             machine.start
             machine.wait_until_online
             @qualification = qualification_context
+            ${lib.optionalString (set.kernelVersion == "6.12.48") (
+              (import ../../configs/vpsadminos/livepatch-eligibility.nix { inherit lib; }).suiteCheck
+                qualification
+            )}
           end
 
           describe 'declared fix-local oracle', order: :defined do

@@ -107,6 +107,36 @@ let
     true;
   configValidation = releaseValidation && configuredTargetValidation && memberValidation;
   validatedTargetEligible = targetEligible && memberValidation;
+  eligibility = import ./livepatch-eligibility.nix { inherit lib; };
+  requiresEligibility = qualificationSet.kernelVersion == eligibility.version;
+  planJson =
+    if livepatchRegressionTest == null then builtins.readFile planPath else builtins.toJSON plan;
+  captureJson =
+    if livepatchRegressionTest == null then builtins.readFile capturePath else builtins.toJSON capture;
+  guard = eligibility.make {
+    inherit pkgs;
+    # Native crashdump defaults only; never derive admission from guest input.
+    ordinaryCrashDump =
+      assert !config.boot.crashDump.enable || config.boot.crashDump.reservedMemory == "2048M";
+      config.boot.crashDump.enable;
+    input = {
+      planSet = qualificationSet;
+      inherit capturedSet;
+      bindings = {
+        inherit (plan) sourceRevision;
+        inherit (capture) flakeLockSha256;
+        planSha256 = builtins.hashString "sha256" planJson;
+        captureSha256 = builtins.hashString "sha256" captureJson;
+      };
+    };
+    sourceRevision = config.system.vpsadminos.revision;
+    kernelBuild = config.boot.kernelBuildRevision;
+    kernelImage = "${config.system.build.kernel}/bzImage";
+    planFile = pkgs.writeText "livepatch-regression-plan.json" planJson;
+    captureFile = pkgs.writeText "livepatch-regression-capture.json" captureJson;
+    test =
+      if livepatchRegressionTest == null then null else livepatchRegressionTest.eligibility or null;
+  };
   expectedInventory = pkgs.writeText "livepatch-regression-inventory-${setId}.json" (
     builtins.toJSON {
       schemaVersion = 1;
@@ -255,6 +285,7 @@ lib.mkMerge [
               done
             fi
           done
+          ${lib.optionalString requiresEligibility guard.beforeLoad}
         '')
 
         # The gate follows the production loader and runs before stage 2 execs

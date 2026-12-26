@@ -626,5 +626,6 @@ pkgs.runCommand "livepatch-regression-interface-check"
     grep -F 'while :; do' ${readinessPostBootFile} >/dev/null
 
     cp ${postBootFile} "$out/post-boot.sh"
+    ${import ./livepatch-eligibility-test.nix { inherit pkgs; }}
     printf '%s\n' 'livepatch regression interface checks passed' > "$out/result.txt"
   ''

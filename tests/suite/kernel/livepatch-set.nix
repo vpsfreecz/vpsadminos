@@ -499,6 +499,10 @@ else
               machine.start
               machine.wait_until_online
               @qualification = qualification_context
+              ${lib.optionalString (set.kernelVersion == "6.12.48") (
+                (import ../../configs/vpsadminos/livepatch-eligibility.nix { inherit lib; }).suiteCheck
+                  qualification
+              )}
               @set = @qualification.fetch('planSet')
               @captured_set = @qualification.fetch('capturedSet')
             end

@@ -727,6 +727,47 @@ RSpec.describe OsVm::Machine do
     end
   end
 
+  describe 'livepatch eligibility receipt retention' do
+    let(:tag) { 'LIVEPATCH-ELIGIBILITY-V1 ' }
+
+    it 'mirrors complete CRLF lines and preserves both records and exit status over a launch reset' do
+      with_tmpdir do |dir|
+        machine = build_machine(dir:)
+        path = File.join(dir, 'tmp', 'test-log.log')
+        machine.send(:append_console_output, "#{tag}YQ")
+        expect(File.read(path)).not_to include('RECEIPT_BASE64:')
+        machine.send(:append_console_output, "==\r\n#{tag}Yg==")
+        machine.send(:append_console_output, '', flush: true)
+        expect(File.read(path)).not_to include('RECEIPT_BASE64: Yg==')
+
+        machine.send(:log).exit(instance_double(Process::Status, exitstatus: 0, signaled?: false))
+        machine.send(:reset_kernel_failure)
+        machine.send(:append_console_output, "#{tag}Yw==\n[  1.0] Oops: unrelated failure\n")
+
+        expect(File.read(path)).to include('RECEIPT_BASE64: YQ==', 'RECEIPT_BASE64: Yw==', "ACTION: qemu_exit\nSTATUS: 0")
+        expect { machine.raise_if_kernel_failed! }.to raise_error(OsVm::KernelFailure, /unrelated failure/)
+      end
+    end
+
+    it 'ignores unrelated, malformed and oversized lines and bounds copies without deduplicating' do
+      with_tmpdir do |dir|
+        machine = build_machine(dir:)
+        path = File.join(dir, 'tmp', 'test-log.log')
+        lines = ['ordinary output', "prefix #{tag}YQ==", tag, "#{tag}YQ=", "#{tag}YQ==\x00", "#{tag}#{'A' * 8192}"]
+        machine.send(:append_console_output, "#{lines.join("\n")}\n")
+        expect(File.read(path)).not_to include('RECEIPT_BASE64:')
+
+        machine.send(:append_console_output, ("#{tag}YQ==\n" * 4) + "#{tag}Yg==\n")
+        expect(File.read(path).scan('RECEIPT_BASE64: YQ==').length).to eq(4)
+        expect(File.read(path)).not_to include('RECEIPT_BASE64: Yg==')
+        machine.send(:reset_kernel_failure)
+        machine.send(:append_console_output, "#{tag}Yg==\n")
+        expect(File.read(path)).to include('RECEIPT_BASE64: Yg==')
+        expect(machine.kernel_failed?).to be(false)
+      end
+    end
+  end
+
   it 'detects fatal kernel signatures for both machine spins' do
     with_tmpdir do |dir|
       machines = [

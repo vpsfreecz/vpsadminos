@@ -20,6 +20,8 @@ module OsVm
     SOCKET_HASH_IDENTITIES = {} # rubocop:disable Style/MutableConstant
     SOCKET_HASH_MUTEX = Mutex.new
     BOOT_OBSERVATION_TIMEOUT = 10
+    LIVEPATCH_RECEIPT_PREFIX = 'LIVEPATCH-ELIGIBILITY-V1 '.freeze
+    LIVEPATCH_RECEIPT_PATTERN = %r{\A(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?\z}
     BOOT_INPUT_PATH = %r{\A/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._-]+(?:/[A-Za-z0-9+._-]+)*\z}
 
     # Owns all wait and signal operations for one QEMU child. A nonblocking
@@ -191,6 +193,7 @@ module OsVm
       @allowed_kernel_failure_patterns = []
       @console_output = ''
       @console_scan_buffer = ''
+      @livepatch_receipt_count = 0
       @console_last_output_at = nil
       @console_eof = false
 
@@ -1218,13 +1221,14 @@ module OsVm
         @kernel_failure_detected_at = nil
         @console_output = ''
         @console_scan_buffer = ''
+        @livepatch_receipt_count = 0
         @console_last_output_at = nil
         @console_eof = false
       end
     end
 
     def append_console_output(data, flush: false)
-      events = @mutex.synchronize do
+      events, receipts = @mutex.synchronize do
         @console_output << data
         @console_scan_buffer << data
         @console_last_output_at = Process.clock_gettime(Process::CLOCK_MONOTONIC) unless data.empty?
@@ -1233,13 +1237,14 @@ module OsVm
 
         lines = @console_scan_buffer.split("\n", -1)
         @console_scan_buffer = lines.pop || ''
+        receipts = lines.filter_map { |line| livepatch_receipt(line.delete_suffix("\r")) }
 
         if flush && !@console_scan_buffer.empty?
           lines << @console_scan_buffer
           @console_scan_buffer = ''
         end
 
-        lines.filter_map do |raw_line|
+        events = lines.filter_map do |raw_line|
           line = raw_line.delete_suffix("\r")
           next unless KERNEL_FAILURE_PATTERN.match?(line)
 
@@ -1252,9 +1257,24 @@ module OsVm
 
           { line:, expected: }
         end
+        [events, receipts]
       end
 
       events.each { |event| log.kernel_failure(event.fetch(:line), expected: event.fetch(:expected)) }
+      receipts.each { |receipt| log.livepatch_receipt(receipt) }
+    end
+
+    # Called only on LF-terminated lines, under the console scan lock. Keep
+    # duplicates and conflicts, not just the first claim. Never use as admission.
+    def livepatch_receipt(line)
+      return if @livepatch_receipt_count >= 4 || line.bytesize > 8192
+      return unless line.start_with?(LIVEPATCH_RECEIPT_PREFIX)
+
+      payload = line.delete_prefix(LIVEPATCH_RECEIPT_PREFIX)
+      return if payload.empty? || !LIVEPATCH_RECEIPT_PATTERN.match?(payload.b)
+
+      @livepatch_receipt_count += 1
+      payload
     end
 
     def prepare_disks

@@ -1,6 +1,7 @@
 {
   config,
   lib,
+  pkgs,
   livepatchQualificationExact ? false,
   ...
 }:
@@ -15,6 +16,16 @@ let
     inherit rowId;
   };
   set = qualification.planSet;
+  eligibility = import ./livepatch-eligibility.nix { inherit lib; };
+  guard = eligibility.make {
+    inherit pkgs;
+    input = eligibility.qualificationInput qualification;
+    sourceRevision = config.system.vpsadminos.revision;
+    kernelBuild = config.boot.kernelBuildRevision;
+    kernelImage = "${config.system.build.kernel}/bzImage";
+    planFile = config.environment.etc."livepatch-qualification/plan.json".source;
+    captureFile = config.environment.etc."livepatch-qualification/capture.json".source;
+  };
   configuredModules = config.system.build.livePatchModules;
   capturedMembers = qualification.capturedSet.members;
   capturedTargets = lib.unique (map (member: member.identity.targetId) capturedMembers);
@@ -86,5 +97,9 @@ lib.mkMerge [
         message = "Configured livepatch qualification modules do not equal the captured target and identities";
       }
     ];
+  })
+  (lib.mkIf (livepatchQualificationExact && set.kernelVersion == eligibility.version) {
+    boot.postBootCommands = lib.mkBefore guard.beforeLoad;
+    environment.etc."livepatch-eligibility/verify".source = guard.verify;
   })
 ]

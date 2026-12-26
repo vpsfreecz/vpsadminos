@@ -52,6 +52,13 @@ module OsVm
       end
     end
 
+    def livepatch_receipt(payload)
+      log do |io|
+        io.puts('ACTION: livepatch-eligibility')
+        io.puts("RECEIPT_BASE64: #{payload}")
+      end
+    end
+
     def boot_wait_failure(fields)
       log do |io|
         io.puts('ACTION: boot-wait-failure')

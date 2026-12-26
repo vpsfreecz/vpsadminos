@@ -736,6 +736,40 @@ development evidence from final qualification. A short run establishes no
 longer-duration coverage. Keep real state checks and their failure deadlines
 intact: a job timeout limits a failure; it does not provide an aging dwell.
 
+### Test guest eligibility for 6.12.48
+
+On x86_64 kernel 6.12.48 build 1, captured ordinary regression guests run
+the check after loading the native target modules and before automatic
+livepatch loading. Exact dedicated guests keep automatic loading disabled
+at boot and on switch. They run the same check before starting the test shell,
+and the generic and fix suites require the protected receipt for the current
+boot before attempting any workload or livepatch load. This includes the
+failure/recovery profile. A restart needs its own receipt.
+
+The check binds the booted image, kernel notes and configuration, and native
+module files to the approved build. It checks the ordered modules and their
+bytes against the exact captured plan and set. It uses the CPU-root modalias
+to check that call-depth tracking is inactive, and rejects unsupported boot
+arguments or conflicting CPU and vulnerability status. Vendor, vulnerability
+status, and a quiet log are not proof on their own. A wrong build, unknown
+mode, failed check, or pre-existing stack stops the guest before it can
+continue. Do not retry by changing mitigations or removing patches.
+
+For refusal diagnostics, find `ACTION: livepatch-eligibility` in the machine
+log. Its `RECEIPT_BASE64` field carries a bounded, encoded record that can be
+matched to the boot ID, UTC time, launch, plan and capture. The machine log
+retains these tagged records across starts even though the console log is
+replaced. Neither the console nor the machine log can authorize a load.
+Withhold credit if the receipt is missing, stale, duplicated, truncated, or
+inconsistent with the launch or test steps. A positive receipt does not
+replace the ordinary inventory checks, dedicated oracles, or complete campaign
+evidence.
+
+This is a test-only check for the specified image and paths. It does not
+qualify a different native build, original-boot upgrades, arbitrary debug or
+manual paths, or production loads. It does not establish that the check or
+the full campaign has passed on real AMD or Intel/KVM guests.
+
 ### Required profiles
 
 Run the generic lifecycle, representative busy-transition, aged-transition and
