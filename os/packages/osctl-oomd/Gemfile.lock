@@ -6,7 +6,7 @@ GEM
     fiddle (1.1.9)
     gli (2.22.2)
       ostruct
-    highline (3.1.2)
+    highline (3.1.4)
       reline
     io-console (0.9.6)
     ipaddress (0.8.3)
