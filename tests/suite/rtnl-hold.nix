@@ -73,25 +73,25 @@ import ../make-test.nix (
           end
 
           it 'identifies a running container in the unified hierarchy' do
-            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/container.py', timeout: 120)
+            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/container.py')
             puts output
             expect(JSON.parse(output).fetch('id')).to eq('rtnl-test')
           end
 
           it 'charges only successful owners, excludes wait time and reports open holds' do
-            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/ownership.py', timeout: 45)
+            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/ownership.py')
             puts output
             expect(JSON.parse(output).fetch('coverage')).to eq('ok')
           end
 
           it 'compares paced and burst traffic with and without capture' do
-            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/load.py', timeout: 180)
+            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/load.py')
             puts output
             expect(JSON.parse(output).length).to eq(20)
           end
 
           it 'captures later holders automatically without activating either policy gate' do
-            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/diagnostics.py', timeout: 140)
+            _, output = machine.succeeds('python3 /etc/rtnl-hold-test/diagnostics.py')
             puts output
             expect(JSON.parse(output).fetch('summary').fetch('result')).to eq('observed')
           end
