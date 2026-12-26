@@ -209,6 +209,11 @@ let
           releaseOrdinal = 2;
           payloadRevision = 1;
         }
+        {
+          release = "6.12.48.3";
+          releaseOrdinal = 3;
+          payloadRevision = 1;
+        }
       ];
       batch = (builtins.head normalized).batch;
       managerConfig = auditJSON config.system.build.livePatchManagerConfig.text;

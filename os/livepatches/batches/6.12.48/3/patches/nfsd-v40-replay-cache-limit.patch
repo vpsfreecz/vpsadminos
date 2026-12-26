@@ -1,0 +1,113 @@
+From f2729bc14b40982a61ffc30312c09e2aa4bb147f Mon Sep 17 00:00:00 2001
+From: Jeff Layton <jlayton@kernel.org>
+Date: Tue, 24 Feb 2026 11:33:35 -0500
+Subject: [PATCH] [vpsAdminOS] nfsd: bound NFSv4.0 replay caching (v2)
+
+Apply the stable replay-cache correction to configured 6.12.48 build 1.
+Keep the stateowner and replay record layout and the cached status.
+Only copy a replay payload that fits the existing inline buffer;
+otherwise keep the existing empty-payload representation. The ordinary
+reply, reference ownership and release path are not changed.
+
+The livepatch producer filters the encoder's NFSD-owned jump-label site.
+Use a file-local always-inline helper at the same encoder error site to
+sample the native event key and invoke the unchanged typed dispatch.
+Keep the CPU and subscriber checks and native preemption/RCU protection.
+A raw nonzero count includes the transient -1 enable state. The sample
+is not synchronization; reporting may start or stop earlier while
+registration is changing. The native event and subscriber lifetime
+rules, and steady-state behavior, are unchanged by design. This use of
+internal tracepoint layout is specific to the pinned configuration.
+
+Upstream: 5133b61aaf437e5f25b1b396b14242a6bb0508e2
+Stable origin: stable/linux dad0c3c0a8e5d1d6eb0fc455694ce3e25e6c57d0
+Original correction by Jeff Layton; tracing port by the vpsAdminOS
+session implementer2 agent. No upstream review of the local port implied.
+
+Development history:
+- v1: The retained pristine stable correction introduced the replay-size
+  bound and documented the existing inline replay buffer.
+- v2: Fold the native-key gate adaptation into the replay correction
+  for the build-1 livepatch producer; retain the stable replay semantics.
+
+Validation is source-only; target-bound code and transitions require
+separate evidence before this can enter the supported patch chain.
+---
+ fs/nfsd/nfs4xdr.c | 20 +++++++++++++++++---
+ fs/nfsd/state.h   | 17 ++++++++++++-----
+ 2 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/fs/nfsd/nfs4xdr.c b/fs/nfsd/nfs4xdr.c
+index 6edeb3bdf81b5..0a9eaf449d982 100644
+--- a/fs/nfsd/nfs4xdr.c
++++ b/fs/nfsd/nfs4xdr.c
+@@ -5757,6 +5757,15 @@ static __be32 nfsd4_map_status(__be32 status, u32 minor)
+ 	return status;
+ }
+ 
++/* Keep this native tracepoint reachable without a livepatch jump label. */
++static __always_inline void
++nfsd4_trace_encode_err(const struct svc_rqst *rqstp, u32 opnum, __be32 status)
++{
++	if (atomic_read(&__tracepoint_nfsd_compound_encode_err.key.enabled) != 0)
++		__DO_TRACE(nfsd_compound_encode_err, TP_ARGS(rqstp, opnum, status),
++			   cpu_online(raw_smp_processor_id()), 0);
++}
++
+ void
+ nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
+ {
+@@ -5783,7 +5792,7 @@ nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
+ 	encoder = nfsd4_enc_ops[op->opnum];
+ 	op->status = encoder(resp, op->status, &op->u);
+ 	if (op->status)
+-		trace_nfsd_compound_encode_err(rqstp, op->opnum, op->status);
++		nfsd4_trace_encode_err(rqstp, op->opnum, op->status);
+ 	xdr_commit_encode(xdr);
+ 
+ 	/* nfsd4_check_resp_size guarantees enough room for error status */
+@@ -5818,9 +5827,14 @@ nfsd4_encode_operation(struct nfsd4_compoundres *resp, struct nfsd4_op *op)
+ 		int len = xdr->buf->len - (op_status_offset + XDR_UNIT);
+ 
+ 		so->so_replay.rp_status = op->status;
+-		so->so_replay.rp_buflen = len;
+-		read_bytes_from_xdr_buf(xdr->buf, op_status_offset + XDR_UNIT,
++		if (len <= NFSD4_REPLAY_ISIZE) {
++			so->so_replay.rp_buflen = len;
++			read_bytes_from_xdr_buf(xdr->buf,
++						op_status_offset + XDR_UNIT,
+ 						so->so_replay.rp_buf, len);
++		} else {
++			so->so_replay.rp_buflen = 0;
++		}
+ 	}
+ status:
+ 	op->status = nfsd4_map_status(op->status,
+diff --git a/fs/nfsd/state.h b/fs/nfsd/state.h
+index 35b3564c065fa..f3c45114a9869 100644
+--- a/fs/nfsd/state.h
++++ b/fs/nfsd/state.h
+@@ -473,11 +473,18 @@ struct nfs4_client_reclaim {
+ 	struct xdr_netobj	cr_princhash;
+ };
+ 
+-/* A reasonable value for REPLAY_ISIZE was estimated as follows:  
+- * The OPEN response, typically the largest, requires 
+- *   4(status) + 8(stateid) + 20(changeinfo) + 4(rflags) +  8(verifier) + 
+- *   4(deleg. type) + 8(deleg. stateid) + 4(deleg. recall flag) + 
+- *   20(deleg. space limit) + ~32(deleg. ace) = 112 bytes 
++/*
++ * REPLAY_ISIZE is sized for an OPEN response with delegation:
++ *   4(status) + 8(stateid) + 20(changeinfo) + 4(rflags) +
++ *   8(verifier) + 4(deleg. type) + 8(deleg. stateid) +
++ *   4(deleg. recall flag) + 20(deleg. space limit) +
++ *   ~32(deleg. ace) = 112 bytes
++ *
++ * Some responses can exceed this. A LOCK denial includes the conflicting
++ * lock owner, which can be up to 1024 bytes (NFS4_OPAQUE_LIMIT). Responses
++ * larger than REPLAY_ISIZE are not cached in rp_ibuf; only rp_status is
++ * saved. Enlarging this constant increases the size of every
++ * nfs4_stateowner.
+  */
+ 
+ #define NFSD4_REPLAY_ISIZE       112 
