@@ -15,7 +15,7 @@ struct {
 
 const volatile struct inventory inventory = {};
 volatile __u64 deadline;
-__u64 writers;
+__u64 sequence;
 struct capture result;
 
 static __always_inline __u32 current_slot(void)
@@ -47,17 +47,17 @@ static __always_inline void acquired(__u64 now)
 {
   if (result.active.started_ns)
     record(&result.overwritten, now);
-  result.active = (struct owner){
-    .pid_tgid = bpf_get_current_pid_tgid(),
-    .started_ns = now,
-    .slot = current_slot(),
-  };
+  // Single aligned stores for the live reader, ordered by sequence.
+  volatile struct owner *active = &result.active;
+  active->pid_tgid = bpf_get_current_pid_tgid();
+  active->started_ns = now;
+  active->slot = current_slot();
 }
 
 static __always_inline void released(__u64 now, __u64 end)
 {
   struct owner held = result.active;
-  result.active.started_ns = 0;
+  ((volatile struct owner *)&result.active)->started_ns = 0;
   // A caller already blocked inside mutex_lock at attachment also misses
   // the fexit probe, even if it acquires RTNL during this window.
   if (!held.started_ns) {
@@ -114,9 +114,10 @@ static __always_inline int observe(void *lock, int entering)
   if ((__u64)lock != inventory.mutex)
     return 0;
 
-  // Detaching links need not wait for a preempted probe to finish. Publish
-  // entry before reading the deadline so userspace can drain existing writers.
-  __sync_fetch_and_add(&writers, 1);
+  // Matching probes are serialized by RTNL. Odd means a writer, even
+  // means stable. These full barriers also let disarm drain a preempted
+  // writer that saw the old deadline, without detaching the links first.
+  __sync_fetch_and_add(&sequence, 1);
   __u64 end = deadline;
   __u64 now = bpf_ktime_get_ns();
   if (now < end) {
@@ -125,7 +126,7 @@ static __always_inline int observe(void *lock, int entering)
     else
       released(now, end);
   }
-  __sync_fetch_and_sub(&writers, 1);
+  __sync_fetch_and_add(&sequence, 1);
   return 0;
 }
 

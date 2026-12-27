@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 mod inventory;
+mod live;
 mod skel {
     include!(concat!(env!("OUT_DIR"), "/hold.skel.rs"));
 }
@@ -135,12 +136,12 @@ fn report(
     }))
 }
 
-fn disarm(deadline: &AtomicU64, writers: &AtomicU64) -> Result<()> {
-    // Each probe increments writers before reading the deadline. After the
+fn disarm(deadline: &AtomicU64, sequence: &AtomicU64) -> Result<()> {
+    // Probes publish an odd sequence before reading the deadline. After the
     // store any new entrant sees zero and cannot touch the report.
     deadline.store(0, Ordering::SeqCst);
     let limit = Instant::now() + Duration::from_secs(1);
-    while writers.load(Ordering::SeqCst) != 0 {
+    while sequence.load(Ordering::SeqCst) & 1 != 0 {
         if Instant::now() >= limit {
             return Err("RTNL probe still writing, discarding capture".into());
         }
@@ -178,10 +179,12 @@ fn measure(seconds: u32) -> Result<()> {
     }
     let data = skel.maps.bss_data.take().ok_or("missing capture data")?;
     // SAFETY: the generated BTF layout gives us disjoint, aligned 64-bit words.
-    // These are the only fields shared with userspace while the probes run.
     // The map stays alive until the skeleton is dropped.
     let deadline = unsafe { AtomicU64::from_ptr(&raw mut data.deadline) };
-    let writers = unsafe { AtomicU64::from_ptr(&raw mut data.writers) };
+    let sequence = unsafe { AtomicU64::from_ptr(&raw mut data.sequence) };
+    // SAFETY: the owner words have the same alignment and map lifetime.
+    let reader = unsafe { live::Reader::new(sequence, &raw mut data.result.active) };
+    let mut progress = live::Progress::from_env();
     skel.attach()?;
     let links = &skel.links;
     if links.locked.is_none()
@@ -198,17 +201,8 @@ fn measure(seconds: u32) -> Result<()> {
         ("releasing", skel.progs.releasing.as_fd()),
     ];
     let before = probes.map(|(_, fd)| recursion_misses(fd));
-    let mut until = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: until is valid output storage for CLOCK_MONOTONIC.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut until) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    let start = until.tv_sec as u64 * SECOND + until.tv_nsec as u64;
+    let start = live::now()?;
     let end = start + u64::from(seconds) * SECOND;
-    until.tv_sec += i64::from(seconds);
     // Arm before publishing readiness, even if the stderr pipe is full.
     // SAFETY: this standalone process owns its alarm.
     unsafe {
@@ -216,23 +210,16 @@ fn measure(seconds: u32) -> Result<()> {
     }
     deadline.store(end, Ordering::SeqCst);
     eprintln!("Collecting RTNL holds for {seconds} s");
-    // SAFETY: absolute sleep reads until and needs no remaining-time buffer.
-    let rc = unsafe {
-        libc::clock_nanosleep(
-            libc::CLOCK_MONOTONIC,
-            libc::TIMER_ABSTIME,
-            &until,
-            std::ptr::null_mut(),
-        )
-    };
-    disarm(deadline, writers)?;
+    if let Some(stream) = &mut progress {
+        stream.sample(&reader, &inv, start, end, rounding);
+    }
+    let sleep = live::sleep_until(end);
+    disarm(deadline, sequence)?;
     let mut misses = json!({});
     for ((name, fd), initial) in probes.into_iter().zip(before) {
         misses[name] = delta(initial, recursion_misses(fd)).into();
     }
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc).into());
-    }
+    sleep?;
     if inventory::rounding()? != rounding {
         return Err("BPF clock rounding changed during capture".into());
     }
@@ -240,6 +227,9 @@ fn measure(seconds: u32) -> Result<()> {
     // line to the supervisor before closing any link, even when stdout is a pipe.
     let mut value = report(&inv, &data.result, start, end, rounding)?;
     value["recursion_misses"] = misses;
+    if let Some(stream) = progress {
+        value["live"] = stream.summary(end - start);
+    }
     let mut out = io::stdout().lock();
     writeln!(out, "{value}")?;
     out.flush()?;
@@ -282,16 +272,16 @@ mod tests {
     #[test]
     fn disarms_before_waiting_for_a_preempted_writer() {
         let deadline = AtomicU64::new(1);
-        let writers = AtomicU64::new(1);
+        let sequence = AtomicU64::new(1);
         thread::scope(|scope| {
             scope.spawn(|| {
                 while deadline.load(Ordering::SeqCst) != 0 {
                     thread::sleep(Duration::from_millis(1));
                 }
-                writers.fetch_sub(1, Ordering::SeqCst);
+                sequence.fetch_add(1, Ordering::SeqCst);
             });
-            disarm(&deadline, &writers).unwrap();
-            assert_eq!(writers.load(Ordering::SeqCst), 0);
+            disarm(&deadline, &sequence).unwrap();
+            assert_eq!(sequence.load(Ordering::SeqCst), 2);
         });
     }
 

@@ -15,7 +15,7 @@ struct inventory {
 struct owner {
   __u64 pid_tgid;
   __u64 started_ns;
-  __u32 slot;
+  __u64 slot;
 };
 
 struct completion_slice {
