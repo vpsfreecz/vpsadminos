@@ -109,8 +109,11 @@ container notifications.
 
 In `/var/log/osctl-oomd/current`, match `rtnl_capture_started` and
 `rtnl_capture_result` by `capture_id`. Oomd emits the start record once the
-collector confirms attachment. Both records identify the trigger, watchdog
-epoch and probe number. Check `active` for a hold still open at the end.
+collector confirms attachment. Both records identify the trigger, boot,
+watchdog epoch and probe number. Check `active` for an acquisition with
+no recorded release at the end. When the collector supplies them, oomd
+logs [timing and probe diagnostics](rtnl-watchdog.md#locate-holds-and-gaps-within-a-capture)
+alongside the original counters. Missing fields mean the data is unavailable.
 The result reports host and unmapped work separately. A `capture startup
 timeout` means the worker received no attachment confirmation. A `capture
 report timeout` means the collector attached but the worker received no

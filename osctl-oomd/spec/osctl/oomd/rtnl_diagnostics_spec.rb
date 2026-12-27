@@ -59,13 +59,15 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
     it "logs #{count} holders in ranked order across complete, bounded JSON pages" do
       rows = Array.new(count) do |i|
         { 'kind' => 'container', 'pool' => 'tank', 'id' => "#{i}-#{'ž' * (i % 80)}", 'cgroup_id' => 10_000_000 + i,
-          'count' => 40, 'zero_count' => 30, 'total_ns' => 20_000_000, 'min_total_ns' => 10_000_000 - i, 'max_ns' => 15_000_000 }
+          'count' => 42, 'zero_count' => 36, 'total_ns' => 90_000_000, 'min_total_ns' => 60_000_000, 'max_ns' => 15_000_000,
+          'max_offsets_ns' => [0, 15_000_000], 'slices' => Array.new(6) { |j| [7, 10_000_000, j * 5_000_000_000, (j * 5_000_000_000) + 15_000_000] } }
       end
       active = { 'kind' => 'host', 'pid' => 123, 'tid' => 456, 'age_ns' => 7800 }
       allow(capture).to receive(:run).and_yield.and_return('result' => 'observed', 'active' => active, 'holders' => rows, 'omitted' => 0)
-      scheduler.observe(completed(3, 40))
+      scheduler.observe(completed(3, 40).merge('boot_id' => 'boot'))
       started = event
       result = event
+      expect([started, result]).to all(include('boot_id' => 'boot'))
       expect(result).to include('type' => 'rtnl_capture_result', 'page' => 1, 'holder_count' => count, 'omitted' => 0, 'active' => active)
       expect(result['pages']).to eq(1) if count <= 3
       expect(result['pages']).to be > 1 if count >= 346
