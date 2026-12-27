@@ -228,9 +228,9 @@
     platforms = [ ];
     source = {
       remotes = [ "https://rubygems.org" ];
-      sha256 = "07xg6cf5mrkljssj35gmc8nnsfg57f6wfw6whm0s6sw4nd12raax";
+      sha256 = "0z8l7aj61n8kmllaw2qgyi7z37yzb226viqg3ckl57ilnckxjcgj";
       type = "gem";
     };
-    version = "0.9.47";
+    version = "0.9.49";
   };
 }
