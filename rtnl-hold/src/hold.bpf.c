@@ -36,10 +36,17 @@ static __always_inline __u32 current_slot(void)
 }
 
 // All writers run inside the same global mutex, even across CPU migration.
+static __always_inline void record(struct anomaly *event, __u64 now)
+{
+  if (!event->count++)
+    event->first_ns = now;
+  event->last_ns = now;
+}
+
 static __always_inline void acquired(__u64 now)
 {
   if (result.active.started_ns)
-    result.overwritten++;
+    record(&result.overwritten, now);
   result.active = (struct owner){
     .pid_tgid = bpf_get_current_pid_tgid(),
     .started_ns = now,
@@ -47,26 +54,26 @@ static __always_inline void acquired(__u64 now)
   };
 }
 
-static __always_inline void released(__u64 now)
+static __always_inline void released(__u64 now, __u64 end)
 {
   struct owner held = result.active;
   result.active.started_ns = 0;
   // A caller already blocked inside mutex_lock at attachment also misses
   // the fexit probe, even if it acquires RTNL during this window.
   if (!held.started_ns) {
-    result.unmatched.missing_start++;
+    record(&result.missing_start, now);
     return;
   }
   if (now < held.started_ns) {
-    result.unmatched.invalid_timestamp++;
+    record(&result.invalid_timestamp, now);
     return;
   }
   if (held.pid_tgid != bpf_get_current_pid_tgid()) {
-    result.unmatched.owner_mismatch++;
+    record(&result.owner_mismatch, now);
     return;
   }
   if (held.slot >= FIRST_ROOT + MAX_ROOTS) {
-    result.unmatched.invalid_slot++;
+    record(&result.invalid_slot, now);
     return;
   }
   struct totals *row = &result.rows[held.slot];
@@ -75,13 +82,29 @@ static __always_inline void released(__u64 now)
   if (!elapsed)
     row->zero_count++;
   row->total_ns += elapsed;
+  if (row->count == 1 || elapsed > row->max_ns) {
+    row->max_ns = elapsed;
+    row->max_end_ns = now;
+  }
+  // Count a crossing hold only on release. The first rounded timestamp
+  // can precede the userspace start by up to one clock quantum.
+  __u64 duration = inventory.duration_ns;
+  __u64 start = end - duration;
+  __u64 index = now > start ? (now - start) * SLICES / duration : 0;
+  if (index >= SLICES)
+    return;
+  struct completion_slice *slice = &row->slices[index];
+  slice->count++;
   // vpsAdminOS rounds timestamps down in non-initial user namespaces.
   // A short hold straddling a tick can appear to take a whole quantum.
   __u64 rounding = inventory.rounding_ns;
-  if (elapsed > rounding)
+  if (elapsed > rounding) {
+    if (!slice->min_total_ns)
+      slice->first_start_ns = held.started_ns;
+    slice->last_end_ns = now;
+    slice->min_total_ns += elapsed - rounding;
     row->min_total_ns += elapsed - rounding;
-  if (elapsed > row->max_ns)
-    row->max_ns = elapsed;
+  }
 }
 
 // The compiler can inline rtnl_lock() in rtnl_dumpit and rtnetlink_rcv_msg.
@@ -100,7 +123,7 @@ static __always_inline int observe(void *lock, int entering)
     if (entering)
       acquired(now);
     else
-      released(now);
+      released(now, end);
   }
   __sync_fetch_and_sub(&writers, 1);
   return 0;

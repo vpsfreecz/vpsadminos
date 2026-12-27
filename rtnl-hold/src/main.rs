@@ -6,6 +6,7 @@ mod skel {
 
 use inventory::Inventory;
 use libbpf_rs::{
+    libbpf_sys::{bpf_prog_get_info_by_fd, bpf_prog_info},
     skel::{OpenSkel, Skel, SkelBuilder},
     MapCore, MapFlags,
 };
@@ -14,7 +15,8 @@ use skel::{types, HoldSkelBuilder};
 use std::{
     env, io,
     io::Write,
-    mem::MaybeUninit,
+    mem::{offset_of, size_of, MaybeUninit},
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     process::ExitCode,
     sync::atomic::{AtomicU64, Ordering},
     thread,
@@ -24,6 +26,21 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SECOND: u64 = 1_000_000_000;
 const FIRST_ROOT: usize = 2;
+
+// The trampoline can skip the program before it checks the mutex.
+// These counters therefore include unrelated mutexes on the host.
+fn recursion_misses(fd: BorrowedFd<'_>) -> Option<u64> {
+    let mut info = bpf_prog_info::default();
+    let mut len = size_of::<bpf_prog_info>() as u32;
+    // SAFETY: fd stays open and len describes the writable, zeroed info.
+    let rc = unsafe { bpf_prog_get_info_by_fd(fd.as_raw_fd(), &mut info, &mut len) };
+    let required = offset_of!(bpf_prog_info, recursion_misses) + size_of::<u64>();
+    (rc == 0 && len as usize >= required).then_some(info.recursion_misses)
+}
+
+fn delta(before: Option<u64>, after: Option<u64>) -> Option<u64> {
+    after?.checked_sub(before?)
+}
 
 fn identity(inv: &Inventory, slot: usize) -> Result<Value> {
     Ok(match slot {
@@ -46,6 +63,8 @@ fn report(
     end: u64,
     rounding: u64,
 ) -> Result<Value> {
+    // Rounding can put timestamps just before the userspace start.
+    let offset = |time: u64| time as i64 - start as i64;
     let mut completed = vec![];
     for (slot, row) in data.rows.iter().enumerate() {
         if row.count == 0 {
@@ -57,6 +76,24 @@ fn report(
         item["total_ns"] = row.total_ns.into();
         item["min_total_ns"] = row.min_total_ns.into();
         item["max_ns"] = row.max_ns.into();
+        item["max_offsets_ns"] =
+            json!([offset(row.max_end_ns - row.max_ns), offset(row.max_end_ns)]);
+        item["slices"] = row
+            .slices
+            .iter()
+            .map(|s| {
+                if s.min_total_ns == 0 {
+                    json!([s.count, 0, null, null])
+                } else {
+                    json!([
+                        s.count,
+                        s.min_total_ns,
+                        offset(s.first_start_ns),
+                        offset(s.last_end_ns)
+                    ])
+                }
+            })
+            .collect();
         completed.push(item);
     }
     let held = &data.active;
@@ -72,18 +109,28 @@ fn report(
             .into();
         item
     };
-    let misses = &data.unmatched;
-    let unmatched = misses.missing_start
-        + misses.owner_mismatch
-        + misses.invalid_timestamp
-        + misses.invalid_slot;
+    let mut errors = json!({});
+    let mut reasons = json!({});
+    let mut unmatched = 0;
+    for (name, event) in [
+        ("missing_start", &data.missing_start),
+        ("owner_mismatch", &data.owner_mismatch),
+        ("invalid_timestamp", &data.invalid_timestamp),
+        ("invalid_slot", &data.invalid_slot),
+        ("overwritten", &data.overwritten),
+    ] {
+        if name != "overwritten" {
+            unmatched += event.count;
+            reasons[name] = event.count.into();
+        }
+        if event.count > 0 {
+            errors[name] = json!([offset(event.first_ns), offset(event.last_ns)]);
+        }
+    }
     Ok(json!({
         "start_ns": start, "end_ns": end, "rounding_ns": rounding, "roots": inv.roots.len(),
-        "unmatched": unmatched, "overwritten": data.overwritten,
-        "unmatched_reasons": {
-            "missing_start": misses.missing_start, "owner_mismatch": misses.owner_mismatch,
-            "invalid_timestamp": misses.invalid_timestamp, "invalid_slot": misses.invalid_slot
-        },
+        "unmatched": unmatched, "overwritten": data.overwritten.count,
+        "unmatched_reasons": reasons, "error_offsets_ns": errors,
         "active": active, "completed": completed
     }))
 }
@@ -116,6 +163,7 @@ fn measure(seconds: u32) -> Result<()> {
     config.mutex = inventory::mutex()?;
     config.osctl = inv.osctl;
     config.rounding_ns = rounding;
+    config.duration_ns = u64::from(seconds) * SECOND;
     for (index, depth) in inv.depths.iter().enumerate() {
         config.depths[index] = *depth;
     }
@@ -143,6 +191,13 @@ fn measure(seconds: u32) -> Result<()> {
     {
         return Err("cannot attach all RTNL probes".into());
     }
+    let probes = [
+        ("locked", skel.progs.locked.as_fd()),
+        ("killable", skel.progs.killable.as_fd()),
+        ("tried", skel.progs.tried.as_fd()),
+        ("releasing", skel.progs.releasing.as_fd()),
+    ];
+    let before = probes.map(|(_, fd)| recursion_misses(fd));
     let mut until = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -171,6 +226,10 @@ fn measure(seconds: u32) -> Result<()> {
         )
     };
     disarm(deadline, writers)?;
+    let mut misses = json!({});
+    for ((name, fd), initial) in probes.into_iter().zip(before) {
+        misses[name] = delta(initial, recursion_misses(fd)).into();
+    }
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(rc).into());
     }
@@ -179,7 +238,8 @@ fn measure(seconds: u32) -> Result<()> {
     }
     // Link release can block in the kernel under load. Commit the complete
     // line to the supervisor before closing any link, even when stdout is a pipe.
-    let value = report(&inv, &data.result, start, end, rounding)?;
+    let mut value = report(&inv, &data.result, start, end, rounding)?;
+    value["recursion_misses"] = misses;
     let mut out = io::stdout().lock();
     writeln!(out, "{value}")?;
     out.flush()?;
@@ -238,18 +298,33 @@ mod tests {
     #[test]
     fn report_preserves_the_unmatched_total_and_explains_each_miss() {
         let mut data = types::capture::default();
-        data.unmatched.missing_start = 54;
-        data.unmatched.owner_mismatch = 1;
-        data.unmatched.invalid_timestamp = 2;
-        data.unmatched.invalid_slot = 3;
-        data.overwritten = 4;
+        data.missing_start.count = 54;
+        data.owner_mismatch.count = 1;
+        data.invalid_timestamp.count = 2;
+        data.invalid_slot.count = 3;
+        data.overwritten.count = 4;
+        data.missing_start.first_ns = 98;
+        data.missing_start.last_ns = 107;
+        data.overwritten.first_ns = 102;
+        data.overwritten.last_ns = 103;
         let result = report(&Inventory::default(), &data, 100, 110, 5).unwrap();
         assert_eq!(result["unmatched"], 60);
         assert_eq!(result["overwritten"], 4);
+        assert_eq!(result["error_offsets_ns"]["missing_start"], json!([-2, 7]));
+        assert_eq!(result["error_offsets_ns"]["overwritten"], json!([2, 3]));
         assert_eq!(
             result["unmatched_reasons"],
             json!({"missing_start":54,"owner_mismatch":1,"invalid_timestamp":2,"invalid_slot":3})
         );
+    }
+
+    #[test]
+    fn preserves_unknown_skip_counts() {
+        assert_eq!(delta(None, Some(0)), None);
+        assert_eq!(delta(Some(0), None), None);
+        assert_eq!(delta(Some(3), Some(2)), None);
+        assert_eq!(delta(Some(3), Some(3)), Some(0));
+        assert_eq!(delta(Some(3), Some(5)), Some(2));
     }
 
     #[test]
@@ -258,12 +333,16 @@ mod tests {
         let mut data = types::capture::default();
         data.rows[1].count = 1;
         data.rows[1].zero_count = 1;
+        data.rows[1].max_end_ns = 99;
+        data.rows[1].slices[0].count = 1;
         data.active.started_ns = 101;
         data.active.pid_tgid = 5 << 32 | 7;
         let result = report(&inv, &data, 100, 110, 5).unwrap();
         assert_eq!(
             result["completed"],
-            json!([{"kind":"unmapped","count":1,"zero_count":1,"min_total_ns":0,"total_ns":0,"max_ns":0}])
+            json!([{"kind":"unmapped","count":1,"zero_count":1,"min_total_ns":0,"total_ns":0,"max_ns":0,
+                "max_offsets_ns":[-1,-1], "slices":[[1,0,null,null],[0,0,null,null],[0,0,null,null],
+                    [0,0,null,null],[0,0,null,null],[0,0,null,null]]}])
         );
         assert_eq!(
             result["active"],
