@@ -3,6 +3,7 @@ import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import socket
 import subprocess
 import time
 
@@ -25,9 +26,19 @@ def move(path):
     (path / 'cgroup.procs').write_text(str(os.getpid()))
 
 
-def capture(seconds):
+def capture(seconds, interval=None):
+    options = {}
+    receiver = None
+    if interval:
+        receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
+        options = dict(pass_fds=(sender.fileno(),),
+                       env=dict(os.environ, RTNL_HOLD_FD=str(sender.fileno()),
+                                RTNL_HOLD_INTERVAL_MS=str(interval)))
     tool = subprocess.Popen(['rtnl-hold', str(seconds)], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True)
+                            stderr=subprocess.PIPE, text=True, **options)
+    if interval:
+        sender.close()
+    tool.samples = receiver
     line = tool.stderr.readline()
     assert line.startswith('Collecting RTNL'), (line, tool.stderr.read())
     return tool
@@ -36,7 +47,23 @@ def capture(seconds):
 def finish(tool):
     output, errors = tool.communicate(timeout=12)
     assert tool.returncode == 0, errors
-    return json.loads(output)
+    result = json.loads(output)
+    if tool.samples:
+        # These short windows fit in the socket buffer even if the parent
+        # only reads the samples after its timed workload has ended.
+        with tool.samples as sock:
+            sock.settimeout(1)
+            live = result['live']
+            assert live['dropped'] == 0 and live['sent'] > 0, live
+            tool.records = [json.loads(sock.recv(2048)) for _ in range(live['sent'])]
+            ticks = [record['tick'] for record in tool.records]
+            assert ticks == sorted(set(ticks)), ticks
+            for record in tool.records:
+                assert record['start_ns'] == result['start_ns']
+                assert record['scheduled_ns'] <= record['sampled_ns'] < result['end_ns']
+    else:
+        assert 'live' not in result
+    return result
 
 
 def acquire(group, commands):
@@ -78,7 +105,12 @@ def check():
     killed.kill()
     killed.wait()
 
-    tool = capture(3)
+    old = leaf('second', 'recreated')
+    tool = capture(3, 250)
+    for path in [old, *list(old.parents)[:4]]:
+        path.rmdir()
+    recreated = leaf('second', 'recreated')
+    join(task(recreated, 'lock 0'))
     late = leaf('second', 'late')
     join(task(late, 'lock 0'))
     (CONTROL / 'call').write_text('lock 0')
@@ -97,6 +129,8 @@ def check():
     join(holder)
     join(waiter)
     result = finish(tool)
+    assert any(r['active'] and r['active']['tid'] == holder.pid and
+               r['active'].get('pool') == 'first' for r in tool.records), tool.records
     assert result['active'] is None and not result['overwritten'], result
     rows = result['completed']
     assert {'host', 'unmapped'} <= {r['kind'] for r in rows}, rows
@@ -112,12 +146,13 @@ def check():
         assert len(row['slices']) == 6 and sum(s[0] for s in row['slices']) == row['count'], row
         assert sum(s[1] for s in row['slices']) == row['min_total_ns'], row
 
-    tool = capture(2)
+    tool = capture(2, 500)
     holder = task(b, 'lock 9000')
     try:
         wait_slot(holder, True)
         opened = finish(tool)
         active = opened['active']
+        assert any(r['active'] and r['active']['tid'] == holder.pid for r in tool.records)
         assert active['pool'] == 'second' and active['tid'] == holder.pid, opened
         assert active['age_ns'] > 0 and not any(
             row.get('pool') == 'second' for row in opened['completed']), opened
@@ -134,6 +169,17 @@ def check():
         'missing_start': partial['unmatched'], 'owner_mismatch': 0,
         'invalid_timestamp': 0, 'invalid_slot': 0,
     }, partial
+    # A missing consumer cannot affect completed accounting or stdout.
+    tool = capture(2, 250)
+    tool.samples.close()
+    tool.samples = None
+    join(task(a, 'lock 650'))
+    output, errors = tool.communicate(timeout=12)
+    assert tool.returncode == 0, errors
+    dropped = json.loads(output)
+    assert dropped['live']['dropped'] > 0, dropped
+    charged, = [r for r in dropped['completed'] if r.get('pool') == 'first']
+    assert charged['count'] == 1 and charged['min_total_ns'] >= 600_000_000, charged
     print(json.dumps(dict(coverage='ok', completed=rows, active=active)))
 
 

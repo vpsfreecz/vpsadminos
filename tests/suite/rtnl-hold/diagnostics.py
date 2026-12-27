@@ -7,13 +7,19 @@ import subprocess
 import sys
 import time
 
-from ownership import FORK, join, leaf, release, task, wait_slot
+from load import profile
+from ownership import FORK, OSCTL, join, leaf, release, task, wait_slot
 
 sys.path.insert(0, '/etc/rtnl-analysis')
 from rtnl_attribution import SECOND, reports
 
 LOG = Path('/var/log/osctl-oomd/current')
 WATCHDOG = Path('/run/rtnl-watchdog.json')
+
+
+def oomd_cpu(pid):
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
 
 
 def events():
@@ -50,9 +56,10 @@ def reader(results):
         results.put((reads, time.process_time_ns() - start))
 
 
-def shared_holds(after, groups, waiting):
+def shared_holds(after, groups, waiting, capture_id):
     # Queue the alternating owners before the next watchdog dispatch. Use
     # fixture timeouts because an explicit release also wakes queued callers.
+    earliest = time.monotonic_ns()
     second = task(after, 'lock 2600')
     wait_slot(second, True)
     queue = []
@@ -64,16 +71,31 @@ def shared_holds(after, groups, waiting):
     waiters = [task(waiting, 'lock 0') for _ in range(12)]
     for waiter in waiters:
         wait_slot(waiter, False)
+    # Verify delivery before the fixture releases the lock, independently
+    # of the sample's own timestamp and the end-of-window report.
+    while second.is_alive():
+        if any(r.get('type') == 'rtnl_capture_sample' and r['capture_id'] == capture_id
+               and r['active'] and r['active']['tid'] == second.pid
+               and r['active'].get('id') == 'after' for r in events()):
+            wait_slot(second, True)
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError('no live observation before unlock')
     join(second)
+    bounds = {second.pid: ('after', earliest, time.monotonic_ns())}
     witnessed = {name: 0 for name in groups}
     for name, process in queue:
         wait_slot(process, True)
         acquired = time.monotonic_ns()
         join(process)
-        witnessed[name] += time.monotonic_ns() - acquired
+        finished = time.monotonic_ns()
+        bounds[process.pid] = (name, earliest, finished)
+        earliest = acquired
+        witnessed[name] += finished - acquired
     for waiter in waiters:
         join(waiter)
-    return witnessed, len(waiters)
+    return witnessed, len(waiters), bounds
 
 
 def check_shared_holds(summary, witnessed, waiter_count):
@@ -127,6 +149,11 @@ def check():
         attached = time.monotonic()
         assert started['reason'] == 'pending' and started['capture_seconds'] == 30, started
         assert started['preexisting_holder_unknown'], started
+        pid = int(subprocess.check_output(['pgrep', '-x', 'rtnl-hold']))
+        parent = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
+        cpu_start = oomd_cpu(parent)
+        initial = wait_event('rtnl_capture_sample', 3, previous)
+        assert initial['observation'] == 'unobserved' and initial['active'] is None, initial
         assert first.is_alive(), 'initial lock expired before capture'
     finally:
         release()
@@ -135,10 +162,10 @@ def check():
     readers = [FORK.Process(target=reader, args=(results,)) for _ in range(2)]
     for process in readers:
         process.start()
-    witnessed, waiter_count = shared_holds(after, shared, waiting)
+    witnessed, waiter_count, bounds = shared_holds(after, shared, waiting, started['capture_id'])
     # Simulate the collector being descheduled across the end of the
     # measurement and past the old 35-second supervisor and alarm limits.
-    pid = int(subprocess.check_output(['pgrep', '-x', 'rtnl-hold']))
+    cpu_seconds = oomd_cpu(parent) - cpu_start
     fd = os.pidfd_open(pid)
     try:
         signal.pidfd_send_signal(fd, signal.SIGSTOP)
@@ -170,7 +197,37 @@ def check():
     for process in readers:
         join(process)
     counts, cpu = zip(*(results.get() for _ in readers))
-    print(json.dumps(dict(summary=summary, reads=sum(counts), read_cpu_ns=sum(cpu) / sum(counts))))
+    samples = [r for r in rows if r.get('type') == 'rtnl_capture_sample']
+    live = summary['live']
+    assert live['status'] == 'reported' and live['interval_ms'] == 250, live
+    assert live['skipped'] > 0 and live['sent'] + live['skipped'] == 119, live
+    assert live['received'] == live['sent'] == len(samples) and live['log_drops'] == 0, live
+    assert all(r['capture_id'] == summary['capture_id'] and r['sampled_ns'] < summary['end_ns']
+               and r['event_sequence'] < summary['event_sequence'] for r in samples)
+    owners = [r['active'] for r in samples if r['active'] and r['active'].get('pool') == 'diagnostic']
+    # Bound each turn independently by fixture observation and process exit.
+    # Check every long-holding thread, including both turns of each group.
+    assert {r['tid'] for r in owners if r['id'] != 'waiting'} == set(bounds), owners
+    for sample in samples:
+        owner = sample['active']
+        if owner and owner['tid'] in bounds:
+            name, earliest, finished = bounds[owner['tid']]
+            assert owner['id'] == name and earliest <= sample['sampled_ns'] <= finished, sample
+    assert all(r['id'] != 'before' for r in owners)
+    repeated = [r for r in owners if r['id'] == 'after']
+    assert len({r['acquisition_id'] for r in repeated}) == 1 and len(repeated) > 1, repeated
+    assert repeated[-1]['age_ns'] > repeated[0]['age_ns']
+    # Fill the inventory after the service measurement. No caller scan is needed.
+    extra = OSCTL / 'pool.extra/group.default/user.test'
+    extra.mkdir(parents=True)
+    for i in range(1024 - summary['roots']):
+        (extra / f'ct.{i}').mkdir()
+    full = profile(346, 4, 430)
+    assert all(r['roots'] == 1024 for r in full if r['enabled']), full
+    print(json.dumps(dict(summary=summary, full=full, reads=sum(counts), read_cpu_ns=sum(cpu) / sum(counts),
+                          oomd_cpu_s=cpu_seconds, first_sample_ns=initial['received_ns'] - summary['start_ns'],
+                          max_delay_ns=max(r['received_ns'] - r['scheduled_ns'] for r in samples),
+                          sample_bytes=sum(len(json.dumps(r, separators=(',', ':'))) + 1 for r in samples))))
 
 
 if __name__ == '__main__':

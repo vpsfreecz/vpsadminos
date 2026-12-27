@@ -19,7 +19,14 @@ non-dump RTM_GETLINK request. Each request must yield one observed hold
 in its own container during capture. The unpaced case sends 160 requests
 per caller as fast as possible.
 
-Compare the two pairs in each profile in off, on, on, off order.
+Each profile runs with tracing off and with a final-only report. The
+60-caller profile, the 430 requests/s profile and the burst also sample
+at 250 and 500 ms. Repeat each set in reverse order. A null
+`interval_ms` means off and zero means final-only. The short benchmarks
+read the datagrams after timing the callers. `max_lag_ns` measures
+delay within a tick. Check `max_gap_ns` for the longest gap, including
+the capture edges, so a pause over several ticks remains visible. The
+service test measures actual receipt.
 `cpu_us` is mean caller CPU time around send and receive, including timing
 and sample collection. `p50_us` and `p99_us` are wall times for the request.
 `collector_cpu_ms` covers the whole capture process including setup and
@@ -43,6 +50,12 @@ logs and checks that the offline report for the slow request identifies
 all four holders, flags the single long hold and excludes the waiters.
 Run the separate synthetic log cases with
 `python3 tools/test_rtnl_attribution.py` from the repository root.
+
+The diagnostic worker samples every 250 ms. Check that the first
+holder remains unknown, the second is visible in the service log before
+unlock and all alternating holders appear. The service test also fills
+the collector inventory to 1,024 roots and repeats the 346-caller,
+430 requests/s profile with those additional idle roots.
 
 The test suspends the collector until eight
 seconds past the end of that window. A further acquisition by a waiter

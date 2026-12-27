@@ -88,7 +88,7 @@ import ../make-test.nix (
           it 'compares paced and burst traffic with and without capture' do
             _, output = machine.succeeds('python3 /etc/rtnl-hold-test/load.py')
             puts output
-            expect(JSON.parse(output).length).to eq(20)
+            expect(JSON.parse(output).length).to eq(32)
           end
 
           it 'captures later holders automatically without activating either policy gate' do

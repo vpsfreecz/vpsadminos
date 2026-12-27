@@ -10,13 +10,13 @@ import time
 from ownership import FORK, capture, finish, join, leaf, move
 
 
-def caller(index, count, rounds, rate, barrier, start, results):
+def caller(index, count, rounds, rate, barrier, start, results, runs):
     move(leaf('bench', str(index), 'group.sub' if index % 2 else ''))
     route = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
     route.bind((0, 0))
     # Same non-dump request as the watchdog. Use a single outstanding request.
     request = struct.pack('=IHHII16x', 32, 18, 1, 1, route.getsockname()[0])
-    for _ in range(4):
+    for _ in range(runs):
         barrier.wait()
         barrier.wait()
         latencies = []
@@ -43,11 +43,11 @@ def child_cpu():
     return usage.ru_utime + usage.ru_stime
 
 
-def background(barrier, costs):
+def background(barrier, costs, runs):
     # seq_read_iter takes an unrelated mutex on every read. Keep two CPUs
     # busy during every profile and measure the indirect tracing cost.
     with open('/proc/self/stat', 'rb') as stat:
-        for _ in range(4):
+        for _ in range(runs):
             barrier.wait()
             # Confirm both readers can run before scheduling any requests.
             os.pread(stat.fileno(), 4096, 0)
@@ -64,24 +64,28 @@ def background(barrier, costs):
 
 
 def profile(count, rounds, rate):
+    # Repeat in reverse order, keeping the smaller intermediate profiles
+    # as final-only controls.
+    modes = [None, 0, 250, 500] if rate in (30, 430, 0) else [None, 0]
+    runs = len(modes) * 2
     barrier = FORK.Barrier(count + 1, timeout=30)
     reader_barrier = FORK.Barrier(3, timeout=30)
     start = FORK.Value('d')
     results = FORK.SimpleQueue()
     costs = FORK.SimpleQueue()
     workers = [FORK.Process(target=caller, args=(
-        i, count, rounds, rate, barrier, start, results)) for i in range(count)]
-    readers = [FORK.Process(target=background, args=(reader_barrier, costs)) for _ in range(2)]
+        i, count, rounds, rate, barrier, start, results, runs)) for i in range(count)]
+    readers = [FORK.Process(target=background, args=(reader_barrier, costs, runs)) for _ in range(2)]
     for worker in workers + readers:
         worker.start()
     samples = []
     try:
-        # Reverse the order on the second pair to reduce warmup bias.
-        for enabled in (False, True, True, False):
+        for interval in modes + modes[::-1]:
+            enabled = interval is not None
             barrier.wait()
             cpu_before = child_cpu()
             setup = time.monotonic()
-            tool = capture(5) if enabled else None
+            tool = capture(5, interval) if enabled else None
             setup_ms = (time.monotonic() - setup) * 1000
             reader_barrier.wait()
             reader_barrier.wait()
@@ -94,7 +98,7 @@ def profile(count, rounds, rate):
                 'missing reader load', count, rate, enabled, reads, began, finished, min(starts), max(ends))
             times = sorted(t for batch in latencies for t in batch)
             n = len(times)
-            sample = dict(callers=count, rate=rate, enabled=enabled, requests=n,
+            sample = dict(callers=count, rate=rate, enabled=enabled, interval_ms=interval, requests=n,
                           reads=sum(reads), read_cpu_ns=sum(reader_cpu) / sum(reads),
                           elapsed_s=max(ends) - start.value, cpu_us=sum(cpu) / n / 1000,
                           p50_us=times[n // 2] / 1000, p99_us=times[n * 99 // 100] / 1000)
@@ -105,6 +109,11 @@ def profile(count, rounds, rate):
                 assert len(rows) == count and all(r['count'] == rounds for r in rows), (
                     len(rows), result['unmatched'], result['overwritten'], rows[:3])
                 assert result['overwritten'] == 0, result['overwritten']
+                if interval:
+                    observed = [result['start_ns'], *(r['sampled_ns'] for r in tool.records), result['end_ns']]
+                    sample.update(live=result['live'], max_lag_ns=max(
+                        r['sampled_ns'] - r['scheduled_ns'] for r in tool.records),
+                        max_gap_ns=max(b - a for a, b in zip(observed, observed[1:])))
                 sample.update(roots=result['roots'], setup_ms=setup_ms,
                               collector_cpu_ms=(child_cpu() - cpu_before) * 1000,
                               hold_us=sum(r['total_ns'] for r in rows) / n / 1000)
