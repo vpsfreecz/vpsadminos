@@ -122,7 +122,11 @@ RSpec.describe OsCtl::Oomd::Controller do
         helper = instance_double(OsCtl::Oomd::RtnlCapture)
         allow(helper).to receive(:stopping=)
         allow(OsCtl::Oomd::RtnlCapture).to receive(:new).and_return(helper)
-        allow(helper).to receive(:run).and_yield.and_return({ result: 'empty' })
+        allow(helper).to receive(:run) do |_, on_sample:, **, &started|
+          started.call
+          on_sample.call('received_ns' => ns(99.25), 'observation' => 'open', 'active' => { 'id' => 'a' })
+          { result: 'empty' }
+        end
         expect(trace(policy, :success)).to eq(baseline)
         allow(helper).to receive(:run).and_raise(Errno::ENOENT)
         expect(trace(policy, :failure)).to eq(baseline)

@@ -35,6 +35,31 @@ RSpec.describe OsCtl::Oomd::Evidence do
     expect(evidence.status[:evidence_records]).to eq(8)
   end
 
+  it 'drops live samples before start, result, cleanup or controller capacity' do
+    output = +''
+    evidence = described_class.new(writer: lambda { |line|
+      output << line
+      line.bytesize
+    })
+    expect(evidence.diagnostic('started', {})).to be(true)
+    expect(evidence.rtnl_sample(id: 'x' * 3072)).to be(false)
+    expect(evidence.rtnl_sample(tick: 1)).to be(true)
+    expect(evidence.rtnl_sample(tick: 2)).to be(true)
+    expect(evidence.rtnl_sample(tick: 3)).to be(false)
+    expect(evidence.diagnostic_batch([{ type: 'result' }, { type: 'holders' }])).to be(true)
+    expect(evidence.diagnostic('rtnl_capture_cleanup_failed', {})).to be(true)
+    expect(evidence.reserve(504)).not_to be_nil
+    evidence.start
+    wait_for { evidence.status[:evidence_pending_records] == 0 }
+    expect(evidence.rtnl_sample(tick: 4)).to be(true)
+    evidence.stop
+    rows = output.lines.map { |line| JSON.parse(line) }
+    expect(rows.map { |r| r['event_sequence'] }).to eq((1..7).to_a)
+    expect(rows.map { |r| r['type'] }).to eq(%w[started rtnl_capture_sample rtnl_capture_sample result holders rtnl_capture_cleanup_failed rtnl_capture_sample])
+    expect(rows[3]['diagnostic_drops']).to eq(0)
+    expect(evidence.status[:evidence_bytes]).to eq(512 * described_class::LINE_BYTES)
+  end
+
   it 'retains partial writes, EINTR, EAGAIN and errors in exact stream order' do
     output = +''
     attempts = 0

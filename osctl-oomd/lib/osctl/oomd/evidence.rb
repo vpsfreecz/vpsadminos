@@ -25,7 +25,7 @@ module OsCtl::Oomd
       @changed = ConditionVariable.new
       @queue = []
       @records = @bytes = @sequence = @failures = 0
-      @diagnostics = @diagnostic_drops = 0
+      @diagnostics = @diagnostic_drops = @rtnl_samples = 0
       @stopping = false
       @control = reserve(CONTROL_RECORDS, CONTROL_RECORDS * LINE_BYTES)
     end
@@ -95,6 +95,24 @@ module OsCtl::Oomd
         @changed.broadcast
       end
       true
+    end
+
+    # At most two progress records, including a partially written head.
+    # Neither uses a controller reservation or a capture batch slot.
+    def rtnl_sample(fields)
+      @mutex.synchronize do
+        return false if @stopping || @rtnl_samples >= 2
+
+        line = JSON.generate(fields.merge(type: 'rtnl_capture_sample', evidence_schema: 1,
+                                          process_epoch: @epoch, event_sequence: @sequence + 1)) << "\n"
+        return false if line.bytesize > LINE_BYTES
+
+        @rtnl_samples += 1
+        @sequence += 1
+        @queue << [line, 0, :rtnl_sample]
+        @changed.broadcast
+        true
+      end
     end
 
     def diagnostic(type, fields)
@@ -189,15 +207,18 @@ module OsCtl::Oomd
             if head[1] == head[0].bytesize
               @mutex.synchronize do
                 @queue.shift
-                @bytes -= head[0].bytesize unless head[2] == :diagnostic
                 case head[2]
                 when :diagnostic
                   @diagnostics -= 1 if head[3]
+                when :rtnl_sample
+                  @rtnl_samples -= 1
                 when true
+                  @bytes -= head[0].bytesize
                   @control[0] += 1
                   @control[1] += LINE_BYTES
                   @bytes += LINE_BYTES
                 else
+                  @bytes -= head[0].bytesize
                   @records -= 1
                 end
                 @changed.broadcast

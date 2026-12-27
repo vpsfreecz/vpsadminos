@@ -51,6 +51,93 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
     data
   end
 
+  describe 'live observations' do
+    let(:settings) { OsCtl::Oomd::RtnlDiagnostics.settings(super().merge('enable' => true)) }
+
+    def sample
+      { 'version' => 1, 'tick' => 1, 'start_ns' => 1, 'scheduled_ns' => 250_000_001, 'sampled_ns' => 250_000_003,
+        'rounding_ns' => 5, 'observation' => 'open',
+        'active' => { 'kind' => 'container', 'pool' => 'tank', 'id' => 'ct1', 'cgroup_id' => 42, 'pid' => 80,
+                      'tid' => 81, 'acquisition_id' => 2, 'started_ns' => 8, 'age_ns' => 249_999_995 } }
+    end
+
+    it 'keeps the final report alone when the interval is explicitly null' do
+      settings['live_interval_ms'] = nil
+      helper(<<~RUBY)
+        abort if ENV.key?('RTNL_HOLD_FD') || ENV.key?('RTNL_HOLD_INTERVAL_MS')
+        puts #{JSON.generate(report).inspect}
+      RUBY
+      result = capture.run(trigger, on_sample: ->(_) {})
+      expect(result).not_to have_key('live')
+      expect(result['holders'].size).to eq(5)
+    end
+
+    it 'publishes while running, rejects broken packets and keeps the final result' do
+      ack = File.join(dir, 'received')
+      data = report.merge('live' => { 'interval_ms' => 250, 'sent' => 3, 'skipped' => 0, 'dropped' => 0 })
+      helper(<<~RUBY)
+        require 'socket'
+        socket = Socket.for_fd(Integer(ENV.fetch('RTNL_HOLD_FD')))
+        abort unless ENV.fetch('RTNL_HOLD_INTERVAL_MS') == '250'
+        warn 'Collecting RTNL holds for 1 s'
+        socket.send('x' * 2049, 0)
+        socket.send('{', 0)
+        socket.send(#{JSON.generate(sample).inspect}, 0)
+        sleep 0.01 until File.exist?(#{ack.inspect})
+        puts #{JSON.generate(data).inspect}
+      RUBY
+      clock = 0
+      allow(capture).to receive(:now) { clock }
+      samples = []
+      publish = lambda do |record|
+        samples << record
+        File.write(ack, 'ok')
+        false
+      end
+      result = Timeout.timeout(5) { capture.run(trigger, on_sample: publish) { clock = 260_000_000 } }
+      expect(samples).to eq([sample.except('version').merge('received_ns' => clock)])
+      expect(result['holders'].size).to eq(5)
+      expect(result['live']).to include(status: 'reported', received: 3, rejected: 2, log_drops: 1)
+    end
+
+    it 'ignores stale, inconsistent and repeated observations without losing later ticks' do
+      socket, sender = Socket.pair(:UNIX, :DGRAM)
+      live = { received: 0, rejected: 0, log_drops: 0, tick: 0, spawned_ns: 0 }
+      seen = []
+      allow(capture).to receive(:now).and_return(510_000_000)
+      second = sample.merge('tick' => 2, 'scheduled_ns' => 500_000_001, 'sampled_ns' => 500_000_001,
+                            'observation' => 'unobserved', 'active' => nil)
+      [sample.merge('version' => 2), sample.merge('active' => sample['active'].merge('age_ns' => 1)),
+       sample.merge('observation' => 'unobserved'), sample.merge('tick' => 3), sample, sample, second].each do |msg|
+        sender.send(JSON.generate(msg), 0)
+        capture.send(:read_sample, socket, live, ->(record) { seen << record })
+      end
+      allow(capture).to receive(:now).and_return(2_000_000_000)
+      sender.send(JSON.generate(second.merge('tick' => 3, 'scheduled_ns' => 750_000_001, 'sampled_ns' => 750_000_001)), 0)
+      capture.send(:read_sample, socket, live, ->(record) { seen << record })
+      expect(seen.map { |r| r['observation'] }).to eq(%w[open unobserved])
+      expect(live).to include(received: 8, rejected: 6, log_drops: 0)
+    ensure
+      socket&.close
+      sender&.close
+    end
+
+    it 'still accepts an older helper and a failed optional socket' do
+      helper("puts #{JSON.generate(report).inspect}")
+      expect(capture.run(trigger, on_sample: ->(_) {})['live']).to include(status: 'unsupported')
+      File.truncate(lock, 0)
+      allow(Socket).to receive(:pair).and_raise(Errno::EMFILE)
+      expect(capture.run(trigger, on_sample: ->(_) {})['live']).to include(status: 'unavailable')
+    end
+
+    it 'does not let optional metadata invalidate the final report' do
+      helper("puts #{JSON.generate(report.merge('live' => [])).inspect}")
+      result = capture.run(trigger, on_sample: ->(_) {})
+      expect(result['live']).to include(status: 'invalid')
+      expect(result['holders'].size).to eq(5)
+    end
+  end
+
   it 'retains optional diagnostic evidence without changing classification' do
     data = timed
     result = collect_report(data)

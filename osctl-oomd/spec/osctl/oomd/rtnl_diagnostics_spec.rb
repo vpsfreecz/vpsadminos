@@ -55,6 +55,32 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
     end
   end
 
+  it 'samples every 250 ms by default and allows slower sampling or an explicit opt-out' do
+    expect(settings.fetch('live_interval_ms')).to eq(250)
+    [nil, 250, 500].each do |ms|
+      expect(described_class.settings(settings.merge('live_interval_ms' => ms)).fetch('live_interval_ms')).to eq(ms)
+    end
+    [0, 1, 250.0, '250', 1000].each do |ms|
+      expect { described_class.settings('live_interval_ms' => ms) }.to raise_error(ArgumentError)
+    end
+  end
+
+  it 'links samples to the trigger and includes only fresh watchdog context' do
+    allow(capture).to receive(:run) do |_, on_sample:, **, &started|
+      started.call
+      on_sample.call('tick' => 1, 'received_ns' => 40_250_000_000)
+      on_sample.call('tick' => 6, 'received_ns' => 41_500_000_000)
+      { 'result' => 'empty', 'holders' => [] }
+    end
+    scheduler.observe(completed(3, 40).merge('boot_id' => 'boot'))
+    id = event.fetch('capture_id')
+    expect(event).to include('capture_id' => id, 'type' => 'rtnl_capture_sample', 'tick' => 1,
+                             'boot_id' => 'boot', 'epoch' => 'observer', 'probe' => 3,
+                             'watchdog' => include('state' => 'healthy', 'probe_sequence' => 3))
+    expect(event).to include('tick' => 6, 'watchdog' => nil)
+    expect(event).to include('capture_id' => id, 'type' => 'rtnl_capture_result')
+  end
+
   [0, 3, 346, 1024].each do |count|
     it "logs #{count} holders in ranked order across complete, bounded JSON pages" do
       rows = Array.new(count) do |i|
@@ -136,7 +162,7 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
 
   it 'keeps the result and reports cleanup separately without overlapping captures' do
     release = Queue.new
-    allow(capture).to receive(:run) do |_, on_result:, on_error:, &started|
+    allow(capture).to receive(:run) do |_, on_result:, on_error:, **, &started|
       started.call
       on_result.call({ 'result' => 'observed', 'holders' => [{ 'id' => '42' }] })
       on_error.call(RuntimeError.new('capture cleanup timeout'))

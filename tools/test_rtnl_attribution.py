@@ -55,6 +55,12 @@ def analyze(events):
 
 
 class Attribution(unittest.TestCase):
+    def test_live_samples_never_contribute_to_completed_totals(self):
+        events = evidence([holder(1, [(50, 450)])])
+        sample = dict(type='rtnl_capture_sample', process_epoch='oomd', capture_id='one',
+                      observation='open', active=dict(id='1', age_ns=300 * MS))
+        self.assertEqual(analyze([sample, *events]), analyze(events))
+
     def test_multiple_holders_and_recovery(self):
         # The first two share one slowdown. A third leads later. The busiest
         # waiter and a large hold after recovery should appear in neither.

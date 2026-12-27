@@ -10,6 +10,7 @@ module OsCtl::Oomd
       'pending_seconds' => 5,
       'capture_seconds' => 30,
       'max_holders' => nil,
+      'live_interval_ms' => 250,
       'cooldown_seconds' => 300
     }.freeze
     SECOND = 1_000_000_000
@@ -19,6 +20,11 @@ module OsCtl::Oomd
 
       cfg = DEFAULTS.merge(value || {})
       raise ArgumentError, 'rtnl_diagnostics.enable must be boolean' unless [true, false].include?(cfg['enable'])
+
+      interval = cfg['live_interval_ms']
+      unless interval.nil? || (interval.is_a?(Integer) && [250, 500].include?(interval))
+        raise ArgumentError, 'rtnl_diagnostics.live_interval_ms must be null, 250 or 500'
+      end
 
       max_holders = cfg['max_holders']
       unless max_holders.nil? || (max_holders.is_a?(Integer) && max_holders.between?(1, RtnlCapture::MAX_ROOTS))
@@ -123,7 +129,8 @@ module OsCtl::Oomd
         end
       end
       begin
-        result = @capture.run(trigger, on_result: publish, on_error: failure) do
+        sample = ->(record) { log_sample(id, trigger, record) }
+        result = @capture.run(trigger, on_result: publish, on_error: failure, on_sample: sample) do
           @evidence.diagnostic('rtnl_capture_started', trigger.merge(capture_id: id, capture_seconds: @seconds))
         end
       rescue StandardError => e
@@ -140,6 +147,15 @@ module OsCtl::Oomd
       # oomd enables Thread.abort_on_exception. No optional output error may
       # escape this worker and bring down the policy controller.
       nil
+    end
+
+    def log_sample(id, trigger, record)
+      frame = @latest
+      if frame && frame['epoch'] == trigger[:epoch] && frame['boot_id'] == trigger[:boot_id] &&
+         (record['received_ns'] - frame['observed_monotonic_ns']).between?(0, SECOND)
+        watchdog = frame.slice('state', 'probe_sequence', 'observed_monotonic_ns')
+      end
+      @evidence.rtnl_sample(record.merge(trigger.slice(:boot_id, :epoch, :probe), capture_id: id, watchdog:))
     end
 
     def log_result(id, trigger, result)

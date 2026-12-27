@@ -99,6 +99,16 @@ in
                 default = 30;
                 description = "Duration of an automatic RTNL hold capture.";
               };
+              live_interval_ms = mkOption {
+                type = types.nullOr (
+                  types.enum [
+                    250
+                    500
+                  ]
+                );
+                default = 250;
+                description = "Sample open RTNL acquisitions during capture every 250 or 500 ms. Null disables live samples.";
+              };
               max_holders = mkOption {
                 type = types.nullOr (types.ints.between 1 1024);
                 default = null;

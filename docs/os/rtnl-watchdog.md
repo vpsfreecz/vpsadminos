@@ -262,6 +262,15 @@ kernel takes time to release the probes. Discard any partial line if the
 command stops early. Installing the tool starts no service and leaves
 the watchdog and oomd settings unchanged.
 
+For [live observations in oomd](oomd.md#see-an-open-acquisition-during-capture),
+the supervisor can pass a connected Unix datagram socket in
+`RTNL_HOLD_FD` and a sampling interval of `250` or `500` in
+`RTNL_HOLD_INTERVAL_MS`. The collector sends a version 1 JSON datagram
+of at most 2,048 bytes per tick on this separate socket. It reads only
+the open acquisition, skips missed ticks and drops a message if the
+socket would block. The ordinary command needs neither variable. Its
+stdout still contains one final JSON line.
+
 Check `active` first. If the collector saw an acquisition without a release
 at the end of the window, this object gives the task's host PID and TID,
 owner and observed age in nanoseconds. The task may have released RTNL

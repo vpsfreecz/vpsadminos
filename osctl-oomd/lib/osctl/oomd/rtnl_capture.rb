@@ -1,4 +1,5 @@
 require 'json'
+require 'socket'
 
 module OsCtl::Oomd
   # Only the diagnostic worker owns or waits for this child. The inherited
@@ -18,13 +19,14 @@ module OsCtl::Oomd
       @program = settings.fetch('program')
       @seconds = settings.fetch('capture_seconds')
       @max_holders = settings['max_holders']
+      @interval = settings['live_interval_ms'] * 1_000_000 if settings['live_interval_ms']
       @cooldown = settings.fetch('cooldown_seconds') * SECOND
       @stopping = false
     end
 
     attr_writer :stopping
 
-    def run(trigger, on_result: nil, on_error: nil, &on_ready)
+    def run(trigger, on_result: nil, on_error: nil, on_sample: nil, &on_ready)
       File.open(@path, File::RDWR | File::CREAT | File::NOFOLLOW | File::NONBLOCK, 0o600) do |lock|
         stat = lock.stat
         raise 'unsafe capture lock' unless stat.file? && stat.uid == Process.euid && stat.mode.nobits?(0o077)
@@ -35,7 +37,7 @@ module OsCtl::Oomd
         return { result: 'suppressed', next_ns: } if next_ns
         return { result: 'shutdown' } if @stopping
 
-        collect(lock, on_result, on_error, &on_ready)
+        collect(lock, on_result, on_error, on_sample, &on_ready)
       end
     end
 
@@ -65,12 +67,24 @@ module OsCtl::Oomd
       nil
     end
 
-    def collect(lock, on_result, on_error)
+    def collect(lock, on_result, on_error, on_sample)
       phase = 'startup'
       deadline = now + (GRACE_SECONDS * SECOND)
       reader, writer = IO.pipe
       errors, stderr = IO.pipe
-      pid = Process.spawn(@program, @seconds.to_s, in: lock, out: writer, err: stderr, close_others: true)
+      options = { in: lock, out: writer, err: stderr, close_others: true }
+      env = { 'RTNL_HOLD_FD' => nil, 'RTNL_HOLD_INTERVAL_MS' => nil }
+      if @interval && on_sample
+        samples, sender = sample_socket
+        if sender
+          options[sender.fileno] = sender
+          env['RTNL_HOLD_FD'] = sender.fileno.to_s
+          env['RTNL_HOLD_INTERVAL_MS'] = (@interval / 1_000_000).to_s
+          live = { received: 0, rejected: 0, log_drops: 0, tick: 0, spawned_ns: now }
+        end
+      end
+      pid = Process.spawn(env, @program, @seconds.to_s, options)
+      sender&.close
       writer.close
       stderr.close
       streams = [reader, errors]
@@ -103,14 +117,24 @@ module OsCtl::Oomd
         # Drain buffered data first if the worker woke up late. Even a
         # continuously writing helper is bounded by MAX_OUTPUT.
         remaining = deadline - now
-        ready = IO.select(streams, nil, nil, remaining > 0 ? 0.1 : 0)
+        # Progress is optional. Only poll it between readiness and the
+        # report deadline, and never wait for socket EOF or drain a backlog.
+        poll = samples && phase == 'report' && remaining > 0 && live[:received] < expected_ticks
+        ready = IO.select(poll ? streams + [samples] : streams, nil, nil, remaining > 0 ? 0.1 : 0)
         unless ready
           raise "capture #{phase} timeout" if now >= deadline
 
           next
         end
 
+        if poll && ready.first == [samples]
+          read_sample(samples, live, on_sample)
+          next
+        end
+
         ready.first.each do |stream|
+          next if stream == samples
+
           chunk = stream.read_nonblock(16_384, exception: false)
           case chunk
           when nil then streams.delete(stream)
@@ -142,7 +166,9 @@ module OsCtl::Oomd
         next if result || !output.end_with?("\n")
         next if readiness && streams.include?(errors)
 
-        result = summarize(JSON.parse(output))
+        data = JSON.parse(output)
+        result = summarize(data)
+        result['live'] = live_summary(data, live) if @interval && on_sample
         phase = 'cleanup'
         deadline = now + (GRACE_SECONDS * SECOND)
         on_result&.call(result)
@@ -155,8 +181,88 @@ module OsCtl::Oomd
       on_error.call(e)
       nil
     ensure
-      [reader, writer, errors, stderr].compact.each(&:close)
+      [reader, writer, errors, stderr, sender, samples].compact.each(&:close)
       terminate(pid) if pid
+    end
+
+    def sample_socket
+      Socket.pair(:UNIX, :DGRAM)
+    rescue SystemCallError, IOError
+      nil
+    end
+
+    def expected_ticks = ((@seconds * SECOND) - 1) / @interval
+
+    def read_sample(socket, live, publish)
+      raw = socket.recv_nonblock(2049, exception: false)
+      return if raw == :wait_readable
+
+      live[:received] += 1
+      received = now
+      raise 'oversize sample' if raw.bytesize > 2048
+
+      msg = JSON.parse(raw)
+      raise 'bad sample' unless msg.is_a?(Hash) && msg['version'].eql?(1)
+
+      times = msg.slice('tick', 'start_ns', 'scheduled_ns', 'sampled_ns', 'rounding_ns')
+      raise 'bad sample times' unless times.size == 5 && times.values.all? { |n| counter?(n) }
+
+      start = times['start_ns']
+      tick = times['tick']
+      at = times['sampled_ns']
+      due = start + (tick * @interval)
+      unless tick.between?(live[:tick] + 1, expected_ticks) && start >= live[:spawned_ns] &&
+             (!live[:start] || live[:start] == [start, times['rounding_ns']]) &&
+             times['scheduled_ns'] == due && at.between?(due, due + @interval - 1) &&
+             received.between?(at, at + SECOND - 1) && received < start + (@seconds * SECOND)
+        raise 'invalid or late sample'
+      end
+
+      active = sample_owner(msg)
+      live[:start] ||= [start, times['rounding_ns']]
+      live[:tick] = tick
+      record = times.merge('observation' => msg['observation'], 'active' => active, 'received_ns' => received)
+      live[:log_drops] += 1 unless publish.call(record)
+    rescue StandardError
+      # Invalid optional data or a failed callback must not lose the report.
+      live[:rejected] += 1
+    end
+
+    def sample_owner(msg)
+      case msg['observation']
+      when 'open'
+        item = owner(msg.fetch('active'), %w[pid tid acquisition_id started_ns age_ns])
+        unless item['pid'].between?(1, 0xffff_ffff) && item['tid'].between?(1, 0xffff_ffff) &&
+               item['acquisition_id'] > 0 && item['acquisition_id'].even? &&
+               item['started_ns'] >= msg['start_ns'] - msg['rounding_ns'] &&
+               item['started_ns'] + item['age_ns'] == msg['sampled_ns']
+          raise 'inconsistent owner'
+        end
+
+        item
+      when 'unobserved', 'unavailable'
+        raise 'unexpected owner' unless msg.fetch('active').nil?
+      else
+        raise 'unknown observation'
+      end
+    end
+
+    def live_summary(data, live)
+      return { status: 'unavailable' } unless live
+
+      summary = live.slice(:received, :rejected, :log_drops)
+      stats = data['live']
+      return summary.merge(status: 'unsupported') if stats.nil?
+
+      if stats.is_a?(Hash) && stats['interval_ms'] == @interval / 1_000_000 &&
+         %w[sent skipped dropped].all? { |key| counter?(stats[key]) } &&
+         stats['sent'] + stats['skipped'] + stats['dropped'] == expected_ticks &&
+         stats['sent'] >= live[:received] &&
+         (!live[:start] || live[:start] == data.values_at('start_ns', 'rounding_ns'))
+        summary.merge(stats.slice('interval_ms', 'sent', 'skipped', 'dropped')).merge(status: 'reported')
+      else
+        summary.merge(status: 'invalid')
+      end
     end
 
     def terminate(pid)

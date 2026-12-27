@@ -80,6 +80,7 @@ These defaults apply under `osctl.oomd.settings.rtnl_diagnostics`.
 | `consecutive_slow_probes` | `3` | Number of successive slow completions |
 | `pending_seconds` | `5` | Minimum observed pending age |
 | `capture_seconds` | `30` | Capture length, from 1 to 300 seconds |
+| `live_interval_ms` | `250` | Sample the open acquisition every `250` or `500` ms during capture. Set to `null` for the final report alone. |
 | `max_holders` | `null` | Log all containers with completed holds, or set a limit from 1 to 1024 per capture |
 | `cooldown_seconds` | `300` | Minimum interval between attempts, including failures |
 
@@ -163,6 +164,52 @@ Oomd queues the entire result together. If the
 queue is full or a line exceeds 3072 bytes, it drops the batch and
 reports the cumulative `diagnostic_drops` count on the next diagnostic record.
 Missing records cannot establish that the node was healthy.
+
+### See an open acquisition during capture
+
+When automatic diagnostics are enabled, oomd logs up to four observations
+per second during each capture by default. The first tick is scheduled for
+250 ms after `start_ns`. A 30-second capture has 119 ticks before the cutoff.
+Set `osctl.oomd.settings.rtnl_diagnostics.live_interval_ms` to `500` for
+two observations per second or to `null` to keep only the final report.
+The watchdog trigger, cooldown and final report keep their usual timing.
+
+Match `rtnl_capture_sample` records to the start and result by
+`process_epoch` and `capture_id`. Read `observation` first.
+
+- `open` means the collector observed an acquisition and has yet to
+  observe its release. The `active` object gives the owner, host PID and
+  TID, `acquisition_id`, `started_ns` and `age_ns`. A container owner
+  includes `pool`, `id` and `cgroup_id` at acquisition.
+- `unobserved` means there is no recorded open acquisition. RTNL may
+  still be held by a caller the probes missed.
+- `unavailable` means the collector could not read a consistent owner.
+
+Repeated observations with one acquisition ID describe the same recorded
+hold. Never add their ages or count them as separate acquisitions.
+A missed unlock can leave a stale owner. A long observation alone cannot
+establish who caused a stall. Short holds between ticks still count in
+the final report when the collector sees both ends.
+
+`tick` counts scheduled intervals since `start_ns`. Compare
+`scheduled_ns`, `sampled_ns` and `received_ns` on the host monotonic
+clock to separate sampling delay from delivery delay. Check
+[`rounding_ns` and ownership limits](rtnl-watchdog.md#find-which-containers-hold-rtnl).
+`epoch` and `probe` identify the trigger. The optional `watchdog`
+object describes the latest validated frame from the same epoch within
+one second of receipt. It can describe a different probe.
+
+Live observations are best effort. The final result's `live.status` is
+`reported` with a supported collector, `unsupported` with an older one,
+`unavailable` if the socket could not be opened, or `invalid` for
+inconsistent progress counters. With `reported`, check the following
+counts before interpreting gaps.
+
+- The collector reports `sent`, `skipped` ticks and `dropped` sends.
+- Oomd counts `received` datagrams, `rejected` observations (including
+  stale or malformed data) and `log_drops` when the evidence queue cannot
+  accept a sample. Pending datagrams can be lost when the final report
+  arrives. A local enqueue does not guarantee delivery to a remote logger.
 
 ### Compare holders during slow requests
 
