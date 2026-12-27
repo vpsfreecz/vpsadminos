@@ -262,9 +262,10 @@ kernel takes time to release the probes. Discard any partial line if the
 command stops early. Installing the tool starts no service and leaves
 the watchdog and oomd settings unchanged.
 
-Check `active` first. If a task still held RTNL at the end of the window,
-this object gives its host PID and TID, owner and observed age in nanoseconds.
-The task may have released RTNL by the time you read the report.
+Check `active` first. If the collector saw an acquisition without a release
+at the end of the window, this object gives the task's host PID and TID,
+owner and observed age in nanoseconds. The task may have released RTNL
+since then, or the collector may have missed its release.
 A hold that began before capture is invisible, even if it lasted the entire
 window. Repeat the capture if the watchdog still reports delays.
 
@@ -320,6 +321,40 @@ add up to `unmatched`.
 `overwritten` counts acquisitions that replaced a recorded holder before
 the collector saw its release. Check this counter separately. Even a single
 missed hold can account for much of the delay.
+
+### Locate holds and gaps within a capture
+
+Offsets are signed nanoseconds relative to `start_ns`. A rounded timestamp
+near attachment can have a negative offset.
+
+- `max_offsets_ns` gives the start and end of the first longest completed
+  hold in each row.
+- `slices` divides the capture into six equal intervals. Each entry contains
+  `[count, min_total_ns, first_start_offset, last_end_offset]`. A hold
+  counts once in the interval where it ended, even if it started earlier.
+  The offsets span the holds that contributed positive conservative time
+  to that entry. Both are `null` if none did. Gaps within the span may
+  include other holders or idle time.
+- `error_offsets_ns` gives the first and last occurrence of each nonzero
+  pairing error, including `overwritten`. An early cluster of missing starts
+  can reflect callers already waiting when the collector attached. Later
+  gaps deserve separate investigation. Clock rounding can reverse the
+  apparent order of closely spaced events.
+
+`recursion_misses` reports how often the kernel skipped each BPF program
+between reads before arming and after disarming. A delayed collector
+can include skips well past the end of the capture. The keys `locked`,
+`killable`, `tried` and `releasing` correspond to the four mutex probes.
+An unavailable counter is `null`. If a task preempts another task running
+the same probe on the same CPU, the kernel can skip the probe before it
+checks the mutex address. These counts include unrelated mutexes.
+
+If the collector misses a release and the next acquisition by the same
+thread, it can count the idle time between the two holds. The pair can
+look valid even in an `observed` report. The clock correction in
+`min_total_ns` cannot remove this error.
+
+### Collector requirements
 
 The tool requires a vpsAdminOS x86-64 kernel with the clock setting above,
 BTF, tracing support and access to the

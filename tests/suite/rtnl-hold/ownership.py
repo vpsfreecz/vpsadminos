@@ -106,6 +106,11 @@ def check():
     assert owners['first']['count'] == 4 and owners['first']['max_ns'] >= 400_000_000, rows
     assert 390_000_000 <= owners['first']['min_total_ns'] <= owners['first']['total_ns'], rows
     assert owners['second']['count'] == 1 and owners['second']['max_ns'] < 400_000_000, rows
+    for row in rows:
+        start, end = row['max_offsets_ns']
+        assert end - start == row['max_ns'], row
+        assert len(row['slices']) == 6 and sum(s[0] for s in row['slices']) == row['count'], row
+        assert sum(s[1] for s in row['slices']) == row['min_total_ns'], row
 
     tool = capture(2)
     holder = task(b, 'lock 9000')
@@ -123,6 +128,8 @@ def check():
     join(holder)
     partial = finish(tool)
     assert partial['unmatched'] >= 1 and partial['active'] is None, partial
+    first, last = partial['error_offsets_ns']['missing_start']
+    assert -partial['rounding_ns'] <= first <= last < 2_000_000_000, partial
     assert partial['unmatched_reasons'] == {
         'missing_start': partial['unmatched'], 'owner_mismatch': 0,
         'invalid_timestamp': 0, 'invalid_slot': 0,

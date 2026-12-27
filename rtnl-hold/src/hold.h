@@ -2,12 +2,13 @@
 #pragma once
 #include <linux/types.h>
 
-enum { HOST, UNMAPPED, FIRST_ROOT, MAX_ROOTS = 1024, MAX_DEPTHS = 16 };
+enum { HOST, UNMAPPED, FIRST_ROOT, MAX_ROOTS = 1024, MAX_DEPTHS = 16, SLICES = 6 };
 
 struct inventory {
   __u64 mutex;
   __u64 osctl;
   __u64 rounding_ns;
+  __u64 duration_ns;
   __u32 depths[MAX_DEPTHS];
 };
 
@@ -17,24 +18,35 @@ struct owner {
   __u32 slot;
 };
 
+struct completion_slice {
+  __u64 count;
+  __u64 min_total_ns;
+  __u64 first_start_ns;
+  __u64 last_end_ns;
+};
+
 struct totals {
   __u64 count;
   __u64 zero_count;
   __u64 total_ns;
   __u64 min_total_ns;
   __u64 max_ns;
+  __u64 max_end_ns;
+  struct completion_slice slices[SLICES];
 };
 
-struct unmatched_reasons {
-  __u64 missing_start;
-  __u64 owner_mismatch;
-  __u64 invalid_timestamp;
-  __u64 invalid_slot;
+struct anomaly {
+  __u64 count;
+  __u64 first_ns;
+  __u64 last_ns;
 };
 
 struct capture {
   struct owner active;
-  struct unmatched_reasons unmatched;
-  __u64 overwritten;
+  struct anomaly missing_start;
+  struct anomaly owner_mismatch;
+  struct anomaly invalid_timestamp;
+  struct anomaly invalid_slot;
+  struct anomaly overwritten;
   struct totals rows[FIRST_ROOT + MAX_ROOTS];
 };
