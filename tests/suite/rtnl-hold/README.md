@@ -34,9 +34,17 @@ action gates disabled. Only the diagnostic pending threshold is shortened
 to two seconds so the watchdog can trigger capture within the fixture's
 nine-second safety limit. The first holder and the blocked watchdog both
 entered the lock function before attachment. Their releases count as
-missing starts, and the later holds make the result `observed`. A second owner
-and twelve waiters exercise attribution under two busy readers in the
-default 30-second window. The test suspends the collector until eight
+missing starts, and the later holds make the result `observed`. In the
+default 30-second window a second owner blocks three more cgroups,
+twelve waiters and the next watchdog request under two busy readers.
+Each of the three cgroups takes two turns holding RTNL. The fixture
+confirms acquisition independently of BPF. The test joins the service
+logs and checks that the offline report for the slow request identifies
+all four holders, flags the single long hold and excludes the waiters.
+Run the separate synthetic log cases with
+`python3 tools/test_rtnl_attribution.py` from the repository root.
+
+The test suspends the collector until eight
 seconds past the end of that window. A further acquisition by a waiter
 must leave the count at twelve. Check the structured result, continued
 sampling and absence of action records in the service log.
