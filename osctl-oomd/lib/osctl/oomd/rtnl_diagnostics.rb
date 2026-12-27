@@ -71,6 +71,7 @@ module OsCtl::Oomd
       end
 
       @next_ns = trigger[:qualified_ns] + @cooldown
+      trigger[:boot_id] = frame['boot_id']
       trigger[:suppressed] = @skipped
       @skipped = 0
       @thread = Thread.new { capture(trigger) }
@@ -143,7 +144,7 @@ module OsCtl::Oomd
 
     def log_result(id, trigger, result)
       frame = @latest
-      summary = result.merge(capture_id: id, epoch: trigger[:epoch], probe: trigger[:probe], reason: trigger[:reason],
+      summary = result.merge(capture_id: id, boot_id: trigger[:boot_id], epoch: trigger[:epoch], probe: trigger[:probe], reason: trigger[:reason],
                              finished_ns: Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond),
                              watchdog_state: frame&.fetch('state'), slow_count: frame&.dig('latency_run', 'slow_count'))
       @evidence.diagnostic_batch(result_pages(summary))

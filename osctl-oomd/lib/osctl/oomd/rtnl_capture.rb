@@ -8,6 +8,8 @@ module OsCtl::Oomd
     MAX_OUTPUT = 2 * 1024 * 1024
     MAX_ROOTS = 1024
     UNMATCHED_REASONS = %w[missing_start owner_mismatch invalid_timestamp invalid_slot].freeze
+    PROBES = %w[locked killable tried releasing].freeze
+    SLICES = 6
     GRACE_SECONDS = 30
     SECOND = 1_000_000_000
 
@@ -186,6 +188,8 @@ module OsCtl::Oomd
         result['unmatched_reasons'] = reasons
       end
 
+      offsets = -result['rounding_ns']...(@seconds * SECOND)
+      probe_diagnostics(data, result, offsets)
       rows = data.fetch('completed')
       raise 'bad capture rows' unless rows.is_a?(Array) && rows.size <= result['roots'] + 2 && result['roots'] <= MAX_ROOTS
 
@@ -196,6 +200,8 @@ module OsCtl::Oomd
         item = owner(row, %w[count zero_count total_ns min_total_ns max_ns])
         raise 'bad hold count' if item['count'] == 0
         raise 'bad hold totals' if item['zero_count'] > item['count'] || item['min_total_ns'] > item['total_ns'] || item['max_ns'] > item['total_ns']
+
+        timing(row, item, offsets)
 
         if item['kind'] == 'container'
           containers << item
@@ -221,6 +227,71 @@ module OsCtl::Oomd
     end
 
     def counter?(value) = value.is_a?(Integer) && value.between?(0, (1 << 64) - 1)
+
+    def offset?(value, range) = value.is_a?(Integer) && range.cover?(value)
+
+    def pair?(pair, offsets)
+      pair.is_a?(Array) && pair.size == 2 && pair.all? { |n| offset?(n, offsets) }
+    end
+
+    def probe_diagnostics(data, result, offsets)
+      if data.has_key?('recursion_misses')
+        skips = data['recursion_misses']
+        unless skips.is_a?(Hash) && skips.keys.sort == PROBES.sort && skips.values.all? { |value| value.nil? || counter?(value) }
+          raise 'bad recursion counters'
+        end
+
+        result['recursion_misses'] = skips
+      end
+      return unless data.has_key?('error_offsets_ns')
+
+      errors = data['error_offsets_ns']
+      counts = result.fetch('unmatched_reasons').merge('overwritten' => result['overwritten'])
+      expected = counts.select { |_, n| n > 0 }.keys
+      # Different clock domains can make the last error appear slightly earlier.
+      unless errors.is_a?(Hash) && errors.keys.sort == expected.sort && errors.values.all? { |pair| pair?(pair, offsets) }
+        raise 'bad error offsets'
+      end
+
+      result['error_offsets_ns'] = errors
+    end
+
+    def timing(row, item, offsets)
+      return unless row.has_key?('max_offsets_ns') || row.has_key?('slices')
+
+      longest = row['max_offsets_ns']
+      unless pair?(longest, offsets) && longest.last - longest.first == item['max_ns']
+        raise 'bad longest hold interval'
+      end
+
+      slices = row['slices']
+      unless slices.is_a?(Array) && slices.size == SLICES &&
+             slices.each_with_index.all? { |slice, i| valid_slice?(slice, i, offsets) } &&
+             slices.sum(&:first) == item['count'] && slices.sum { |s| s[1] } == item['min_total_ns'] &&
+             includes_longest?(slices, longest, offsets)
+        raise 'bad hold slices'
+      end
+
+      item['max_offsets_ns'] = longest
+      item['slices'] = slices
+    end
+
+    def includes_longest?(slices, longest, offsets)
+      count, minimum, first, last = slices[[longest.last, 0].max * SLICES / offsets.end]
+      contribution = longest.last - longest.first + offsets.begin
+      count > 0 && (contribution <= 0 || (minimum >= contribution && first <= longest.first && last >= longest.last))
+    end
+
+    def valid_slice?(slice, index, offsets)
+      return false unless slice.is_a?(Array) && slice.size == 4
+
+      count, minimum, first, last = slice
+      return false unless counter?(count) && counter?(minimum)
+      return first.nil? && last.nil? if minimum == 0
+
+      count > 0 && offset?(first, offsets) && offset?(last, offsets) &&
+        last - first >= minimum && [last, 0].max * SLICES / offsets.end == index
+    end
 
     def owner(row, counters)
       item = row.slice('kind', *counters)

@@ -39,6 +39,47 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
     report.merge('unmatched' => 55, 'unmatched_reasons' => reasons)
   end
 
+  def timed
+    data = queued
+    data['error_offsets_ns'] = { 'missing_start' => [-3, 110] }
+    data['recursion_misses'] = { 'locked' => 42, 'tried' => 0, 'killable' => nil, 'releasing' => 2 }
+    data['completed'].each do |row|
+      row['min_total_ns'] = 45
+      row['max_offsets_ns'] = [-2, 48]
+      row['slices'] = [[1, 45, -2, 48]] + Array.new(4) { [0, 0, nil, nil] } + [[1, 0, nil, nil]]
+    end
+    data
+  end
+
+  it 'retains optional diagnostic evidence without changing classification' do
+    data = timed
+    result = collect_report(data)
+    expect(result).to include('result' => 'observed', 'recursion_misses' => data['recursion_misses'],
+                              'error_offsets_ns' => data['error_offsets_ns'], 'host' => data['completed'].last)
+    expect(result['holders']).to match_array(data['completed'][0...-1])
+  end
+
+  it 'rejects malformed probe and pairing evidence' do
+    data = timed
+    data['recursion_misses']['locked'] = -1
+    expect { capture.send(:summarize, data) }.to raise_error('bad recursion counters')
+    data = timed
+    data['error_offsets_ns']['missing_start'] = [-6, 12]
+    expect { capture.send(:summarize, data) }.to raise_error('bad error offsets')
+    expect { capture.send(:summarize, timed.merge('error_offsets_ns' => {})) }.to raise_error('bad error offsets')
+  end
+
+  it 'rejects inconsistent slice counts, times, intervals and bucket assignments' do
+    [[2, 45, -2, 48], [1, 44, -2, 48], [1, 45, nil, 48], [1, 45, -2, 500_000_000]].each do |slice|
+      data = timed
+      data['completed'].first['slices'][0] = slice
+      expect { capture.send(:summarize, data) }.to raise_error('bad hold slices')
+    end
+    data = timed
+    data['completed'].first['max_offsets_ns'] = [-2, 50]
+    expect { capture.send(:summarize, data) }.to raise_error('bad longest hold interval')
+  end
+
   it 'drains both pipes and treats legacy unmatched releases as incomplete' do
     helper("abort unless ARGV == ['1']\nwarn('e' * 100_000)\nputs #{JSON.generate(report).inspect}")
     result = capture.run(trigger) { nil }
@@ -232,7 +273,7 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
 
   it 'publishes a large snapshot while the lock is held and reaps a stuck child' do
     child = File.join(dir, 'child')
-    data = report
+    data = timed
     data['roots'] = 1024
     row = data['completed'].first
     data['completed'] = Array.new(1024) { |i| row.merge('id' => i.to_s, 'cgroup_id' => i) }
