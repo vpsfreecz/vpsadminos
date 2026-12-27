@@ -49,6 +49,7 @@ import ../make-test.nix (
             environment.etc."rtnl-watchdog-test".source = ./rtnl-watchdog;
             environment.etc."rtnl-watchdog-test-busybox".source = "${pkgs.pkgsStatic.busybox}/bin/busybox";
             environment.etc."rtnl-hold-test".source = ./rtnl-hold;
+            environment.etc."rtnl-analysis/rtnl_attribution.py".source = ../../tools/rtnl_attribution.py;
             environment.etc."rtnl-hold-kernel-release".text = kernel.modDirVersion;
           };
       };

@@ -164,6 +164,73 @@ queue is full or a line exceeds 3072 bytes, it drops the batch and
 reports the cumulative `diagnostic_drops` count on the next diagnostic record.
 Missing records cannot establish that the node was healthy.
 
+### Compare holders during slow requests
+
+Several containers can take turns holding RTNL. Others can acquire it
+frequently while the queue drains. To compare them, collect the capture
+pages and [ordered watchdog events](rtnl-watchdog.md#ordered-probe-evidence)
+from one node. Include the start of the triggering probe and a completed
+probe at or after the end of the capture. Keep watchdog events in order.
+From the vpsAdminOS source tree, run the offline analysis with Python 3.
+
+```sh
+cat watchdog.log oomd.log | python3 tools/rtnl_attribution.py
+```
+
+The script accepts one JSON record per line, optionally preceded by a
+log timestamp or syslog prefix. Use a bounded excerpt. It writes one JSON
+object per capture. Check `uncertainty` first. Missing or duplicate pages
+and omitted holders prevent a comparison. Older captures without timing
+data and gaps in watchdog coverage still allow a whole-window comparison.
+The `diagnostic_drops` counter is cumulative. A previous drop need not
+affect the current report.
+
+Compare `window` with each entry in `slow_probes`. The latter covers only
+the overlap between tracing and a request that took more than
+`--slow-ms` (default 1000). A probe already pending at attachment can have
+very little overlap. The original holder remains unknown. A null list
+means the comparison was unavailable. An empty list means no slow
+request overlapped the window.
+
+`slow_runs` groups consecutive slow probes. Each run compares all holders
+over the union of those requests within the capture. It excludes the gaps
+between requests. A fast response ends the run. A coverage gap leaves
+both comparisons unavailable. Compare a run with its individual probes
+to see which holders took turns. One long hold can span several probes
+and still provide just one observation.
+
+For each [completion slice](rtnl-watchdog.md#locate-holds-and-gaps-within-a-capture),
+the script excludes time that could fall outside the probe. It also checks
+the longest hold directly and uses the larger estimate, counting that
+hold only once. The result can miss short holds. Compare completion rates
+in slices entirely inside slow requests (`slow`) with those outside
+(`other`). The script reports `mixed` slices separately.
+
+`contributors` lists all container cgroup IDs with at least `--min-ms`
+(default 100) and `--min-share` (default 0.1) of the conservative time
+measured in that comparison. These exploratory filters apply only to the
+offline report. The denominator includes host and unmapped work and
+excludes open holds. `group_share` gives the combined share. An empty
+group can mean diffuse activity or insufficient evidence.
+
+Check `timing_uncertain` when a slice also covers recovery. For example,
+a container may hold RTNL during a slow request and then hold it longer
+after the request ends. The report can locate the longest hold precisely
+but may be unable to place the shorter one. Each row gives the lower
+and upper bounds on overlap of recorded conservative time in
+`min_total_ns` and `possible_ns`. A container appears in `timing_uncertain`
+if only its upper bound meets both filters with other holders at their
+lower bounds. It stays outside `contributors`. Never sum these upper
+bounds. Several containers can compete for the same part of a slice.
+
+Each row shows what remains after removing its longest recorded hold
+from the window. For a slow request, only the overlap with that hold
+is removed. `sensitive_to_one_hold` means a single hold as large as the
+recorded maximum could change the conclusion. `retained` means the row
+would still qualify. Look for repeated contributions on the same boot,
+pool and cgroup across separate stalls. Neither classification proves
+abuse or changes oomd actions.
+
 ## Enable the RTNL watchdog gate
 
 The watchdog is a separate service. It can export Prometheus metrics without
