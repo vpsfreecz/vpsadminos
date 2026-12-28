@@ -829,4 +829,210 @@ RSpec.describe VpsadminosFailureLogs do
     expect(status).to be_success, stderr
     expect(stdout).to include('fake-guest identity/cap/no-follow/timer matrix passed')
   end
+
+  describe 'late failure-only livepatch diagnostics' do
+    let(:row) do
+      { 'rowId' => 'fixture-set--vendor-busy--intel', 'template' => 'kernel/livepatch-set',
+        'scope' => 'set', 'validator' => 'builtin/generic-livepatch-safety-v1', 'role' => 'busy-transition' }
+    end
+
+    def row_test(row, path: "kernel/livepatch-set@#{row['rowId']}")
+      # Exercise TestList's actual metadata interface, not a bespoke test double.
+      TestRunner::TestList.allocate.send(:parse_one, path, JSON.generate(
+                                                             'templateArgs' => { 'row' => row }, 'testScripts' => {}
+                                                           ))
+    end
+
+    def collect_row(directory, test)
+      TestRunner::Hook.call(:after_test_script_run,
+                            kwargs: { script_result:, machines: { machine: }, state_dir: directory, test: })
+    end
+
+    def fake_late_guest(case_name = :survivor, phase: 'entry')
+      files = { '/proc/uptime' => '200.00 1400.00', '/proc/sys/kernel/osrelease' => 'fixture.patched' }
+      pid = '90001'
+      stat = lambda do |start|
+        fields = ['R', '1', pid] + (['0'] * 8) + %w[8 3078] + (['0'] * 6) + [start.to_s]
+        "#{pid} (sh) #{fields.join(' ')}"
+      end
+      files["/proc/#{pid}/cmdline"] = "sh\0-c\0echo 0 > /sys/kernel/livepatch/lp_fixture/enabled\0"
+      files["/proc/#{pid}/stat"] = stat.call(77)
+      files["/proc/#{pid}/status"] = "State:\tR\nPPid:\t1\nSigPnd:\t0001\nShdPnd:\t0000\nName:\tprivate\n"
+      files["/proc/#{pid}/patch_state"] = '0'
+      files["/proc/#{pid}/wchan"] = '0'
+      files["/proc/#{pid}/stack"] = ''
+      %w[enabled transition replace].zip(%w[0 1 0]).each do |name, value|
+        files["/sys/kernel/livepatch/lp_fixture/#{name}"] = value
+      end
+      pids = [pid]
+      if case_name == :finished
+        pids = []
+        files['/proc/sys/kernel/osrelease'] = 'fixture.native'
+      elsif %i[ambiguous groups output_cap].include?(case_name)
+        pids = (90_001..(case_name == :ambiguous ? 90_002 : 90_010)).map(&:to_s)
+        pids.drop(1).each do |other|
+          files.dup.each do |name, value|
+            next unless name.start_with?("/proc/#{pid}/")
+
+            files[name.sub(pid, other)] = name.end_with?('/stat') ? value.sub(pid, other) : value
+          end
+        end
+        if case_name == :output_cap
+          files.each_key { |name| files[name] = 'x' * 2047 if name.end_with?('/stack', '/wchan') }
+        end
+      elsif case_name == :cap
+        pids = (1..65).map(&:to_s)
+      elsif case_name == :missing
+        files.delete("/proc/#{pid}/stack")
+      elsif case_name == :unsafe
+        files["/proc/#{pid}/cmdline"] = "sh\0-c\0echo 0 > /sys/kernel/livepatch/lp_fixture/enabled; injected-command\0"
+      elsif case_name == :read_cap
+        files["/proc/#{pid}/stack"] = 'x' * 4096
+      elsif case_name == :malformed
+        files["/proc/#{pid}/stat"] = stat.call('invalid')
+      end
+      seen = []
+      stat_reads = 0
+      allow(File).to receive(:open) do |name, flags, &block|
+        expect(flags & File::NOFOLLOW).not_to eq(0)
+        expect(flags & (File::WRONLY | File::RDWR)).to eq(0)
+        seen << name
+        raise Errno::ENOENT unless files.has_key?(name)
+
+        value = files.fetch(name)
+        if name == "/proc/#{pid}/stat"
+          stat_reads += 1
+          value = stat.call(78) if case_name == :reuse && stat_reads > 1
+        end
+        block.call(StringIO.new(value))
+      end
+      allow(File).to receive(:directory?).with('/sys/module/lp_fixture').and_return(case_name != :finished)
+      allow(File).to receive(:directory?).with('/sys/kernel/livepatch/lp_fixture').and_return(case_name != :finished)
+      allow(Dir).to receive(:foreach).with('/sys/kernel/livepatch') do |_, &block|
+        block.call('lp_fixture') unless case_name == :finished
+      end
+      allow(Dir).to receive(:foreach).with('/sys/module') do |_, &block|
+        block.call('lp_fixture') unless case_name == :finished
+      end
+      allow(IO).to receive(:popen) do |command, **_, &block|
+        case command
+        when ['ps', '-C', 'sh', '-o', 'pid=']
+          block.call(StringIO.new("#{pids.join("\n")}\n"))
+        when 'dmesg 2>&1 | tail -c 8192'
+          block.call(StringIO.new("[ 201.001] livepatch: 'lp_fixture': unpatching complete\n"))
+        else
+          raise "unexpected tool #{command.inspect}"
+        end
+      end
+      stub_const('ARGV', [phase])
+      output = StringIO.new
+      original_stdout = $stdout
+      begin
+        $stdout = output
+        Module.new.module_eval(described_class.late_livepatch_ruby, 'fake-late-guest', 1)
+      ensure
+        $stdout = original_stdout
+      end
+      expect(output.string.bytesize).to be <= 30_000
+      [output.string, seen]
+    end
+
+    it 'selects real suffixed busy/aged rows on only the reserved channel, in one transaction' do
+      allow(machine).to receive_messages(shells: OsVm::ShellCollection.new(machine, diagnostics: instance_double(OsVm::Shell)), execute: [7, 'broad output'])
+      %w[busy-transition aged-transition].each do |role|
+        with_tmpdir { |dir| collect_row(dir, row_test(row.merge('role' => role))) }
+      end
+      expect(machine).to have_received(:execute).with(described_class.diagnostics_script(livepatch: true),
+                                                      timeout: 300, shell: :diagnostics).twice
+      script = described_class.diagnostics_script(livepatch: true)
+      expect(script.index('post-failure livepatch entry')).to be < script.index('run date -Ins')
+      expect(script.rindex('post-failure livepatch end')).to be > script.index("show_glob '/tmp/osctld-restart-blocks/*/*'")
+      expect(script).to include(described_class.diagnostics_script, 'broad_status=$?', 'exit "$broad_status"')
+    end
+
+    it 'leaves missing, unrelated, mismatched and manager metadata on the original collector' do
+      tests = [nil, row_test(row, path: 'kernel/livepatch-set'),
+               row_test(row, path: 'other/livepatch-set@fixture'), row_test(row.merge('role' => 'lifecycle')),
+               row_test(row.merge('scope' => 'fix')), row_test(row.merge('managerFixture' => true)),
+               row_test(row.merge('validator' => 'other')), row_test(row.merge('template' => 'other'))]
+      tests.each { |test| expect(described_class.late_livepatch_test?(test)).to be(false) }
+      allow(machine).to receive(:execute).and_return([0, 'original'])
+      with_tmpdir { |dir| collect_row(dir, row_test(row)) }
+      expect(machine).to have_received(:execute).with(described_class.diagnostics_script, timeout: 300, shell: nil).once
+    end
+
+    it 'does nothing for successful or stopped qualifying guests, preserving the original failure on log errors' do
+      allow(machine).to receive(:execute).and_raise('diagnostics failed')
+      allow(machine).to receive(:running?).and_return(false)
+      with_tmpdir { |dir| collect_row(dir, row_test(row)) }
+      allow(machine).to receive(:running?).and_return(true)
+      allow(script_result).to receive(:unexpected_result?).and_return(false)
+      with_tmpdir { |dir| collect_row(dir, row_test(row)) }
+      expect(machine).not_to have_received(:execute)
+      allow(script_result).to receive(:unexpected_result?).and_return(true)
+      with_tmpdir do |dir|
+        expect { collect_row(dir, row_test(row)) }.not_to raise_error
+        expect(File.read(File.join(dir, 'machine-failure-diagnostics.log'))).to include('diagnostics failed')
+      end
+    end
+
+    it 'samples an exact high-PID runnable survivor with identity, signals and raw completion then rechecks state' do
+      output, = fake_late_guest
+      expect(output).to include('"systemTicks":"3078"', '"parent":"1"', '"sameIdentity":true',
+                                'SigPnd:', '"transition":"1"', 'unpatching complete', 'uptime before', 'uptime after')
+      expect(output).not_to include('private')
+      output, seen = fake_late_guest(:finished, phase: 'end')
+      expect(output).to include('fixture.native', '"livepatch/module names",[]')
+      expect(seen).not_to include(a_string_matching(%r{\A/proc/\d+/}))
+    end
+
+    it 'does not claim absence, continuity or uniqueness for reused, missing, ambiguous or capped evidence' do
+      { reuse: 'writer raced/reused/missing', missing: 'Errno::ENOENT', ambiguous: '"ambiguous":true',
+        malformed: 'writer raced/reused/missing', output_cap: 'output cap',
+        read_cap: 'read cap', cap: 'candidate cap', groups: 'writer group cap (8)' }.each do |name, marker|
+        output, = fake_late_guest(name)
+        expect(output).to include(marker)
+      end
+      output, seen = fake_late_guest(:unsafe)
+      expect(output).not_to include('disable writer', 'injected-command')
+      expect(seen).not_to include(a_string_ending_with('/status'))
+      output, = fake_late_guest(:finished)
+      expect(output).to include('fixture.native', 'not proved by a bounded racing scan')
+    end
+
+    it 'keeps wrapper errors/timeouts bounded and preserves broad exit status' do
+      script = described_class.diagnostics_script(livepatch: true)
+      _stdout, stderr, status = Open3.capture3('sh', '-n', stdin_data: script)
+      expect(status).to be_success, stderr
+      allow(described_class).to receive(:broad_diagnostics_script).and_return("printf 'original broad output\\n'\nfalse\n")
+      # A fake timeout never starts Ruby or reads host proc/sysfs. Exercise the
+      # actual generated script and its final status across both failed samples.
+      stdout, stderr, status = Open3.capture3('sh', '-c', "timeout() { return 124; }\n#{described_class.diagnostics_script(livepatch: true)}")
+      expect(status.exitstatus).to eq(1)
+      expect(stdout).to include('original broad output', 'entry pipeline status=124', 'end pipeline status=124')
+      expect(stderr).to be_empty
+      expect(script.scan('timeout -k 1 2 sh -c').length).to eq(2)
+      expect(script).to include('head -c 31744')
+      expect(script).not_to include('sleep ', 'sysrq', 'kill ', 'environ', '/syscall')
+    end
+
+    it 'caps interpreter stderr too and leaves unsuccessful or truncated samples unknown' do
+      with_tmpdir do |dir|
+        ruby = File.join(dir, 'ruby')
+        ["printf '%40000s' x >&2", "printf 'interpreter unavailable\\n' >&2; exit 127"].each do |body|
+          # Replace only the interpreter; the actual timeout/head wrapper runs
+          # finite fixture code, never the guest probe or host proc/sysfs reads.
+          File.write(ruby, "#!/bin/sh\n#{body}\n")
+          File.chmod(0o700, ruby)
+          stdout, stderr, status = Open3.capture3({ 'PATH' => "#{dir}:#{ENV.fetch('PATH')}" },
+                                                  'sh', '-c', described_class.late_livepatch_script('entry'))
+          expect(status).to be_success
+          expect(stdout.bytesize).to be < 32 * 1024
+          expect(stdout).to include('missing summary/caps/timeouts mean unknown')
+          expect(stdout).not_to include('["summary",')
+          expect(stderr).to be_empty
+        end
+      end
+    end
+  end
 end

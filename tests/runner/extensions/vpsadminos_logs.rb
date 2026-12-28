@@ -4,14 +4,15 @@ require 'shellwords'
 module VpsadminosFailureLogs
   module_function
 
-  def collect(machine, path)
+  def collect(machine, path, test: nil)
     FileUtils.mkdir_p(File.dirname(path))
 
     # A timed-out guest command can still occupy its worker shell. Reuse the
     # existing reserved channel when the test provides one; ordinary machines
     # without it retain their current command path and collection timeout.
     shell = machine.shells.include?(:diagnostics) ? :diagnostics : nil
-    status, output = machine.execute(diagnostics_script, timeout: 300, shell:)
+    script = diagnostics_script(livepatch: shell == :diagnostics && late_livepatch_test?(test))
+    status, output = machine.execute(script, timeout: 300, shell:)
 
     File.open(path, 'w') do |f|
       f.puts("machine: #{machine.name}")
@@ -418,7 +419,154 @@ module VpsadminosFailureLogs
     PYTHON
   end
 
-  def diagnostics_script
+  # TestList retains the suffixed path and templateArgs from the real row.
+  # Never infer qualification from a name substring or use an ordinary shell.
+  def late_livepatch_test?(test)
+    return false unless test && test.template_args.is_a?(Hash)
+
+    row = test.template_args['row']
+    row.is_a?(Hash) && row['rowId'].is_a?(String) && !row['rowId'].empty? &&
+      test.path == "kernel/livepatch-set@#{row['rowId']}" &&
+      row['template'] == 'kernel/livepatch-set' && row['scope'] == 'set' &&
+      row['validator'] == 'builtin/generic-livepatch-safety-v1' &&
+      %w[busy-transition aged-transition].include?(row['role']) && !row['managerFixture']
+  end
+
+  def late_livepatch_script(phase)
+    # Ruby is already in the guest defaults. Bound stderr too, including a
+    # missing interpreter. A pipeline status alone is not a successful sample:
+    # a missing summary, any cap, timeout or race leaves the evidence unknown.
+    <<~SH
+      printf '\n===== post-failure livepatch #{phase} (not at expiry) =====\n'
+      timeout -k 1 2 sh -c 'ruby - "$1" 2>&1 | head -c 31744' late-livepatch #{phase} <<'LATE_LIVEPATCH'
+      #{late_livepatch_ruby}LATE_LIVEPATCH
+      printf 'post-failure #{phase} pipeline status=%s; missing summary/caps/timeouts mean unknown\n' "$?"
+    SH
+  end
+
+  def late_livepatch_ruby
+    <<~'RUBY'
+      require 'json'
+      $stdout.sync = true
+      remaining = 30_000
+      emit = lambda do |label, value|
+        line = JSON.generate([label, value]) + "\n"
+        if line.bytesize <= remaining
+          print line
+          remaining -= line.bytesize
+        else
+          puts '["unknown","output cap"]' if remaining >= 32
+          remaining = 0
+        end
+      end
+      read = lambda do |path, limit = 2048|
+        data = File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) { |f| f.read(limit) }.to_s
+        emit.call('unknown', "read cap: #{path}") if data.bytesize >= limit
+        data.bytesize < limit ? data : nil
+      rescue StandardError => e
+        emit.call('unknown', "#{path}: #{e.class}")
+        nil
+      end
+      identity = lambda do |pid|
+        raw = read.call("/proc/#{pid}/stat")
+        next nil unless raw
+
+        fields = raw.rpartition(')').last.split
+        next nil unless raw.start_with?("#{pid} (") && fields.length >= 20
+        next nil unless /\A[A-Za-z]\z/.match?(fields[0]) &&
+                        [1, 2, 11, 12, 19].all? { |i| /\A[0-9]+\z/.match?(fields[i]) }
+
+        { pid: pid, state: fields[0], parent: fields[1], group: fields[2],
+          userTicks: fields[11], systemTicks: fields[12], startTicks: fields[19] }
+      end
+      begin
+        emit.call('post-failure phase', ARGV.fetch(0))
+        emit.call('uptime before', read.call('/proc/uptime'))
+        emit.call('release', read.call('/proc/sys/kernel/osrelease'))
+        if ARGV[0] == 'entry'
+          # Filter by comm BEFORE the cap: unrelated low-PID tasks cannot hide
+          # a late writer. ps failure/overflow never establishes writer absence.
+          table = IO.popen(['ps', '-C', 'sh', '-o', 'pid='], err: File::NULL) { |f| f.read(4096) }.to_s
+          emit.call('candidate table status', $?&.exitstatus)
+          pids = table.lines.map(&:strip)
+          emit.call('candidate scan', 'unknown if raced; capped at 64 shell candidates')
+          emit.call('unknown', 'candidate cap') if table.bytesize >= 4096 || pids.length > 64
+          count = 0
+          pids.take(64).each do |pid|
+            next unless /\A[1-9][0-9]*\z/.match?(pid)
+
+            before = identity.call(pid)
+            argv = read.call("/proc/#{pid}/cmdline")
+            next unless argv&.end_with?("\0")
+
+            args = argv.split("\0")
+            next unless args.length == 3 && File.basename(args[0]) == 'sh' && args[1] == '-c'
+
+            match = /\Aecho 0 > \/sys\/kernel\/livepatch\/([a-zA-Z0-9_]+)\/enabled\z/.match(args[2])
+            next unless match
+
+            count += 1
+            if count > 8
+              emit.call('unknown', 'writer group cap (8)')
+              break
+            end
+            emit.call('disable writer', { module: match[1], before: before })
+            %w[status patch_state wchan stack].each do |name|
+              data = read.call("/proc/#{pid}/#{name}")
+              data = data&.lines&.grep(/\A(?:State|PPid|NSpgid|SigPnd|ShdPnd|SigBlk):/)&.join if name == 'status'
+              emit.call(name, data)
+            end
+            after = identity.call(pid)
+            same = before && after && %i[pid group startTicks].all? { |key| before[key] == after[key] }
+            emit.call('writer after', { identity: after, sameIdentity: !!same })
+            emit.call('unknown', 'writer raced/reused/missing') unless same
+          end
+          emit.call('writer matches', { sampled: [count, 8].min, ambiguous: count != 1,
+                                       absence: 'not proved by a bounded racing scan' })
+        end
+        # Sysfs/module presence is sampled, not an assertion of final teardown.
+        names = []
+        ['/sys/kernel/livepatch', '/sys/module'].each do |directory|
+          Dir.foreach(directory) do |name|
+            next unless /\A[a-zA-Z0-9_]+\z/.match?(name)
+            next if directory == '/sys/module' && !name.start_with?('lp_')
+            next if names.include?(name)
+
+            if names.length == 16
+              emit.call('unknown', 'livepatch/module directory cap (16)')
+              break
+            end
+            names << name
+          end
+        end
+        names.each do |name|
+          flags = %w[enabled transition replace].to_h { |flag| [flag, read.call("/sys/kernel/livepatch/#{name}/#{flag}")] }
+          flags['livepatchPresent'] = File.directory?("/sys/kernel/livepatch/#{name}")
+          flags['modulePresent'] = File.directory?("/sys/module/#{name}")
+          emit.call('livepatch', { module: name, flags: flags })
+        end
+        emit.call('livepatch/module names', names)
+        # Default dmesg has raw kernel timestamps. Keep only a fixed-size tail,
+        # never evaluate observed text, and do not infer duration from syslog.
+        log = IO.popen('dmesg 2>&1 | tail -c 8192') { |f| f.read(8192) }.to_s
+        emit.call('kernel transition tail (raw; completeness unknown)', log.lines.grep(/livepatch:/).join)
+        emit.call('uptime after', read.call('/proc/uptime'))
+        emit.call('summary', 'post-failure only; missing/raced/capped evidence is unknown')
+      rescue StandardError => e
+        emit.call('unknown', "sample incomplete: #{e.class}")
+      end
+    RUBY
+  end
+
+  def diagnostics_script(livepatch: false)
+    broad = broad_diagnostics_script
+    return broad unless livepatch
+
+    "set +e\n#{late_livepatch_script('entry')}#{broad}\n" \
+      "broad_status=$?\n#{late_livepatch_script('end')}exit \"$broad_status\"\n"
+  end
+
+  def broad_diagnostics_script
     <<~'SH'
       set +e
 
@@ -571,13 +719,13 @@ module VpsadminosFailureLogs
   end
 end
 
-TestRunner::Hook.subscribe(:after_test_script_run) do |script_result:, machines:, state_dir:, **|
+TestRunner::Hook.subscribe(:after_test_script_run) do |script_result:, machines:, state_dir:, test: nil, **|
   next unless script_result.unexpected_result?
 
   machines.each_value do |machine|
     next unless machine.running? && machine.can_execute?
 
     path = File.join(state_dir, "#{machine.name}-failure-diagnostics.log")
-    VpsadminosFailureLogs.collect(machine, path)
+    VpsadminosFailureLogs.collect(machine, path, test:)
   end
 end
