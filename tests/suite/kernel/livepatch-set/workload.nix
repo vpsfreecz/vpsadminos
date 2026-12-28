@@ -233,8 +233,21 @@ let
 
       def run_cgroup_migration(count):
           target = CGROUP / ("a" if count % 2 == 0 else "b") / "cgroup.procs"
-          target.write_text(f"{os.getpid()}\n", encoding="ascii")
+          pid = str(os.getpid())
+          target.write_text(f"{pid}\n", encoding="ascii")
+          if pid not in target.read_text(encoding="ascii").splitlines():
+              fail("cgroup migration membership mismatch")
           return count + 1
+
+
+      def receive_exact(connection, length):
+          received = bytearray()
+          while len(received) < length:
+              chunk = connection.recv(length - len(received))
+              if not chunk:
+                  fail("loopback connection closed before complete payload")
+              received.extend(chunk)
+          return bytes(received)
 
 
       def run_loopback_network(count):
@@ -250,11 +263,11 @@ let
                   with server:
                       server.settimeout(2)
                       client.sendall(payload)
-                      received = server.recv(len(payload))
+                      received = receive_exact(server, len(payload))
                       if received != payload:
                           fail("loopback request payload mismatch")
                       server.sendall(received)
-                      if client.recv(len(payload)) != payload:
+                      if receive_exact(client, len(payload)) != payload:
                           fail("loopback response payload mismatch")
           return count + 1
 
@@ -265,10 +278,13 @@ let
           expected = hashlib.sha256(payload).hexdigest()
           temporary = directory / "pending"
           current = directory / "current"
-          descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+          descriptor = os.open(
+              temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+          )
           try:
               os.write(descriptor, payload)
               os.fsync(descriptor)
+              before = os.fstat(descriptor)
           finally:
               os.close(descriptor)
           os.replace(temporary, current)
@@ -277,8 +293,30 @@ let
               os.fsync(directory_descriptor)
           finally:
               os.close(directory_descriptor)
-          if hashlib.sha256(current.read_bytes()).hexdigest() != expected:
-              fail("filesystem checksum mismatch")
+          descriptor = os.open(current, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+          with os.fdopen(descriptor, "rb") as current_file:
+              after = os.fstat(current_file.fileno())
+              if (
+                  not stat.S_ISREG(before.st_mode)
+                  or not stat.S_ISREG(after.st_mode)
+                  or (
+                      before.st_dev,
+                      before.st_ino,
+                      before.st_uid,
+                      before.st_gid,
+                      stat.S_IMODE(before.st_mode),
+                  )
+                  != (
+                      after.st_dev,
+                      after.st_ino,
+                      after.st_uid,
+                      after.st_gid,
+                      stat.S_IMODE(after.st_mode),
+                  )
+              ):
+                  fail("filesystem rename metadata mismatch")
+              if hashlib.sha256(current_file.read()).hexdigest() != expected:
+                  fail("filesystem checksum mismatch")
           return count + 1
 
 

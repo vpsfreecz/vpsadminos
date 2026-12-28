@@ -718,11 +718,149 @@ if outcome != ("raised", control_flow, "", "") or control_flow_call.calls != [()
 import json
 import os
 import select
+import stat
 import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
+
+
+def require_worker_failure(operation, message, error_type=RuntimeError):
+    try:
+        operation()
+    except error_type as error:
+        if message not in str(error):
+            raise AssertionError(f"unexpected worker failure: {error}") from error
+    else:
+        raise AssertionError(f"worker accepted {message}")
+
+
+# Exercise the actual workers without opening sockets or touching real cgroups.
+network_worker = namespace["run_loopback_network"]
+payload = b"livepatch-loopback-7"
+
+
+def check_network(request, response, message=None, error_type=RuntimeError):
+    listener, client, server = (MagicMock() for _ in range(3))
+    for connection in (listener, client, server):
+        connection.__enter__.return_value = connection
+    listener.accept.return_value = (server, ("127.0.0.1", 12345))
+    server.recv.side_effect = request
+    client.recv.side_effect = response
+    with patch.object(namespace["socket"], "socket", side_effect=[listener, client]) as create:
+        if message is None:
+            if network_worker(7) != 8:
+                raise AssertionError("successful network operation did not count")
+            server.sendall.assert_called_once_with(payload)
+        else:
+            require_worker_failure(lambda: network_worker(7), message, error_type)
+    if create.call_count != 2:
+        raise AssertionError("network worker retried a connection")
+    client.connect.assert_called_once_with(listener.getsockname.return_value)
+    client.sendall.assert_called_once_with(payload)
+    client.settimeout.assert_called_once_with(2)
+    server.settimeout.assert_called_once_with(2)
+    return server, client
+
+
+check_network([payload], [payload])
+server, client = check_network(
+    [payload[:1], payload[1:4], payload[4:]],
+    [payload[:2], payload[2:]],
+)
+if server.recv.call_args_list != [call(len(payload)), call(len(payload) - 1), call(len(payload) - 4)]:
+    raise AssertionError("request reads did not use the bounded remaining length")
+if client.recv.call_args_list != [call(len(payload)), call(len(payload) - 2)]:
+    raise AssertionError("response reads did not use the bounded remaining length")
+check_network([payload[:1], b""], [], "closed before complete payload")
+check_network([payload], [payload[:1], b""], "closed before complete payload")
+check_network([b"x" * len(payload)], [], "request payload mismatch")
+check_network([payload], [b"x" * len(payload)], "response payload mismatch")
+check_network([TimeoutError("request timeout")], [], "request timeout", TimeoutError)
+check_network([payload], [TimeoutError("response timeout")], "response timeout", TimeoutError)
+
+cgroup_worker = namespace["run_cgroup_migration"]
+with patch.dict(namespace, CGROUP=Path("/unused-cgroup-fixture")), patch.object(
+    namespace["os"], "getpid", return_value=4242
+):
+    for count, child in ((0, "a"), (1, "b")):
+        with patch.object(Path, "write_text", autospec=True) as write, patch.object(
+            Path, "read_text", autospec=True, return_value="42\n4242\n99\n"
+        ) as read:
+            if cgroup_worker(count) != count + 1:
+                raise AssertionError("verified cgroup migration did not count")
+            target = Path("/unused-cgroup-fixture") / child / "cgroup.procs"
+            write.assert_called_once_with(target, "4242\n", encoding="ascii")
+            read.assert_called_once_with(target, encoding="ascii")
+    for membership in ("", "14242\n42420\n"):
+        with patch.object(Path, "write_text"), patch.object(
+            Path, "read_text", return_value=membership
+        ):
+            require_worker_failure(lambda: cgroup_worker(0), "membership mismatch")
+
+# Only disposable files are used; mismatched metadata is injected at fstat.
+filesystem_worker = namespace["run_filesystem_integrity"]
+real_fstat = os.fstat
+real_replace = os.replace
+with tempfile.TemporaryDirectory(prefix="livepatch-worker-matrix-") as temporary:
+    root = Path(temporary)
+    directory = root / "filesystem"
+    directory.mkdir()
+    pending = directory / "pending"
+    current = directory / "current"
+    pending.touch()
+    pending.chmod(0o640)
+    with patch.dict(namespace, TREE=root):
+        if filesystem_worker(3) != 4 or current.read_bytes() != b"livepatch-filesystem-3\n":
+            raise AssertionError("valid filesystem operation did not count")
+        if stat.S_IMODE(current.stat().st_mode) != 0o640:
+            raise AssertionError("filesystem worker prescribed permissions instead of preserving them")
+        fields = ("st_dev", "st_ino", "st_uid", "st_gid", "st_mode")
+        for field in fields:
+            calls = []
+
+            def changed_metadata(descriptor):
+                metadata = real_fstat(descriptor)
+                calls.append(descriptor)
+                if len(calls) == 1:
+                    return metadata
+                changed = {name: getattr(metadata, name) for name in fields}
+                changed[field] ^= 1
+                return SimpleNamespace(**changed)
+
+            with patch.object(os, "fstat", side_effect=changed_metadata):
+                require_worker_failure(lambda: filesystem_worker(3), "rename metadata mismatch")
+        regular = current.stat()
+        not_regular = SimpleNamespace(**{name: getattr(regular, name) for name in fields})
+        not_regular.st_mode = stat.S_IFIFO | stat.S_IMODE(regular.st_mode)
+        for before, after in ((not_regular, regular), (regular, not_regular)):
+            with patch.object(os, "fstat", side_effect=[before, after]):
+                require_worker_failure(lambda: filesystem_worker(3), "rename metadata mismatch")
+
+        def corrupt_payload(source, destination):
+            real_replace(source, destination)
+            destination.write_bytes(b"corrupt payload\n")
+
+        with patch.object(os, "replace", side_effect=corrupt_payload):
+            require_worker_failure(lambda: filesystem_worker(3), "checksum mismatch")
+
+        foreign = root / "foreign"
+        foreign.write_bytes(b"must not follow or truncate\n")
+        pending.symlink_to(foreign)
+        require_worker_failure(lambda: filesystem_worker(3), "", OSError)
+        pending.unlink()
+
+        def replace_with_link(source, destination):
+            real_replace(source, destination)
+            destination.unlink()
+            destination.symlink_to(foreign)
+
+        with patch.object(os, "replace", side_effect=replace_with_link):
+            require_worker_failure(lambda: filesystem_worker(3), "", OSError)
+        if foreign.read_bytes() != b"must not follow or truncate\n":
+            raise AssertionError("filesystem worker followed a symlink")
+print("generic worker exact reads, cgroup membership and file continuity verified")
 
 process_state = namespace["process_state"]
 process_stat = namespace["process_stat"]
