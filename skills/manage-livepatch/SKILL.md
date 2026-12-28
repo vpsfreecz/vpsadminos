@@ -30,6 +30,15 @@ before the generic process.
 5. Use the stable maintainer entry points below. Follow the canonical process
    for their prerequisites, evidence and stopping conditions.
 
+Push normal feature branches to trigger applicable GitHub Actions on project
+runners. The qualification workflow uploads captured closures to the signed
+public cache before guest results exist; this is development cache use, not
+release publication or proof that profiles passed. Do not wait for local vendor
+hardware, a separate lab or extra approval solely for normal CI/cache use.
+Respect explicit non-disclosure instructions, require the process's real-host
+profile evidence, keep published batches immutable, and obtain integration and
+activation approvals separately.
+
 ```sh
 tools/livepatch/discover.sh --plan livepatch-plan.json --matrix livepatch-matrix.json
 tools/livepatch/capture.sh --plan livepatch-plan.json --output livepatch-capture.json --evidence-dir livepatch-evidence
