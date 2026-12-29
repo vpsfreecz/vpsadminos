@@ -249,7 +249,7 @@ jobs:
             --run-attempt "$LIVEPATCH_CI_RUN_ATTEMPT")
           printf 'directory=%s\n' "$workspace" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input
@@ -499,12 +499,12 @@ jobs:
         id: prepare-profile
         uses: ./.github/actions/prepare-test-state
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-capture-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input/capture
@@ -617,12 +617,12 @@ jobs:
         id: prepare-tests
         uses: ./.github/actions/prepare-test-state
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-capture-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input/capture
@@ -886,12 +886,12 @@ jobs:
             --run-attempt "$LIVEPATCH_CI_RUN_ATTEMPT")
           printf 'directory=%s\n' "$workspace" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: livepatch-plan-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/input
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: livepatch-result-*-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ steps.workspace.outputs.directory }}/results
