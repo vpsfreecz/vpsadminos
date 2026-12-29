@@ -188,6 +188,38 @@ import ../../make-test.nix (
       message = 'hello crash kernel nfs inspect test'
       crash_command_timeout = 20 * 60
 
+      def self.observe_nfs_mount_failure(test_machine, command)
+        # Public execute can boot a stopped peer. Use only its existing worker
+        # shell, without starting or waiting for it, even if it dies after checking.
+        shell = test_machine.__send__(:current_shell)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 15
+        timeout_message = 'Timeout occurred while observing failed NFS mount'
+        bounded = "{ #{command}\n} 2>&1 | head -c 8192"
+        status, output = shell.__send__(:with_deadline, deadline, timeout_message) do
+          shell.__send__(:mutex).synchronize do
+            test_machine.raise_if_kernel_failed!
+            raise 'peer or active shell is unavailable' unless test_machine.running? && shell.up?
+
+            shell.__send__(
+              :execute_command,
+              "timeout -k 1 12 bash -o pipefail -c #{Shellwords.escape(bounded)}",
+              timeout: 15,
+              deadline: deadline,
+              timeout_message: timeout_message
+            )
+          end
+        end
+        partial = status != 0 || output.empty? || output.bytesize >= 8192
+        puts "NFS mount-failure observation machine=#{test_machine.name} status=#{status} partial=#{partial}"
+        puts output.byteslice(0, 8192)
+      rescue StandardError => error
+        begin
+          warn "NFS mount-failure observation unavailable machine=#{test_machine.name}: #{error.class}: #{error.message}".byteslice(0, 1024)
+        rescue StandardError
+          # Diagnostics and logging must not replace the original mount failure.
+        end
+      end
+
       def self.latest_crash_dir
         _, path = server.succeeds(
           "find #{Shellwords.escape(EXPORT_PATH)}/crasher -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1"
@@ -248,10 +280,46 @@ import ../../make-test.nix (
 
         it 'mounts and writes to NFS from the booted system' do
           crasher.succeeds("mkdir -p /mnt/host-nfs-check")
-          crasher.succeeds(
-            "mount.nfs -v -o vers=4 #{SERVER_ADDRESS}:#{Shellwords.escape(EXPORT_PATH)} /mnt/host-nfs-check",
-            timeout: 60
-          )
+          begin
+            crasher.succeeds(
+              "mount.nfs -v -o vers=4 #{SERVER_ADDRESS}:#{Shellwords.escape(EXPORT_PATH)} /mnt/host-nfs-check",
+              timeout: 60
+            )
+          rescue StandardError
+            observe_nfs_mount_failure(server, <<~SH)
+              rc=0
+              date --iso-8601=ns || rc=$?
+              for path in /proc/fs/nfsd/versions /proc/fs/nfsd/threads /proc/fs/nfsd/portlist /proc/fs/nfsd/v4_end_grace /proc/net/rpc/nfsd; do
+                printf '%s\\n' "$path"
+                cat "$path" || rc=$?
+              done
+              printf 'NFS/RPC kernel messages (last 40 matching lines)\\n'
+              dmesg | grep -Ei '(^|[^[:alnum:]_])(nfs|nfsd|rpc|sunrpc)([^[:alnum:]_]|$)' | tail -n 40 || rc=$?
+              exit "$rc"
+            SH
+            observe_nfs_mount_failure(crasher, <<~SH)
+              rc=0
+              date --iso-8601=ns || rc=$?
+              uname -r || rc=$?
+              printf 'NFS client modules\\n'
+              grep -E '^(nfs|nfsv4|sunrpc|lockd|netfs) ' /proc/modules || rc=$?
+              printf 'NFS filesystem registration\\n'
+              grep -E '(^|[[:space:]])nfs4?$' /proc/filesystems || rc=$?
+              printf 'mount.nfs helper path and SHA256\\n'
+              helper=$(command -v mount.nfs) || rc=$?
+              printf '%s\\n' "$helper"
+              if [ -n "$helper" ]; then
+                readlink -f "$helper" || rc=$?
+                sha256sum "$helper" || rc=$?
+              fi
+              printf '/proc/net/rpc/nfs\\n'
+              cat /proc/net/rpc/nfs || rc=$?
+              printf 'NFS/RPC kernel messages (last 40 matching lines)\\n'
+              dmesg | grep -Ei '(^|[^[:alnum:]_])(nfs|nfsd|rpc|sunrpc)([^[:alnum:]_]|$)' | tail -n 40 || rc=$?
+              exit "$rc"
+            SH
+            raise
+          end
           crasher.succeeds("printf '%s\n' host-stage > /mnt/host-nfs-check/host-stage.txt")
           crasher.succeeds("umount /mnt/host-nfs-check")
 
