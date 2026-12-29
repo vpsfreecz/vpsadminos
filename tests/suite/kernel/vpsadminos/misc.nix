@@ -1,4 +1,7 @@
-{ common }:
+{
+  common,
+  splitControls ? false,
+}:
 let
   mkSimpleScript =
     name: description: script:
@@ -34,16 +37,12 @@ let
         '';
       };
     };
-in
-{
-  misc-attrs = {
-    description = ''
-      Test IMMUTABLE and APPEND_ONLY flags with native and ZFS ID mapping
-    '';
+  mkAttrsScript = modes: prefix: description: {
+    inherit description;
 
     script = common.useMachine 2 + ''
-      prefix = 'kmisc-attrs'
-      testcts = %w[native zfs].to_h do |mode|
+      prefix = '${prefix}'
+      testcts = %w[${builtins.concatStringsSep " " modes}].to_h do |mode|
         [mode, get_container_id("#{prefix}-#{mode}")]
       end
 
@@ -127,7 +126,24 @@ in
       end
     '';
   };
-}
+in
+(
+  if splitControls then
+    {
+      misc-attrs-native = mkAttrsScript [ "native" ] "kmisc-attrs-native" ''
+        Test IMMUTABLE and APPEND_ONLY flags with native ID mapping
+      '';
+      misc-attrs-zfs = mkAttrsScript [ "zfs" ] "kmisc-attrs-zfs" ''
+        Test IMMUTABLE and APPEND_ONLY flags with ZFS ID mapping
+      '';
+    }
+  else
+    {
+      misc-attrs = mkAttrsScript [ "native" "zfs" ] "kmisc-attrs" ''
+        Test IMMUTABLE and APPEND_ONLY flags with native and ZFS ID mapping
+      '';
+    }
+)
 // (mkSimpleScript "mknod"
   ''
     Containers can use mknod
