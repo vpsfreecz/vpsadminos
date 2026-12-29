@@ -1,3 +1,7 @@
+args:
+let
+  splitControls = args.testConfig.livepatchRegression.splitControls or false;
+in
 import ../../make-test.nix (
   { pkgs }:
   let
@@ -79,6 +83,85 @@ import ../../make-test.nix (
 
       echo "BLOCK_CLONING_RESULT=unexpected"
       exit 43
+    '';
+
+    # The clone script keeps its own tank reference; neither split script needs the other.
+    corruptionScript = withClone: ''
+      def run_reproducer(pool)
+        machine.execute("/scripts/reproducer.sh #{pool}", timeout: 2 * 60 * 60)
+      end
+
+      def output_value(output, key)
+        match = output.match(/^#{Regexp.escape(key)}=(.+)$/)
+        raise "missing #{key} in output:\n#{output}" unless match
+        match[1]
+      end
+
+      describe 'ZFS block-cloning corruption' do
+        before(:context) do
+          machine.start
+          machine.wait_for_zpool('tank')
+          machine.wait_for_osctl_pool('tank')
+          machine.wait_for_zpool('clone')
+          machine.wait_for_osctl_pool('clone')
+          machine.wait_until_online
+
+          machine.mkdir_p('/scripts')
+          machine.push_file("${reproducer}", '/scripts/reproducer.sh')
+
+          @tank_feature = machine.succeeds("zpool get -H -o value feature@block_cloning tank")[1].strip
+          @clone_feature = machine.succeeds("zpool get -H -o value feature@block_cloning clone")[1].strip
+
+          @tank_status, @tank_output = run_reproducer('tank')
+          ${pkgs.lib.optionalString withClone ''
+            @clone_status, @clone_output = run_reproducer('clone')
+          ''}
+
+          @tank_sample_hash = output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_HASH')
+          @tank_zero_hash = output_value(@tank_output, 'BLOCK_CLONING_ZERO_HASH')
+          ${pkgs.lib.optionalString withClone ''
+            @clone_sample_hash = output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_HASH')
+            @clone_zero_hash = output_value(@clone_output, 'BLOCK_CLONING_ZERO_HASH')
+          ''}
+        end
+
+        it 'uses the expected block-cloning pool properties' do
+          expect(@tank_feature).to eq('disabled')
+          expect(@clone_feature).to eq('enabled')
+        end
+
+        it 'stays clean on the default pool' do
+          expect(@tank_status).to eq(0)
+          expect(@tank_output).to include('BLOCK_CLONING_RESULT=clean')
+          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_BAD_SRC_HASH')).to eq(@tank_sample_hash)
+          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_BEFORE_MD5_CP_HASH')).to eq(@tank_sample_hash)
+          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_AFTER_MD5_CP_HASH')).to eq(@tank_sample_hash)
+        end
+
+        it 'does not reflink on the default pool' do
+          expect(@tank_output).to include('BLOCK_CLONING_SAMPLE_CREATE_REFLINK=no')
+        end
+
+        ${pkgs.lib.optionalString withClone ''
+          it 'reproduces md5sum-triggered corruption on the block-cloning pool' do
+            expect(@clone_sample_hash).to eq(@tank_sample_hash)
+            expect(@clone_zero_hash).to eq(@tank_zero_hash)
+            expect(@clone_status).to eq(42)
+            expect(@clone_output).to include('BLOCK_CLONING_RESULT=corrupt')
+            expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_BAD_SRC_HASH')).to eq(@clone_sample_hash)
+            expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_BEFORE_MD5_CP_HASH')).to eq(@clone_sample_hash)
+            expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_AFTER_MD5_CP_HASH')).to eq(@clone_zero_hash)
+          end
+
+          it 'uses reflink on the block-cloning pool' do
+            expect(@clone_output).to include('BLOCK_CLONING_SAMPLE_CREATE_REFLINK=yes')
+          end
+
+          it 'does not fail for an unexpected reason on the block-cloning pool' do
+            expect(@clone_output).not_to include('BLOCK_CLONING_RESULT=unexpected')
+          end
+        ''}
+      end
     '';
   in
   {
@@ -163,76 +246,16 @@ import ../../make-test.nix (
         };
     };
 
-    testScript = ''
-      def run_reproducer(pool)
-        machine.execute("/scripts/reproducer.sh #{pool}", timeout: 2 * 60 * 60)
-      end
-
-      def output_value(output, key)
-        match = output.match(/^#{Regexp.escape(key)}=(.+)$/)
-        raise "missing #{key} in output:\n#{output}" unless match
-        match[1]
-      end
-
-      describe 'ZFS block-cloning corruption' do
-        before(:context) do
-          machine.start
-          machine.wait_for_zpool('tank')
-          machine.wait_for_osctl_pool('tank')
-          machine.wait_for_zpool('clone')
-          machine.wait_for_osctl_pool('clone')
-          machine.wait_until_online
-
-          machine.mkdir('/scripts')
-          machine.push_file("${reproducer}", '/scripts/reproducer.sh')
-
-          @tank_feature = machine.succeeds("zpool get -H -o value feature@block_cloning tank")[1].strip
-          @clone_feature = machine.succeeds("zpool get -H -o value feature@block_cloning clone")[1].strip
-
-          @tank_status, @tank_output = run_reproducer('tank')
-          @clone_status, @clone_output = run_reproducer('clone')
-
-          @tank_sample_hash = output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_HASH')
-          @tank_zero_hash = output_value(@tank_output, 'BLOCK_CLONING_ZERO_HASH')
-          @clone_sample_hash = output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_HASH')
-          @clone_zero_hash = output_value(@clone_output, 'BLOCK_CLONING_ZERO_HASH')
-        end
-
-        it 'uses the expected block-cloning pool properties' do
-          expect(@tank_feature).to eq('disabled')
-          expect(@clone_feature).to eq('enabled')
-        end
-
-        it 'stays clean on the default pool' do
-          expect(@tank_status).to eq(0)
-          expect(@tank_output).to include('BLOCK_CLONING_RESULT=clean')
-          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_BAD_SRC_HASH')).to eq(@tank_sample_hash)
-          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_BEFORE_MD5_CP_HASH')).to eq(@tank_sample_hash)
-          expect(output_value(@tank_output, 'BLOCK_CLONING_SAMPLE_AFTER_MD5_CP_HASH')).to eq(@tank_sample_hash)
-        end
-
-        it 'does not reflink on the default pool' do
-          expect(@tank_output).to include('BLOCK_CLONING_SAMPLE_CREATE_REFLINK=no')
-        end
-
-        it 'reproduces md5sum-triggered corruption on the block-cloning pool' do
-          expect(@clone_sample_hash).to eq(@tank_sample_hash)
-          expect(@clone_zero_hash).to eq(@tank_zero_hash)
-          expect(@clone_status).to eq(42)
-          expect(@clone_output).to include('BLOCK_CLONING_RESULT=corrupt')
-          expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_BAD_SRC_HASH')).to eq(@clone_sample_hash)
-          expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_BEFORE_MD5_CP_HASH')).to eq(@clone_sample_hash)
-          expect(output_value(@clone_output, 'BLOCK_CLONING_SAMPLE_AFTER_MD5_CP_HASH')).to eq(@clone_zero_hash)
-        end
-
-        it 'uses reflink on the block-cloning pool' do
-          expect(@clone_output).to include('BLOCK_CLONING_SAMPLE_CREATE_REFLINK=yes')
-        end
-
-        it 'does not fail for an unexpected reason on the block-cloning pool' do
-          expect(@clone_output).not_to include('BLOCK_CLONING_RESULT=unexpected')
-        end
-      end
-    '';
   }
-)
+  // (
+    if splitControls then
+      {
+        testScripts = {
+          tank.script = corruptionScript false;
+          clone.script = corruptionScript true;
+        };
+      }
+    else
+      { testScript = corruptionScript true; }
+  )
+) args
