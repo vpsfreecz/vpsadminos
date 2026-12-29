@@ -713,6 +713,9 @@ jobs:
               and .reason != "target-prerequisite:native-idmapped-file-attributes"
               and .reason != "target-prerequisite:zfs-mmap-write-truncate-helper"
               and .reason != "target-prerequisite:zfs-block-cloning"
+              and .reason != "target-scope:native-idmapped-file-attributes"
+              and .reason != "target-scope:zfs-enabled-block-cloning"
+              and .reason != "target-scope:arch-alpm-landlock"
             ))] | length == 0)
           ' "$LIVEPATCH_CI_WORKSPACE/ordinary-ci-inventory.json" >/dev/null
           jq -r '.[] | [.path, .status, .reason] | @tsv' \

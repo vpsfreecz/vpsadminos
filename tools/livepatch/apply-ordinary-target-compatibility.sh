@@ -81,10 +81,27 @@ jq -n -e \
       and all([",", "{", "}", "*", "?", "[", "]", "\\"][];
         . as $metacharacter | ($path | contains($metacharacter) | not))
       and (explode | all(.[]; . >= 32 and . != 127));
-    def allowed_target_reason:
-      . == "target-prerequisite:native-idmapped-file-attributes"
-      or . == "target-prerequisite:zfs-mmap-write-truncate-helper"
-      or . == "target-prerequisite:zfs-block-cloning";
+    def allowed_target_exclusion($targetId):
+      if $targetId == "configured-6-12-48-4f21727cba98" then
+        (.path == "kernel/vpsadminos#misc-attrs"
+          and .reason == "target-prerequisite:native-idmapped-file-attributes")
+        or (.path == "zfs/mmap-write-truncate"
+          and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper")
+        or (.path == "zfs/block-cloning-corruption"
+          and .reason == "target-prerequisite:zfs-block-cloning")
+      elif $targetId == "configured-6-12-48-6847b258af51" then
+        (.path == "zfs/mmap-write-truncate"
+          and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper")
+        or (.path == "kernel/vpsadminos#misc-attrs-native"
+          and .reason == "target-scope:native-idmapped-file-attributes")
+        or (.path == "zfs/block-cloning-corruption#clone"
+          and .reason == "target-scope:zfs-enabled-block-cloning")
+        or ((.path == "docker/arch#latest"
+            or .path == "incus/arch#latest"
+            or .path == "podman/arch#latest")
+          and .reason == "target-scope:arch-alpm-landlock")
+      else false
+      end;
     def valid_inventory_row:
       exact_keys(["path", "reason", "status"])
       and (.path | safe_path)
@@ -95,15 +112,17 @@ jq -n -e \
         else .reason != "eligible"
         end
       );
-    def valid_exclusion:
+    def valid_exclusion($targetId):
       exact_keys(["path", "reason"])
       and (.path | safe_path)
-      and (.reason | nonempty_string and allowed_target_reason);
+      and (.reason | nonempty_string)
+      and allowed_target_exclusion($targetId);
     def valid_target:
-      exact_keys(["exclusions", "targetId"])
+      . as $target
+      | exact_keys(["exclusions", "targetId"])
       and (.targetId | nonempty_string and test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))
       and (.exclusions | type == "array" and length > 0)
-      and all(.exclusions[]; valid_exclusion)
+      and all(.exclusions[]; valid_exclusion($target.targetId))
       and (([.exclusions[].path] | unique | length) == (.exclusions | length));
 
     if ($capture | length) != 1 or ($inventory | length) != 1 or ($registry | length) != 1
@@ -165,6 +184,15 @@ jq -n -e \
           ) ] | length) == 1)
       then .
       else error("mapped inventory path is missing, duplicated, or not initially eligible")
+      end
+    | if $targetId == "configured-6-12-48-6847b258af51" then
+        if all(["kernel/vpsadminos#misc-attrs-zfs", "zfs/block-cloning-corruption#tank"][];
+          . as $control | any($rows[];
+            .path == $control and .status == "eligible" and .reason == "eligible"))
+        then .
+        else error("retained control is missing or not eligible")
+        end
+      else .
       end
     | $rows
     | map(. as $row

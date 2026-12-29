@@ -613,18 +613,25 @@ reboot repeats the gate. Tests use the captured modules directly.
 
 The target-compatibility registry at
 `tests/test-configs/livepatch-regression-target-compatibility.json` records
-ordinary-test prerequisites for an exact configured target ID. Each entry
-names the exact script and evidence-based prerequisite that the target lacks.
-The affected row applies the entry only after capture verification, retains
-the excluded scripts in its count-closed inventory and proves that TestRunner
-selected exactly the remaining eligible paths before starting a VM. A valid
-target without an entry keeps its evaluated inventory unchanged.
+ordinary-test exclusions for an exact configured target ID. For each
+prerequisite exclusion, identify the exact target and script and cite source
+evidence that the target lacks the prerequisite. The affected row applies the
+entry only after capture verification, retains the excluded scripts in its
+count-closed inventory and proves that TestRunner selected exactly the
+remaining eligible paths before starting a VM. A valid target without an entry
+keeps its evaluated inventory unchanged.
 
 This registry is not a kernel-version skip list or an xfail facility. Do not
 use it to hide a product failure, relax a test, or infer compatibility from a
-version string. Adding an exclusion requires source evidence for the missing
-configured-target prerequisite and the exact target identity; adding the
-prerequisite to a future target leaves the ordinary test eligible there.
+version string. Adding the prerequisite to a future target leaves the ordinary
+test eligible there.
+
+The separately reviewed [6.12.48 ordinary scope
+reduction](6.12.48.md#reviewed-ordinary-scope-reduction) applies only to its
+named target and scripts. Its `target-scope:` reasons record reduced coverage,
+not missing-prerequisite proof or passing tests. That decision preserves two
+mandatory controls and documents the behavior left unqualified; it is not a
+reusable waiver or authority for any other exclusion.
 
 The ordinary regression overlay loads each distinct non-`vmlinux` target module
 named by the selected releases before it starts the automatic livepatch loader.

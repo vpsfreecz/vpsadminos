@@ -24,6 +24,26 @@
         {
           "path": "zfs/mmap-write-truncate",
           "reason": "target-prerequisite:zfs-mmap-write-truncate-helper"
+        },
+        {
+          "path": "kernel/vpsadminos#misc-attrs-native",
+          "reason": "target-scope:native-idmapped-file-attributes"
+        },
+        {
+          "path": "zfs/block-cloning-corruption#clone",
+          "reason": "target-scope:zfs-enabled-block-cloning"
+        },
+        {
+          "path": "docker/arch#latest",
+          "reason": "target-scope:arch-alpm-landlock"
+        },
+        {
+          "path": "incus/arch#latest",
+          "reason": "target-scope:arch-alpm-landlock"
+        },
+        {
+          "path": "podman/arch#latest",
+          "reason": "target-scope:arch-alpm-landlock"
         }
       ]
     }

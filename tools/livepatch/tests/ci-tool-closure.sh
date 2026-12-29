@@ -290,10 +290,23 @@ jq -e '
   ]
   and .targets[1] == {
     targetId: "configured-6-12-48-6847b258af51",
-    exclusions: [{
-      path: "zfs/mmap-write-truncate",
-      reason: "target-prerequisite:zfs-mmap-write-truncate-helper"
-    }]
+    exclusions: [
+      {
+        path: "zfs/mmap-write-truncate",
+        reason: "target-prerequisite:zfs-mmap-write-truncate-helper"
+      },
+      {
+        path: "kernel/vpsadminos#misc-attrs-native",
+        reason: "target-scope:native-idmapped-file-attributes"
+      },
+      {
+        path: "zfs/block-cloning-corruption#clone",
+        reason: "target-scope:zfs-enabled-block-cloning"
+      },
+      {path: "docker/arch#latest", reason: "target-scope:arch-alpm-landlock"},
+      {path: "incus/arch#latest", reason: "target-scope:arch-alpm-landlock"},
+      {path: "podman/arch#latest", reason: "target-scope:arch-alpm-landlock"}
+    ]
   }
 ' "$target_compatibility_registry" >/dev/null
 
@@ -355,35 +368,37 @@ jq -e --slurpfile before "$compatibility_inventory" '
 ' "$compatibility_output" >/dev/null
 
 current_capture=$compatibility_work/current-capture.json
+current_inventory=$compatibility_work/current-inventory.json
 current_output=$compatibility_work/current-output.json
 jq '.sets[0].members[0].identity.targetId = "configured-6-12-48-6847b258af51"' \
   "$compatibility_capture" >"$current_capture"
+jq -n '[
+  "kernel/vpsadminos#misc-attrs-native", "kernel/vpsadminos#misc-attrs-zfs",
+  "zfs/mmap-write-truncate", "zfs/block-cloning-corruption#clone",
+  "zfs/block-cloning-corruption#tank", "docker/arch#latest", "incus/arch#latest",
+  "podman/arch#latest", "kernel/misc#misc-attrs", "synthetic/eligible"
+] | map({path: ., status: "eligible", reason: "eligible"})
+  + [{path: "synthetic/excluded", status: "excluded", reason: "no-vpsadminos"}]
+' >"$current_inventory"
 env PATH="$livepatch_ci_tools/bin:$PATH" "$bash_path" "$target_compatibility_transformer" \
   --capture "$current_capture" \
   --set-id test-set \
-  --inventory "$compatibility_inventory" \
+  --inventory "$current_inventory" \
   --registry "$target_compatibility_registry" \
   --output "$current_output"
-jq -e --slurpfile before "$compatibility_inventory" '
-  length == 318
+jq -e --slurpfile before "$current_inventory" --slurpfile registry "$target_compatibility_registry" '
+  length == 11
   and length == ($before[0] | length)
   and ([.[].path] == [$before[0][].path])
-  and ([.[] | select(.status == "eligible")] | length) == 289
-  and ([.[] | select(.status == "excluded")] | length) == 29
-  and ([.[] | select(
-    .path == "zfs/mmap-write-truncate"
-    and .status == "excluded"
-    and .reason == "target-prerequisite:zfs-mmap-write-truncate-helper"
-  )] | length) == 1
-  and ([.[] | select(.path == "kernel/vpsadminos#misc-attrs")] == [{
-    path: "kernel/vpsadminos#misc-attrs", status: "eligible", reason: "eligible"
-  }])
-  and ([.[] | select(.path == "zfs/block-cloning-corruption")] == [{
-    path: "zfs/block-cloning-corruption", status: "eligible", reason: "eligible"
-  }])
-  and ([.[] | select(.path == "kernel/misc#misc-attrs")] | length) == 0
-  and (all(.[] | select(.path != "zfs/mmap-write-truncate");
+  and ([.[] | select(.status == "eligible")] | length) == 4
+  and ([.[] | select(.status == "excluded")] | length) == 7
+  and ([to_entries[] | select(.value != $before[0][.key])] | length) == 6
+  and ([.[] | select(.reason | startswith("target-")) | {path, reason}] | sort_by(.path))
+    == ($registry[0].targets[1].exclusions | sort_by(.path))
+  and (all(.[] | select(.reason | startswith("target-") | not);
     . as $row | [$before[0][] | select(.path == $row.path)] == [$row]))
+  and (all(["kernel/vpsadminos#misc-attrs-zfs", "zfs/block-cloning-corruption#tank"][];
+    . as $control | any($before[0][]; .path == $control and .status == "eligible")))
 ' "$current_output" >/dev/null
 
 no_entry_capture=$compatibility_work/no-entry-capture.json
@@ -490,6 +505,63 @@ expect_compatibility_refusal unsafe-inventory-path \
   "$(mutated_json unsafe-inventory-path '.[4].path = "synthetic/unsafe*"' "$compatibility_inventory")" \
   "$target_compatibility_registry"
 
+expect_compatibility_refusal wrong-scope-target \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json wrong-scope-target '.targets[1].targetId = "configured-other-target"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal wrong-scope-path \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json wrong-scope-path '.targets[1].exclusions[3].path = "docker/arch#other"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal wrong-scope-reason \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json wrong-scope-reason \
+    '.targets[1].exclusions[1].reason = "target-scope:zfs-enabled-block-cloning"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal prerequisite-for-scope \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json prerequisite-for-scope \
+    '.targets[1].exclusions[1].reason = "target-prerequisite:native-idmapped-file-attributes"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal prerequisite-for-control \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json prerequisite-for-control \
+    '.targets[1].exclusions[0].path = "zfs/block-cloning-corruption#tank"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal native-control-substitution \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json native-control-substitution \
+    '.targets[1].exclusions[1].path = "kernel/vpsadminos#misc-attrs-zfs"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal cloning-control-substitution \
+  "$current_capture" "$current_inventory" \
+  "$(mutated_json cloning-control-substitution \
+    '.targets[1].exclusions[2].path = "zfs/block-cloning-corruption#tank"' \
+    "$target_compatibility_registry")"
+expect_compatibility_refusal combined-instead-of-split \
+  "$current_capture" "$compatibility_inventory" "$target_compatibility_registry"
+
+current_path_index=0
+while IFS= read -r path; do
+  for mutation in missing ineligible; do
+    name=current-$mutation-$current_path_index
+    if [[ $mutation == missing ]]; then
+      # The dollar expression is a jq variable, not a shell expansion.
+      # shellcheck disable=SC2016
+      filter='map(select(.path != $path))'
+    else
+      # shellcheck disable=SC2016
+      filter='map(if .path == $path then .status = "excluded" | .reason = "no-vpsadminos" else . end)'
+    fi
+    jq --arg path "$path" "$filter" "$current_inventory" >"$compatibility_work/$name.json"
+    expect_compatibility_refusal "$name" "$current_capture" \
+      "$compatibility_work/$name.json" "$target_compatibility_registry"
+  done
+  current_path_index=$((current_path_index + 1))
+done < <(jq -r '.[] | select(.path != "kernel/misc#misc-attrs" and (.path | startswith("synthetic/") | not)) | .path' \
+  "$current_inventory")
+[[ $current_path_index -eq 8 ]] || fail 'current mapped/control refusal count changed'
+
 compatibility_eligible=$compatibility_work/eligible-paths.txt
 compatibility_selected=$compatibility_work/selected-paths.txt
 jq -r '.[] | select(.status == "eligible") | .path' "$compatibility_output" \
@@ -502,6 +574,17 @@ IFS=, read -r -a compatibility_round_trip <<<"$compatibility_pattern_body"
 printf '%s\n' "${compatibility_round_trip[@]}" | LC_ALL=C sort >"$compatibility_selected"
 cmp -- "$compatibility_eligible" "$compatibility_selected"
 [[ ${#compatibility_round_trip[@]} -eq 287 ]] || fail 'selection pattern count changed'
+
+jq -r '.[] | select(.status == "eligible") | .path' "$current_output" \
+  | LC_ALL=C sort >"$compatibility_eligible"
+mapfile -t compatibility_paths <"$compatibility_eligible"
+compatibility_pattern=$(IFS=,; printf '{%s}' "${compatibility_paths[*]}")
+[[ "$compatibility_pattern" == \{*\} ]] || fail 'current selection pattern is not brace-delimited'
+compatibility_pattern_body=${compatibility_pattern:1:${#compatibility_pattern}-2}
+IFS=, read -r -a compatibility_round_trip <<<"$compatibility_pattern_body"
+printf '%s\n' "${compatibility_round_trip[@]}" | LC_ALL=C sort >"$compatibility_selected"
+cmp -- "$compatibility_eligible" "$compatibility_selected"
+[[ ${#compatibility_round_trip[@]} -eq 4 ]] || fail 'current selection pattern count changed'
 
 campaign_plan=$work/campaign-plan.json
 campaign_full=$work/campaign-full
