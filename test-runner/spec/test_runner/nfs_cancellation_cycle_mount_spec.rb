@@ -63,7 +63,7 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
   let(:commands) { [] }
 
   def record
-    "10.0.0.10:/srv/nfs-cancellation /mnt/nfs nfs rw,soft,vers=3 0 0\n"
+    "10.0.0.10:/srv/nfs-cancellation /mnt/nfs nfs rw,hard,vers=3 0 0\n"
   end
 
   before do
@@ -79,7 +79,7 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
   end
 
-  it 'registers all 67 examples with the actual evaluator without running hooks or guests' do
+  it 'registers all 71 examples with the actual evaluator without running hooks or guests' do
     evaluator = TestRunner::TestEvaluator.allocate
     evaluator.instance_variable_set(:@config, { 'testScripts' => { 'default' => { 'script' => fixture_script } } })
     groups = nil
@@ -91,7 +91,7 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
     evaluator.send(:test_script, 'default')
     expect(groups.map(&:message)).to eq(['NFS 3', 'NFS 4.0', 'NFS 4.1', 'NFS 4.2'])
-    expect(groups.map { |group| group.examples.length }).to eq([19, 16, 16, 16])
+    expect(groups.map { |group| group.examples.length }).to eq([20, 17, 17, 17])
     expect(groups.map { |group| group.instance_variable_get(:@after).fetch(:context).length }).to eq([1, 1, 1, 1])
     messages = groups.flat_map { |group| group.examples.map(&:full_message) }
     expect(messages.grep(/25 forced stop/).length).to eq(4)
@@ -152,11 +152,11 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
 
   {
     'missing path' => '',
-    'different root path' => '10.0.0.10:/srv/nfs-cancellation /root/mnt/nfs nfs rw,soft 0 0',
+    'different root path' => '10.0.0.10:/srv/nfs-cancellation /root/mnt/nfs nfs rw,hard 0 0',
     'duplicate path' => :duplicate,
     'malformed record' => '10.0.0.10:/srv/nfs-cancellation /mnt/nfs nfs',
-    'wrong export' => '10.0.0.10:/wrong /mnt/nfs nfs rw,soft 0 0',
-    'wrong filesystem' => '10.0.0.10:/srv/nfs-cancellation /mnt/nfs nfs4 rw,soft 0 0'
+    'wrong export' => '10.0.0.10:/wrong /mnt/nfs nfs rw,hard 0 0',
+    'wrong filesystem' => '10.0.0.10:/srv/nfs-cancellation /mnt/nfs nfs4 rw,hard 0 0'
   }.each do |name, table|
     it "fails closed on #{name}" do
       allow(machine).to receive(:succeeds).with('cat /proc/123/mounts').and_return(
@@ -167,10 +167,10 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
   end
 
-  ['rw,hard', 'rw,soft,hard', 'rw,soft,softerr'].each do |options|
+  ['rw,soft', 'rw,hard,soft', 'rw,hard,softerr'].each do |options|
     it "retains the policy rejection for #{options}" do
       allow(machine).to receive(:succeeds).with('cat /proc/123/mounts').and_return(
-        [0, record.sub('rw,soft,vers=3', options)]
+        [0, record.sub('rw,hard,vers=3', options)]
       )
 
       expect do
@@ -179,10 +179,10 @@ RSpec.describe 'NFS cancellation cycle mount observation' do # rubocop:disable R
     end
   end
 
-  ['rw,soft,vers=3 1 0', 'rw,soft,vers=3 0 1', 'ro,soft,vers=3 0 0'].each do |fields|
+  ['rw,hard,vers=3 1 0', 'rw,hard,vers=3 0 1', 'ro,soft,vers=3 0 0'].each do |fields|
     it "rejects an old-reader field mismatch #{fields}" do
       allow(machine).to receive(:succeeds).with('osctl ct exec nfs1 cat /proc/mounts').and_return(
-        [0, record.sub('rw,soft,vers=3 0 0', fields)]
+        [0, record.sub('rw,hard,vers=3 0 0', fields)]
       )
 
       expect do
