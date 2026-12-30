@@ -26,7 +26,7 @@ import ../../make-test.nix (
         import ../../machines/vpsadminos/with-tank.nix {
           inherit pkgs;
           config =
-            { ... }:
+            { config, lib, ... }:
             {
               networking.hostName = "server";
               networking.custom = ''
@@ -37,6 +37,8 @@ import ../../make-test.nix (
               services.nfs.server = {
                 enable = true;
                 nfsd.port = 2049;
+                # The 6.12.48 client supports only NFSv4.0, which nfs-utils disables by default.
+                nfsd.allowedVersions = lib.optional (config.boot.kernelVersion == "6.12.48") "4.0";
                 mountdPort = 20048;
                 statdPort = 662;
                 lockdPort = 32769;
