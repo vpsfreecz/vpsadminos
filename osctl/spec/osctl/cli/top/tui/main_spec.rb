@@ -258,6 +258,52 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     end
   end
 
+  it 'renders the 24-row footer and page without stdin, preserving the search cursor' do
+    setup_screen(netif: false, zfs: false)
+    allow(Curses).to receive_messages(cols: 140, lines: 24, attron: nil, attroff: nil, color_pair: 0)
+    events = []
+    position = nil
+    allow(Curses).to receive(:setpos) { |row, col| events << [:position, position = [row, col]] }
+    allow(Curses).to receive(:addstr) { |text| events << [:text, position, text] }
+    allow(Curses).to receive(:clrtoeol) { events << [:clear, position] }
+    allow(Curses).to receive(:refresh) { events << [:refresh] }
+    expect($stdin).not_to receive(:raw)
+    expect($stdin).not_to receive(:getc)
+    expect($stdin).not_to receive(:read)
+    rows = 30.times.map { |i| { pool: 'tank', id: "ct#{i}" } }
+    screen.instance_variable_set(:@containers, rows)
+    screen.instance_variable_set(:@highlighted_cts, [])
+    screen.instance_variable_set(:@current_row, 0)
+    screen.instance_variable_set(:@view_page, 1)
+    screen.instance_variable_set(:@sort_index, 0)
+
+    ['', 'ct'].each do |search|
+      events.clear
+      screen.instance_variable_set(:@search_string, search)
+      screen.instance_variable_set(:@search_input, !search.empty?)
+      screen.send(:render, Time.at(1), nil, { containers: rows, loadavg: [1.23, 4.56, 7.89] })
+      offset = screen.instance_variable_get(:@view_offset)
+      expect(offset).to be > 0
+      footer = events.drop(events.index([:clear, [23, 0]]))
+      expect(footer.first).to eq([:clear, [23, 0]])
+      if search.empty?
+        expected = [
+          [:text, [23, 0], 'Selected container: '],
+          [:text, [23, 0], "tank:ct#{offset}"]
+        ]
+        expect(footer[1..2]).to eq(expected)
+      else
+        expect(footer[1]).to eq([:text, [23, 0], 'Search: ct'])
+        expect(footer[-2]).to eq([:position, [23, 'Search: ct'.length]])
+      end
+      page = footer.find { |event| event.first == :text && event.last.match?(%r{^\[\d+-\d+/30\]$}) }
+      expect(page).not_to be_nil
+      expect(page[1]).to eq([23, 140 - page.last.length])
+      expect(footer.count { |event| event.first == :clear }).to eq(1)
+      expect(footer.last).to eq([:refresh])
+    end
+  end
+
   ['readiness unknown', 'pool readiness unknown'].each do |reason|
     it "renders #{reason}, retry countdown and relaunch guidance without hiding loads" do
       setup_screen(netif: false, zfs: false)
