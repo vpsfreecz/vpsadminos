@@ -39,12 +39,24 @@ toplevel build. For `git-tar` this retains the canonical archive linked by
 `kernel-build-inputs/`, not its build-only tree or local Git backup. It does
 not prewarm the first concurrent builders. For a new `git-tar` kernel source,
 verify signed readback and cold substitution before triggering the first CI
-run for that source. Approval to push the OS branch does not approve a
-separate cache write. If the archive is not already verified in the cache,
-wait for the separate approval before publishing it. This release gate does
-not change ordinary miss handling.
+run for that source. An ordinary
+[kernel update](kernel-updates.md#scope-of-an-ordinary-update) includes prewarming
+its exact verified source and candidate retention profile through the
+established approved cache route. It needs no additional step approval. Use the
+development machine's ordinary SSH push access. A branch push by itself does
+not grant cache-write access or authorize a new endpoint, broader
+ACL, trust change or production promotion. Honor explicit holds and narrower
+requests; stop and report actual operation failures rather than bypassing them.
+This release gate does not change ordinary miss handling.
 
 ### Warm and retain the exact source
+
+Before uploading any source cache artifact, ensure its exact Linux commit is
+available on the canonical Linux `origin` and read back the full remote SHA.
+Require equality with the recorded Linux commit. Follow the
+[source publication procedure](kernel-updates.md#publish-the-final-source-and-register-it):
+use a dated preparation branch if the final version branch is not yet qualified.
+Final version-branch publication still requires review and exact-head validation.
 
 Use the [evaluated and locally rooted `kernel.src`](kernel-updates.md#verify-the-selected-product).
 It must be one regular, non-executable archive with no store references.
@@ -57,18 +69,26 @@ Nix store serialization, not just its bytes. Do not publish the build-only
 Git tree, a differently named prefetch, or the kernel closure in place of
 `kernel.src` when prewarming the source.
 
-Only an authorized publisher may copy to the cache and create a retention
-profile. First verify with the cache operator that the existing profile and
-GC procedure keeps a disposable regular-file path alive. Arrange the copy and
-profile update outside the cache GC window. Check that the selected profile is
-absent or already holds this exact source and has valid roots. Stop on a
-conflicting, dangling or unverified link. Keep the local root throughout.
+Assume the development machine already has ordinary SSH access to copy to the
+cache and create a retention profile. Attempt the documented commands without
+requiring a separate publisher, static SSH identity inspection or another
+approval first. If SSH fails, preserve and report the command's actual failure;
+do not infer an access blocker without trying it or obtain new credentials to
+bypass a failure. Use the established operator-approved profile and GC procedure;
+verify that it keeps a disposable regular-file path alive. The existing verified
+procedure does not need fresh approval for each kernel update. If
+that procedure is unknown or has changed, resolve it with the cache operator
+before writing. Arrange the copy and profile update outside the cache GC
+window. Check that the selected profile is absent or already holds this exact
+source and has valid roots. Stop on a conflicting, dangling or unverified link.
+Keep the local root throughout.
 
 Set `name` to `candidate-kernel-source-<version>-r<build>-<fullsha>`, with
 `fullsha` the Linux commit. Use `staging-kernel-source-<version>-r<build>-<fullsha>`
 only for approved staging publication. Set `cache_known_hosts` to the
 site-approved pinned host-key file (use an absolute path without spaces). Use
-your authorized SSH identity, not CI credentials. The existing cache route is:
+the development machine's ordinary SSH identity, not CI credentials. The existing
+cache route is:
 
 ```sh
 export NIX_SSHOPTS="-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$cache_known_hosts -o GlobalKnownHostsFile=/dev/null"
@@ -81,10 +101,10 @@ nix-copy-closure --to push@cache.int.vpsadminos.org "$src" &&
 Verify that `/nix/var/nix/profiles/ci-$name-profile` resolves through its
 recorded generation to `src` and that the generation is a GC root. The
 candidate and staging profile defaults are 90 and 365 days respectively.
-Check the profile age and expiry with the cache operator and agree who will
-renew it. Copying or reading an object does not renew retention; setting an
-unchanged target can leave the original profile timestamp in place. Confirm
-renewal rather than relying on a rerun.
+Verify the profile age, expiry and renewal owner under the established cache
+procedure; resolve unknowns with the cache operator. Copying or reading an object
+does not renew retention; setting an unchanged target can leave the original
+profile timestamp in place. Confirm renewal rather than relying on a rerun.
 
 ### Verify public readback and a cold hit
 
@@ -107,10 +127,12 @@ do not treat that as signed readback.
 Copy the public object into a separate empty test store and compare its flat
 SHA-256 with the verified local archive. Then use an independent disposable
 store to realize the exact selected `kernel.src` with normal substitution.
-Preload only the evaluation prerequisites. The source must start absent, and
-the public cache must be the only substituter. Keep signature checks enabled,
-set `fallback = false`, leave `builders` empty and set `max-jobs = 0` in the
-probe store. Do not use `--offline`. Require logs showing a copy from that
+Preload only the evaluation prerequisites, never the source archive. These
+disposable stores test cold substitution; they are not required for the
+canonical archive build on the approved developer daemon. The source must start
+absent, and the public cache must be the only substituter. Keep signature checks
+enabled, set `fallback = false`, leave `builders` empty and set `max-jobs = 0`
+in the probe store. Do not use `--offline`. Require logs showing a copy from that
 cache, not a Git fetch, archive download or pack. Compare its NAR and flat archive hashes with the
 verified local output. An already warm store does not show a cold hit.
 

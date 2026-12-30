@@ -12,6 +12,30 @@ Keep exact revisions, generated inventories, conflict decisions and check result
 in the existing Markdown release or session tracker. Derive the patch inventory
 from the selected source range on every run.
 
+## Scope of an ordinary update
+
+A request such as "update the vpsAdminOS stable kernel to X" covers preparation
+through merge readiness: replaying the downstream Linux stack, verifying and
+pinning its source, building the canonical source archive, prewarming the
+approved candidate cache, local checks and independent review, publishing
+candidate refs and running their CI. Continue between these steps without
+asking for approval again. Publish the exact Linux version ref only after its
+review and validation gates pass, as described below.
+
+Use the approved developer daemon, the development machine's ordinary SSH
+cache access and the established candidate-cache route. Assume that access is
+available and attempt the documented operation; do not require a separate
+publisher or another access approval. This scope does not grant credentials or
+wider ACLs, authorize a new cache or builder, change trust settings, or override
+an explicit hold or a narrower request. Stop at the first actual constraint,
+preserve the work and report what is needed to continue. Do not turn normal
+evaluation metadata or an expected step of this procedure into a new approval
+gate.
+
+Merge into `staging`, production cache promotion, activation and production
+deployment remain separate authorized operations. A ready candidate is not a
+merged or deployed release.
+
 ## Build and validate locally
 
 Start with a clean candidate checkout and the normal development Nix daemon.
@@ -20,17 +44,22 @@ Create a new directory outside the checkout and set `roots` to its absolute
 path for the source and build outputs. Run each step in order:
 
 1. Verify and preserve the exact Linux commit. Use a complete local Git clone
-   to [pin and seed the source tree](#pin-the-linux-source) for `git-tar`. Use
-   an [authorized preparation branch](#publish-the-final-source-and-register-it)
-   when the commit needs to be available for remote checks. For an unchanged
-   build, keep its recipe and pins.
+   to [pin and seed the source tree](#pin-the-linux-source) for `git-tar`.
+   Before uploading any source cache artifact, ensure that commit is available
+   on the canonical Linux `origin` and read back its full remote SHA. Require
+   equality with the recorded Linux commit. Use an
+   [authorized dated preparation branch](#publish-the-final-source-and-register-it)
+   if the final version branch is not yet qualified. For an unchanged build,
+   keep its recipe and pins.
 2. [Evaluate the selected product](#verify-the-selected-product), then realize
    and root only the selected `kernel.src` before compiling. For `git-tar`,
    build the canonical archive from the rooted tree. Verify the archive and
    record its hashes separately from the tree pin. For a new `git-tar` kernel
    source, [verify signed readback and cold substitution](binary-cache.md#kernel-source-archives)
-   before triggering its first CI run. Obtain separate cache-write approval if
-   the verified archive is not already published.
+   before triggering its first CI run. Prewarming that exact source and its
+   candidate retention profile on the approved cache is part of the ordinary
+   update; report an actual SSH failure or missing retention checks rather than
+   assuming cache access is unavailable.
 3. Set `target_version` and `kernel_build_revision` to the requested values;
    set `zfs_mode` to `builtin` or `external` as evaluated in step 2.
 
@@ -71,7 +100,9 @@ that broader check as passing.
 When `services.live-patches.enable` is on, compatible configured batches load
 at boot by default. `services.live-patches.loadOnSwitch` defaults to off. Follow
 [the automatic loading policy](livepatches/process.md#automatic-loading). A
-local build does not authorize activation, publication, integration or deployment.
+local build alone is not publication or rollout approval. Candidate publication
+follows the scope and checks above; integration, activation and production
+deployment still require their own authorization.
 Keep the [rollback inputs and generations](#compatibility-and-recovery).
 
 ## Immutable build revisions
@@ -370,12 +401,14 @@ preserving every carried patch and its behavior before declaring the update read
 
 ## Publish the final source and register it
 
-If the exact Linux commit is not available on the canonical remote, publish it
-on a dated preparation branch through the authorized feature workflow. Read
-that branch back with `git ls-remote --heads origin "refs/heads/$prep_branch"` and
-require the full SHA to match `new_head` before relying on that remote ref.
-A complete local clone can seed `git-tar` before an authorized remote check.
-Keep the preparation branch and backup refs for recovery. After the
+Before uploading any source cache artifact, the exact Linux commit must be
+available on the canonical Linux `origin`. If it is not, publish it on a dated
+preparation branch through the authorized feature workflow. Read that branch
+back with `git ls-remote --heads origin "refs/heads/$prep_branch"`; for an
+already published version, read its exact version ref instead. Require the
+full remote SHA to match `new_head` before the upload. A complete local clone
+can seed and build `git-tar` locally, but does not replace this pre-upload
+origin check. Keep the preparation branch and backup refs for recovery. After the
 patch-series policy's review and exact-head validation gates pass, publish the
 verified Linux head on the selected version branch. Use
 `vpsadminos-<upstream-version>` for the first publication. Do not merge the stack
@@ -689,11 +722,34 @@ Set `src` and `src_drv` to the intended selection's `linuxSource` and
 `linuxSourceDrv`. Use the same daemon for evaluation, realization and product
 builds. Set `roots` as in the [local build procedure](#build-and-validate-locally).
 For `git-tar`, verify the canonical tree path against the rooted offline seed
-before running this source-only build. For an offline pack, use an isolated
-store with the pack tools and verified tree available, no network or
-substituters, and confirm the plan builds only the archive. Do not pack the
-local fetcher directly: the shared kernel and livepatch consumers must use
-the exact archive produced by the canonical derivation.
+before running this source-only build. Use the normal approved developer daemon
+with the verified tree rooted and the selected recipe's pack-tool inputs already
+available under valid existing retention. Reuse that retention; fresh per-tool
+roots are not required. Do not create a separate store, replace the daemon or
+disable its normal sandbox, signature or content checks to pack an archive.
+Do not pack the local fetcher directly: the shared kernel and livepatch consumers
+must use the exact archive from the canonical derivation.
+
+Use the same effective store, substitution, builder and network policy for the
+plan and realization below, including any explicit command options. For an
+explicitly offline run, disable acquisition for evaluation, planning and
+realization: no source fetching, substitution or remote builders. Missing local
+prerequisites stop the run; do not acquire them as an implicit fallback.
+
+Inspect the exact source-only plan first:
+
+```sh
+nix-store --realise --dry-run "$src_drv"
+```
+
+Only the selected archive may need to be built or, if policy permits, substituted
+at this stage.
+Stop if the plan includes a source fetch, missing tool inputs, kernel,
+configuration or module compilation, or other unexplained realization work.
+Resolve the missing prerequisite or wrong selection before continuing.
+Evaluation can write ordinary derivations and evaluator metadata; that is not
+extra build work and needs no advance inventory of metadata paths. Check the
+realization plan and resulting artifact, not a bespoke isolation harness.
 
 ```sh
 (
@@ -791,6 +847,47 @@ configuration, including any running livepatch stack. Follow the [older-boot
 qualification procedure](livepatches/process.md#verify-an-older-boot-with-newer-userspace)
 when livepatching applies.
 Record exact heads, inputs, outputs, results and checks that remain unrun.
+
+## Publish the OS candidate and finish verification
+
+Run the required quick checks, including the staged catalog check, and commit
+the intended catalog, selector, test and documentation changes with the normal
+hooks enabled. Verify the committed head, then complete independent review of
+the final Linux stack and complete OS base-to-head series. Include source and
+cache identities, patch correspondence, package-layer decisions, history
+consolidation and migration provenance, including "no migrations" when
+applicable. Fix findings under their logical owners and repeat affected checks
+and review.
+
+After the source archive has passed signed public readback and cold
+substitution, publish the OS candidate branch through the authorized feature
+workflow. Check the remote ref before pushing and read it back afterward;
+require exact equality with the reviewed OS head. Use ordinary pushes, never a
+force push. If a candidate ref conflicts or a history refresh cannot
+fast-forward it, preserve it and use a new dated candidate ref rather than
+overwriting published history. Do not push candidate content to `staging`.
+
+Inspect the actual workflow filters and triggers for that head. Record each
+required candidate CI run and attempt, its full SHA, selected kernel build and
+ZFS modes, and result. If no required run starts, use the workflow's supported
+candidate-ref trigger; a push without a run is not passing CI. Diagnose failed
+jobs before a rerun. Keep useful existing results tied to their tested inputs,
+avoid duplicate costly builds and do not infer coverage from an unrelated green
+run. Continue through CI results without asking for another step approval.
+
+Before reporting merge readiness, refresh the intended integration base and
+resolve relevant drift. Recheck the new build's nixpkgs pair against the
+candidate lock, final Linux revision and recipe-specific source pin, selectors,
+and affected quick checks. Renew review and product/CI evidence where the
+changed inputs require it. Confirm the exact reviewed and validated Linux head
+is published on its prescribed version ref before OS integration.
+
+Report the final OS base/head and Linux refs/heads, source and retention/readback
+evidence, local checks, independent review, candidate CI and any remaining
+limits. Required checks that failed or were not run block readiness; name the
+first actual constraint instead of claiming success. When these gates pass,
+leave the candidate ready for merge. Do not merge or deploy unless that separate
+operation has been authorized.
 
 ## Compatibility and recovery
 
