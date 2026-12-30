@@ -5,6 +5,7 @@
 let
   nativeAffinityScript = ''
     require 'json'
+    require 'shellwords'
 
     # The existing quota/cpuset assertions retain the selected unstable kernel.
     before(:suite) do
@@ -128,6 +129,86 @@ let
           expect_native_affinity_mask(native_affinity('386', 4), 4, [0, 1, 2, 3])
           expect_native_affinity_error(native_affinity('amd64', 4), 4, 22)
           expect_native_affinity_error(native_affinity('386', 4, container: false), 4, 22)
+        end
+
+        it 'returns complete CPU records across concurrent stable reads' do
+          # Release independent guest readers together, not serial console calls.
+          # The second wave crosses a cache interval; it does not prove a miss.
+          probe = <<~'SH'
+            set -eu
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            trap 'exit 1' HUP INT TERM
+            for wave in 1 2; do
+              gate="$work/go-$wave"
+              pids=""
+              for reader in 1 2 3 4; do
+                (
+                  touch "$work/ready-$wave-$reader"
+                  while test ! -e "$gate"; do sleep 0.01; done
+                  for sample in 1 2; do
+                    cat /proc/cpuinfo > "$work/host-$wave-$reader-$sample"
+                  done
+                ) &
+                pids="$pids $!"
+              done
+              (
+                touch "$work/ready-$wave-ct"
+                while test ! -e "$gate"; do sleep 0.01; done
+                for sample in 1 2; do
+                  osctl ct exec "$1" cat /proc/cpuinfo > "$work/ct-$wave-$sample"
+                done
+              ) &
+              pids="$pids $!"
+              for reader in 1 2 3 4 ct; do
+                while test ! -e "$work/ready-$wave-$reader"; do sleep 0.01; done
+              done
+              touch "$gate"
+              failed=0
+              for pid in $pids; do wait "$pid" || failed=1; done
+              test "$failed" = 0
+              if test "$wave" = 1; then sleep 6; fi
+            done
+            for snapshot in "$work"/host-* "$work"/ct-*; do
+              printf '%s\t' "$(basename "$snapshot")"
+              base64 -w0 "$snapshot"
+              printf '\n'
+            done
+          SH
+          _, output = stable.succeeds(
+            "timeout --kill-after=5 55 bash -c #{Shellwords.escape(probe)} -- " \
+              "#{Shellwords.escape(@native_affinity_testct)}",
+            timeout: 65
+          )
+          snapshots = output.lines(chomp: true).map { |line| line.split("\t", 2) }
+          expected_names = [1, 2].flat_map do |wave|
+            [1, 2, 3, 4].product([1, 2]).map do |reader, sample|
+              "host-#{wave}-#{reader}-#{sample}"
+            end + [1, 2].map { |sample| "ct-#{wave}-#{sample}" }
+          end
+          expect(snapshots.map(&:first).sort).to eq(expected_names.sort)
+          snapshots.each do |name, encoded|
+            raw = encoded.unpack1('m0')
+            expect(raw).not_to include("\0"), name
+            expect(raw).to end_with("\n\n"), name
+            records = raw.split("\n\n", -1)
+            expect(records.pop).to eq(""), name
+            cpus = name.start_with?('host-') ? (0..7).to_a : (0..3).to_a
+            expect(records.length).to eq(cpus.length), name
+            ids = records.flat_map { |record| record.scan(/^processor[ \t]*:[ \t]*(\d+)$/).flatten }
+            expect(ids).to eq(cpus.map(&:to_s)), name
+            records.each_with_index do |record, cpu|
+              lines = record.lines(chomp: true)
+              expect(record.scan(/^processor[ \t]*:/).length).to eq(1), name
+              expect(lines.first).to match(/\Aprocessor[ \t]*:[ \t]*#{cpu}\z/), name
+              ['vendor_id', 'model name', 'flags'].each do |field|
+                matches = lines.grep(/\A#{Regexp.escape(field)}[ \t]*:/)
+                expect(matches.length).to eq(1), "#{name}: #{field}"
+                expect(matches.first).to match(/:[ \t]*\S/), "#{name}: #{field}"
+              end
+              expect(lines.last).to match(/\Apower management:[^\n]*\z/), name
+            end
+          end
         end
 
         it 'rejects a virtual mask whose highest bit exceeds the short buffer' do
