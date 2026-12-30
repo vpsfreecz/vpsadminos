@@ -3,9 +3,9 @@ module OsCtl::Cli
   class Top::RunIdentity
     Invalid = Class.new(StandardError)
 
-    attr_reader :ticks, :load_namespace
+    attr_reader :ticks, :load_namespace, :pid_namespace_identity
 
-    def initialize(pid:, id:, group_path:, v1:, pid_namespace: nil)
+    def initialize(pid:, id:, group_path:, v1:, pid_namespace: nil, capture_namespaces: false)
       raise Invalid unless pid.is_a?(Integer) && pid > 0
 
       File.open("/proc/#{pid}") do |task|
@@ -25,6 +25,10 @@ module OsCtl::Cli
 
         @ticks = birth.to_i
         @load_namespace = load_namespace_at(path)
+        if capture_namespaces
+          ns = File.stat("#{path}/ns/pid")
+          @pid_namespace_identity = [ns.dev, ns.ino]
+        end
       end
     end
 

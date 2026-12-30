@@ -252,9 +252,19 @@ container is waiting for a second CPU reading. In the totals, `~` marks a
 measured subtotal that excludes missing contributors. It is not an estimate
 of the full total.
 
-If the interactive view loses event coverage, it can still show readings,
-but it can no longer verify which containers are running. Relaunch
-`osctl ct top` to restore event monitoring.
+If the connection to osctld is lost, the interactive view keeps the last known
+containers and reconnects automatically. A status notice shows the retry delay or
+pools waiting to become active. Node load averages remain visible and keep
+updating unless the display is paused. Local memory, process and load readings
+can continue for a container whose running instance can still be verified.
+CPU usage needs a fresh pair of readings; unavailable measurements show `-`.
+Retained containers are marked with `?` and cannot be entered until osctld has
+rediscovered them. Containers from missing or inactive
+pools are not removed just because osctld has restarted.
+
+If the status says that readiness is unknown, the daemon may be too old to
+report it. Verify that the expected pools have imported, then relaunch
+`osctl ct top`.
 
 When `osctl -j ct top` loses event coverage, it closes the JSON stream and
 exits with status 1 instead of continuing to send degraded samples. If you

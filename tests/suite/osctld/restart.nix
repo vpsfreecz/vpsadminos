@@ -1,16 +1,126 @@
 import ../../make-test.nix (
   { pkgs }:
+  let
+    topTerminal = pkgs.writeText "ct-top-terminal.rb" ''
+      require 'io/console'
+      require 'json'
+      require 'pty'
+
+      base = ARGV.fetch(0)
+      clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      command = 'stty cols 75 rows 12; exec osctl ct top --rate 10 --no-processes --no-zfs --no-netif'
+      status = nil
+      PTY.spawn({ 'TERM' => 'xterm' }, 'sh', '-c', command) do |reader, writer, pid|
+        File.write("#{base}.pid", pid.to_s)
+        previous = nil
+        pending = nil
+        frame_number = 0
+        frame_started = false
+        redraw_at = nil
+        quit_at = nil
+        screen = +"".b
+        begin
+          File.open("#{base}.raw", 'wb') do |log|
+            log.sync = true
+            until (status = Process.waitpid2(pid, Process::WNOHANG)&.last)
+              ready = IO.select([reader], nil, nil, 0.05)
+              if ready
+                begin
+                  bytes = reader.readpartial(16_384)
+                rescue Errno::EIO
+                  # Linux PTYs report EIO while the exiting child is reaped.
+                  sleep(0.05)
+                  next
+                end
+                log.write(bytes)
+                if pending
+                  screen << bytes
+                  if (clear = screen.rindex("\e[2J".b))
+                    screen = screen.byteslice(clear + 4..)
+                    frame_started = true
+                  end
+                end
+              elsif pending && frame_started && !screen.empty?
+                # Only a new clear-delimited frame can acknowledge an input.
+                # Keep binary bytes until idle, including split UTF-8/escapes.
+                plain = screen.dup.force_encoding('UTF-8').scrub
+                  .gsub(/\e\[[0-?]*[ -\/]*[@-~]/, "").gsub(/\e[()][0-9A-Za-z]/, "")
+                frame_number += 1
+                frame = { sequence: pending, number: frame_number, screen: plain }
+                File.write("#{base}.screen.tmp", plain)
+                File.rename("#{base}.screen.tmp", "#{base}.screen")
+                File.write("#{base}.frame.tmp", JSON.generate(frame))
+                File.rename("#{base}.frame.tmp", "#{base}.frame")
+                File.open("#{base}.frames.jsonl", 'a') { |io| io.puts(JSON.generate(frame)) }
+                pending = nil
+              end
+
+              input = File.exist?("#{base}.input") ? File.read("#{base}.input") : nil
+              if input && input != previous
+                sequence, key = input.split(':', 2)
+                key = key.strip
+                # Quit must not wait for a missing frame acknowledgement.
+                if key == 'q'
+                  previous = input
+                  writer.write(key)
+                  quit_at = clock.call
+                elsif !ready && !pending
+                  # Drain old output before associating a redraw with input.
+                  previous = input
+                  pending = sequence.to_i
+                  screen = +"".b
+                  frame_started = false
+                  if key == 'wide' || key == 'compact'
+                    writer.winsize = key == 'wide' ? [24, 140] : [12, 75]
+                    Process.kill('WINCH', pid)
+                  else
+                    writer.write(key)
+                  end
+                  # FIFO: p is consumed before r forces a full redraw. r also
+                  # flips sorting, so assertions match IDs, never row order.
+                  writer.write('r') unless key == 'r'
+                  redraw_at = clock.call + 0.5
+                end
+              end
+              raise 'ct top did not quit within three seconds' if quit_at && clock.call - quit_at > 3
+
+              if pending && !quit_at && clock.call >= redraw_at
+                # Bounded by the caller's phase deadline; never replay p.
+                writer.write('r')
+                redraw_at = clock.call + 0.5
+              end
+            end
+          end
+        ensure
+          unless status
+            begin
+              Process.kill('KILL', pid)
+            rescue Errno::ESRCH
+              nil
+            end
+            Process.waitpid(pid)
+          end
+        end
+      end
+      exit(status.exitstatus || 128 + status.termsig)
+    '';
+  in
   {
     name = "osctld-restart";
-    schedulingCost = 5;
+    # Expanded lifecycle coverage changes the whole-parent runtime. Use the
+    # default unknown band until completed full-parent CI is available.
+    schedulingCost = 10;
 
     description = ''
-      Test osctld graceful restart with idle and active clients
+      Test osctld graceful and abrupt restarts with idle and active clients
     '';
 
     tags = [ "ci" ];
 
     machine = (import ../../machines/vpsadminos/tank.nix pkgs) // {
+      modules = [
+        { system.extraDependencies = [ topTerminal ]; }
+      ];
       shells = [
         "client"
         "restart"
@@ -342,6 +452,65 @@ import ../../make-test.nix (
         machine.succeeds('true', shell: job[:shell])
       end
 
+      def self.tui_input(job, key)
+        fail 'previous ct top input is not acknowledged' if job[:pending_input] && key != 'q'
+
+        job[:input_sequence] += 1
+        machine.succeeds(
+          "printf '%s' #{Shellwords.escape("#{job[:input_sequence]}:#{key}")} > #{job[:base]}.input.tmp; " \
+          "mv #{job[:base]}.input.tmp #{job[:base]}.input"
+        )
+        job[:pending_input] = job[:input_sequence] unless key == 'q'
+      end
+
+      def self.with_top_terminal
+        base = "#{JOB_DIR}/ct-top-terminal"
+        machine.succeeds("rm -f #{base}.*")
+        job = shell_job(
+          'ct-top-terminal', "ruby ${topTerminal} #{base}", shell: 'client', timeout: 240
+        ).merge(base:, input_sequence: 0, last_frame: 0)
+        yield(job)
+      ensure
+        if job
+          original_error = $!
+          begin
+            unless shell_job_finished?(job)
+              tui_input(job, 'q')
+              wait_shell_job(job, timeout: 8)
+            end
+          rescue StandardError, RSpec::Expectations::ExpectationNotMetError => cleanup_error
+            raise unless original_error
+
+            warn "ct top terminal cleanup failed: #{cleanup_error.message}"
+          end
+        end
+      end
+
+      def self.wait_tui_screen(job, name:, key: 'r', &predicate)
+        tui_input(job, key)
+        wait_for_block(name: "ct top terminal: #{name}", timeout: 30) do
+          if shell_job_finished?(job)
+            status, log = shell_job_result(job)
+            fail "ct top terminal exited with #{status}: #{log}"
+          end
+          status, output = machine.execute("cat #{job[:base]}.frame")
+          next false unless status == 0
+
+          frame = JSON.parse(output)
+          next false unless frame.fetch('sequence') == job[:pending_input] && frame.fetch('number') > job[:last_frame]
+
+          job[:pending_input] = nil
+          job[:last_frame] = frame.fetch('number')
+          screen = frame.fetch('screen')
+          # All three node loads must remain visible, including at 75x12.
+          loads = /load(?:avg| average)\s+\d+\.\d+,\s*\d+\.\d+,\s*\d+\.\d+/
+          next screen if screen.match?(loads) && predicate.call(screen)
+
+          tui_input(job, 'r')
+          false
+        end
+      end
+
       def self.kill_osctld
         machine.succeeds(<<~'SH')
           pids=$(ps -eo pid=,args= | awk '$0 ~ /^[[:space:]]*[0-9]+ osctld: main$/ {print $1}')
@@ -446,6 +615,113 @@ import ../../make-test.nix (
 
             restart_osctld
             expect_top_exit(job)
+          end
+        end
+      end
+
+      describe 'interactive ct top' do
+        ctid = "#{get_container_id}-top"
+        label = ctid.length > 12 ? "#{ctid[0..11]}.." : ctid
+        unconfirmed_label = "?#{ctid.length > 11 ? "#{ctid[0, 11]}.." : ctid}"
+
+        before(:context) do
+          cleanup_ct(ctid)
+          machine.all_succeed(
+            "osctl ct new --distribution alpine #{ctid}",
+            "osctl ct unset start-menu #{ctid}",
+            "osctl ct start #{ctid}"
+          )
+          wait_ct_running(ctid)
+        end
+
+        after(:context) do
+          machine.succeeds('zfs set org.vpsadminos.osctl:active=yes tank')
+          machine.succeeds('sv -w 60 start osctld')
+          machine.execute('osctl pool import tank')
+          wait_osctld_ready
+          cleanup_ct(ctid)
+        end
+
+        it 'retains one terminal through graceful/abrupt restart and delayed pool reimport' do
+          init_pid = machine.osctl_json("ct show #{ctid}").fetch('init_pid')
+          with_top_terminal do |job|
+            wait_tui_screen(job, name: 'initial confirmed compact frame') do |screen|
+              screen.include?(label) && !screen.include?('osctld:')
+            end
+            _, top_pid = machine.succeeds("cat #{job[:base]}.pid")
+
+            machine.succeeds('sv -w 60 stop osctld')
+            wait_tui_screen(job, name: 'graceful stop retains unconfirmed row') do |screen|
+              screen.include?(unconfirmed_label) && screen.include?('retry')
+            end
+            # Hold displayed data while connection status continues refreshing.
+            wait_tui_screen(job, name: 'paused offline frame', key: 'p') do |screen|
+              screen.include?(unconfirmed_label) && screen.include?('retry')
+            end
+            machine.succeeds('zfs set org.vpsadminos.osctl:active=no tank')
+            machine.succeeds('sv -w 60 start osctld')
+            wait_for_block(name: 'daemon ready without imported pools', timeout: 60) do
+              status, output = machine.execute(<<~SH)
+                ruby <<'RUBY'
+                  require 'json'
+                  require 'socket'
+
+                  ready = UNIXSocket.open(#{OSCTLD_SOCKET.inspect}) do |socket|
+                    socket.gets
+                    socket.puts({ cmd: :self_status, opts: {} }.to_json)
+                    response = JSON.parse(socket.gets, symbolize_names: true)
+                    response[:status] == true && response[:response].is_a?(Hash) && response[:response][:initialized] == true
+                  end
+                  puts ready
+                RUBY
+              SH
+              status == 0 && JSON.parse(output) == true
+            end
+            expect(machine.osctl_json('pool ls')).to eq([])
+            wait_tui_screen(job, name: 'paused status advances to pool pending') do |screen|
+              screen.include?(unconfirmed_label) && screen.include?('1 pool pending')
+            end
+            machine.succeeds("kill -0 #{init_pid}")
+            # Longer than --rate: an initialized daemon without the owning pool
+            # must not erase the locally proven retained run.
+            sleep(11)
+            wait_tui_screen(job, name: 'unpaused retention after more than one sample interval', key: 'p') do |screen|
+              screen.include?(unconfirmed_label) && screen.include?('1 pool pending')
+            end
+
+            machine.succeeds('zfs set org.vpsadminos.osctl:active=yes tank')
+            machine.succeeds('osctl pool import tank')
+            wait_osctld_ready
+            wait_tui_screen(job, name: 'delayed import confirms the retained row') do |screen|
+              screen.include?(label) && !screen.include?('osctld:')
+            end
+            wait_tui_screen(job, name: '140x24 confirmed frame and footer', key: 'wide') do |screen|
+              screen.include?('load average') && screen.include?('Selected container:') &&
+                screen.include?(label) && !screen.include?('osctld:')
+            end
+            wait_tui_screen(job, name: '75x12 confirmed return before abrupt restart', key: 'compact') do |screen|
+              screen.include?('loadavg') && !screen.include?('Selected container:') &&
+                screen.include?(label) && !screen.include?('osctld:')
+            end
+
+            # Keep runit down after SIGKILL so the retry is observable.
+            machine.succeeds('sv once osctld')
+            kill_osctld
+            wait_tui_screen(job, name: 'held-down abrupt restart retains unconfirmed row') do |screen|
+              screen.include?(unconfirmed_label) && screen.include?('retry')
+            end
+            machine.succeeds('sv -w 60 start osctld')
+            wait_osctld_ready
+            wait_tui_screen(job, name: 'abrupt restart recovers confirmed row') do |screen|
+              screen.include?(label) && !screen.include?('osctld:')
+            end
+            expect(machine.osctl_json("ct show #{ctid}").fetch('init_pid')).to eq(init_pid)
+            machine.succeeds("test $(cat #{job[:base]}.pid) = #{top_pid.strip}; kill -0 #{top_pid.strip}")
+
+            machine.succeeds('sv -w 60 stop osctld')
+            wait_tui_screen(job, name: 'offline before timely quit') { |screen| screen.include?('retry') }
+            tui_input(job, 'q')
+            wait_shell_job(job, timeout: 5)
           end
         end
       end

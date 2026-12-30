@@ -4,7 +4,7 @@ require 'spec_helper'
 
 RSpec.describe OsCtl::Cli::Top::Tui do
   it 'initializes curses and always closes the screen' do
-    screen = instance_double(OsCtl::Cli::Top::Tui::Main, open: nil)
+    screen = instance_double(OsCtl::Cli::Top::Tui::Main, open: nil, stop: nil)
     allow(Curses).to receive(:init_screen)
     allow(Curses).to receive(:start_color)
     allow(Curses).to receive(:crmode)
@@ -32,10 +32,11 @@ RSpec.describe OsCtl::Cli::Top::Tui do
       init_pair: nil,
       close_screen: nil
     )
-    screen = instance_double(OsCtl::Cli::Top::Tui::Main)
+    screen = instance_double(OsCtl::Cli::Top::Tui::Main, stop: nil)
     allow(screen).to receive(:open).and_raise(Interrupt)
     allow(OsCtl::Cli::Top::Tui::Main).to receive(:new).and_return(screen)
 
     expect { described_class.new(double('model'), 1).start }.not_to raise_error
+    expect(screen).to have_received(:stop).once
   end
 end
