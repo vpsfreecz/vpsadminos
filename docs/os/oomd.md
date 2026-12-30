@@ -226,8 +226,13 @@ cat watchdog.log oomd.log | python3 tools/rtnl_attribution.py
 
 The script accepts one JSON record per line, optionally preceded by a
 log timestamp or syslog prefix. Use a bounded excerpt. It writes one JSON
-object per capture. Check `uncertainty` first. Missing or duplicate pages
-and omitted holders prevent a comparison. Older captures without timing
+object per capture. Include both `probe_evidence` and `probe_evidence_batch`
+lines. Allow time for the last batch to reach the logger after the capture
+ends. Use a reader that understands batches before updating the watchdog.
+Older readers see gaps where they skip a batch.
+
+Check `uncertainty` first. Missing or duplicate pages and omitted holders
+prevent a comparison. Older captures without timing
 data and gaps in watchdog coverage still allow a whole-window comparison.
 The `diagnostic_drops` counter is cumulative. A previous drop need not
 affect the current report.

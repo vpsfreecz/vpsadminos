@@ -127,13 +127,40 @@ compatibility.
 
 ## Ordered probe evidence
 
-The producer writes JSON records for probe dispatch, start and every completion,
-including fast responses, plus errors, helper lifecycle and coverage changes.
-These records enter an ordered FIFO before current-state snapshots can coalesce.
-Each record carries an evidence-schema version, process epoch, event sequence,
-boot/probe identity, timestamps, duration/error and the observer's coverage state.
-A retained last-duration gauge or histogram cannot replace this ordering when
-evaluating consecutive slow responses.
+The watchdog records dispatch, start and completion for every probe. It
+keeps the events in order even when the output worker combines state
+updates. Healthy probes normally share one JSON line. The watchdog still
+updates the state file and Prometheus metrics at the configured cadence.
+
+A `probe_evidence_batch` line holds up to 20 consecutive healthy probes
+from one helper and one continuous period of coverage. The watchdog queues
+the batch for writing when it fills or at the first event or state update
+at least 20 seconds after the first dispatch. It also flushes the batch
+before reporting distress, a slow response, an error, a change in coverage
+or helper state, and on graceful shutdown. These events and any interrupted
+probe use individual `probe_evidence` lines. A stalled probe can therefore
+appear in the log while the helper is still waiting for a response.
+
+Use the monotonic timestamps in the JSON to compare probes with lock holds.
+The syslog timestamp reflects when the batch reached the logger. In
+`evidence_schema` 1, each row of `times_ns` contains five integers in order.
+
+1. The observer dispatched the request.
+2. The helper started the probe.
+3. The observer received the start acknowledgement.
+4. The helper completed the probe.
+5. The observer received the completion.
+
+Subtract the second timestamp from the fourth for the response duration.
+The helper can finish before the observer reads its start acknowledgement.
+For row `i` counting from zero, the probe number is `first_probe + i`.
+The dispatch event sequence is `first_event_sequence + 3 * i`. The start
+and completion use the next two numbers. The batch shares the boot ID,
+process and helper epochs, PIDs and coverage start across all rows.
+[The attribution tool](oomd.md#compare-holders-during-slow-requests)
+reads both formats. Keep fast probes when extracting a time range. A fast
+response ends a run of slow probes, which a latency histogram alone cannot
+show.
 
 The state file also has an additive `log_evidence` object with `version: 1` and
 `state` equal to `ready`, `backpressured` or `draining`. It reports support and
@@ -164,11 +191,13 @@ or a crash can lose in-memory records.
 The service logs to `/var/log/rtnl-watchdog` and forwards to `127.0.0.1:514` over
 UDP. Its inherited runit defaults rotate at 1000000 bytes and keep ten old files
 plus the current file, without age-driven rotation. This gives roughly 10 MB
-of rotated logs, not a fixed retention period. With the default one-second
-spacing, dispatch/start/completion produce approximately three records per
-second for fast probes, plus lifecycle and coverage records. Larger records
-and event bursts shorten retention. Local disk failure, rotation and UDP loss
-remain limits; there is no durable spool or guaranteed central receipt.
+of rotated logs, not a fixed retention period. At the default interval,
+a healthy node usually writes one batch about every 20 seconds. Frequent
+stalls and lifecycle events increase the log volume. Buffered events count
+against the FIFO limits until the watchdog packs them into a single record.
+A crash can lose buffered events. Losing a batch in transit can leave a
+gap of up to 20 probes. Disk failure, rotation and UDP loss can cause
+further gaps. The service has no durable spool or central acknowledgement.
 
 Compare alternate RTNL latency/sustain thresholds only where the retained stream
 has complete sequence and coverage. Missing records, pauses and observer gaps

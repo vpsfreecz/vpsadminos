@@ -103,6 +103,44 @@ def reassemble(batch):
     return head, rows + [head[k] for k in ('host', 'unmapped') if k in head]
 
 
+def expand_batch(batch):
+    """Expand a complete healthy batch atomically, retaining both observer receipt times."""
+    rows = batch['times_ns']
+    first, sequence = batch['first_probe'], batch['first_event_sequence']
+    common = {k: batch[k] for k in ('process_epoch', 'boot_id', 'epoch', 'observer_pid',
+                                    'helper_pid', 'coverage_started_ns')}
+    if (type(batch['evidence_schema']) is not int or batch['evidence_schema'] != 1
+            or not isinstance(rows, list) or not 1 <= len(rows) <= 20
+            or any(not isinstance(common[k], str) or not common[k]
+                   for k in ('process_epoch', 'boot_id', 'epoch'))
+            or type(common['coverage_started_ns']) is not int or common['coverage_started_ns'] < 0
+            or any(type(n) is not int or n <= 0
+                   for n in (first, sequence, common['observer_pid'], common['helper_pid']))
+            or first + len(rows) > 2**64 or sequence + 3 * len(rows) > 2**64):
+        raise ValueError('invalid probe batch')
+    common.update(type='probe_evidence', evidence_schema=1, coverage_valid=True, paused=False,
+                  reason='none', error_code=0)
+    events = []
+    previous = common['coverage_started_ns']
+    for i, row in enumerate(rows):
+        if (not isinstance(row, list) or len(row) != 5
+                or any(type(t) is not int or not 0 < t < 2**64 for t in row)):
+            raise ValueError('invalid probe timestamps')
+        dispatch, start, announced, end, received = row
+        # The helper may finish before the observer reads its start acknowledgement.
+        if not (previous <= dispatch <= start <= announced <= received and start <= end <= received):
+            raise ValueError('out-of-order probe timestamps')
+        previous = received
+        base = dict(common, probe=first + i, dispatch_ns=dispatch)
+        for event, observed in [('dispatched', dispatch), ('started', announced), ('completed', received)]:
+            done = event == 'completed'
+            events.append(dict(base, event=event, event_sequence=sequence + len(events),
+                               state='healthy' if done else 'pending', received_monotonic_ns=observed,
+                               started_ns=0 if event == 'dispatched' else start,
+                               completed_ns=end if done else 0, duration_ns=end - start if done else None))
+    return events
+
+
 def watchdog(head, events):
     """Require a continuous, valid observer sequence bracketing the window."""
     a, b = head['start_ns'], head['end_ns']
@@ -218,6 +256,8 @@ def reports(lines, min_ns, min_share, cutoff):
             event = json.loads(line[line.index('{'):])
             if event['type'] == 'probe_evidence':
                 streams[event['epoch']].append(event)
+            elif event['type'] == 'probe_evidence_batch':
+                streams[event['epoch']].extend(expand_batch(event))
             elif event['type'] in ('rtnl_capture_result', 'rtnl_capture_holders'):
                 captures[event['process_epoch'], event['capture_id']].append(event)
         except (ValueError, KeyError, TypeError):

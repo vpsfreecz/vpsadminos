@@ -108,11 +108,22 @@ def check_shared_holds(summary, witnessed, waiter_count):
                for line in lines) == summary['pages']:
             break
         time.sleep(0.1)
+    # The first completion covering the end of the capture can still be
+    # in a healthy batch. Allow one 20-second flush plus delivery time.
     directory = Path('/var/log/rtnl-watchdog')
-    for log in sorted(directory.glob('@*.s')) + [directory / 'current']:
-        lines.extend(log.read_text().splitlines())
-    report, = [r for r in reports(lines, SECOND // 10, 0.1, SECOND)
-               if r['capture_id'] == summary['capture_id']]
+    deadline = time.monotonic() + 25
+    while True:
+        evidence = lines.copy()
+        for log in sorted(directory.glob('@*.s')) + [directory / 'current']:
+            evidence.extend(log.read_text().splitlines())
+        report, = [r for r in reports(evidence, SECOND // 10, 0.1, SECOND)
+                   if r['capture_id'] == summary['capture_id']
+                   and r['process_epoch'] == summary['process_epoch']]
+        if report.get('uncertainty') != 'missing end of watchdog coverage':
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(report)
+        time.sleep(0.5)
     assert report.get('slow_probes'), report
     holders = {r['id']: r for r in report['window']['rows'] if r.get('pool') == 'diagnostic'}
     assert 'before' not in holders, holders

@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     files::{self, Identity},
     invalid,
-    state::{reason, Model},
+    state::{reason, Model, State},
     sys,
 };
 use std::{
@@ -21,6 +21,8 @@ const RECORD_LIMIT: usize = 256;
 const BYTE_LIMIT: usize = 1024 * 1024;
 const PROBE_RESERVE: usize = 4;
 const CONTROL_RESERVE: usize = 8;
+const BATCH_PROBES: usize = 20;
+const BATCH_NS: u64 = 20_000_000_000;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pool {
     Probe,
@@ -55,9 +57,61 @@ impl Record {
         }
     }
 }
+// Keep the original FIFO charges until a batch is sealed. A partial probe
+// must still be writable verbatim if a stall or control event intervenes.
+#[derive(Default)]
+struct Batch {
+    records: Vec<Record>,
+    boot: String,
+    epoch: String,
+    helper: u32,
+    coverage: u64,
+    first_sequence: u64,
+    first_probe: u64,
+    times: Vec<[u64; 5]>,
+    first_ns: u64,
+    started_receipt: u64,
+}
+impl Batch {
+    fn accepts(
+        &self,
+        event: &'static str,
+        m: &Model,
+        helper: u32,
+        now: u64,
+        threshold: u64,
+    ) -> bool {
+        if m.evidence_paused || !m.latency_run.valid || m.error != 0 {
+            return false;
+        }
+        if !self.records.is_empty()
+            && (self.epoch != m.epoch
+                || self.boot != m.boot
+                || self.helper != helper
+                || self.coverage != m.latency_run.coverage_started_ns
+                || self.first_probe.checked_add(self.times.len() as u64) != Some(m.probe))
+        {
+            return false;
+        }
+        match (self.records.len() % 3, event) {
+            (0, "dispatched") => m.state == State::Pending && m.dispatch == now,
+            (1, "started") => m.state == State::Pending,
+            (2, "completed") => {
+                let elapsed = m.end.saturating_sub(m.start);
+                m.state == State::Healthy
+                    && elapsed < threshold
+                    && elapsed <= m.latency_run.cutoff_ns
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Slot {
     model: Option<Model>,
     events: VecDeque<Record>,
+    batch: Batch,
+    threshold_ns: u64,
     stop: bool,
     records: usize,
     bytes: usize,
@@ -71,6 +125,8 @@ impl Default for Slot {
         Self {
             model: None,
             events: VecDeque::new(),
+            batch: Batch::default(),
+            threshold_ns: Config::default().threshold_ms * 1_000_000,
             stop: false,
             records: 0,
             bytes: 0,
@@ -82,6 +138,74 @@ impl Default for Slot {
     }
 }
 impl Slot {
+    fn flush_expired(&mut self, now: u64) {
+        if !self.batch.records.is_empty() && now.saturating_sub(self.batch.first_ns) >= BATCH_NS {
+            self.flush_batch();
+        }
+    }
+    fn flush_batch(&mut self) {
+        let mut batch = std::mem::take(&mut self.batch);
+        let count = batch.times.len();
+        if count > 0 {
+            let header = serde_json::json!({
+                "type":"probe_evidence_batch", "evidence_schema":1,
+                "process_epoch":self.process_epoch, "epoch":batch.epoch, "boot_id":batch.boot,
+                "observer_pid":std::process::id(), "helper_pid":batch.helper,
+                "coverage_started_ns":batch.coverage,
+                "first_event_sequence":batch.first_sequence, "first_probe":batch.first_probe,
+                "times_ns":batch.times
+            });
+            let mut bytes = header.to_string().into_bytes();
+            bytes.push(b'\n');
+            // Fall back to the original records if the format ever grows.
+            if bytes.len() <= LINE_LIMIT {
+                for r in batch.records.drain(..3 * count) {
+                    self.complete(&r);
+                }
+                self.bytes += bytes.len();
+                self.records += 1;
+                self.events.push_back(Record {
+                    bytes,
+                    offset: 0,
+                    pool: Pool::Probe,
+                });
+            }
+        }
+        self.events.extend(batch.records);
+    }
+    fn enqueue(&mut self, record: Record, event: &'static str, m: &Model, helper: u32, now: u64) {
+        self.flush_expired(now);
+        if record.pool != Pool::Probe
+            || !self.batch.accepts(event, m, helper, now, self.threshold_ns)
+        {
+            self.flush_batch();
+            self.events.push_back(record);
+            return;
+        }
+        let batch = &mut self.batch;
+        if batch.records.is_empty() {
+            batch.boot.clone_from(&m.boot);
+            batch.epoch.clone_from(&m.epoch);
+            batch.helper = helper;
+            batch.coverage = m.latency_run.coverage_started_ns;
+            batch.first_sequence = self.sequence;
+            batch.first_probe = m.probe;
+            batch.first_ns = now;
+        }
+        match event {
+            "started" => batch.started_receipt = now,
+            "completed" => {
+                batch
+                    .times
+                    .push([m.dispatch, m.start, batch.started_receipt, m.end, now])
+            }
+            _ => (),
+        }
+        batch.records.push(record);
+        if batch.times.len() == BATCH_PROBES {
+            self.flush_batch();
+        }
+    }
     fn reserve_probe(&mut self, resuming: bool) -> bool {
         let extra = PROBE_RESERVE - self.probe;
         if self.control < if resuming { 8 } else { 7 }
@@ -115,6 +239,7 @@ impl Output {
     pub fn start(c: &Config) -> io::Result<Self> {
         sys::nonblocking(1)?;
         let shared = Arc::new(Shared::default());
+        shared.slot.lock().unwrap().threshold_ns = c.threshold_ms * 1_000_000;
         let own = Arc::clone(&shared);
         let c = c.clone();
         let worker = thread::Builder::new()
@@ -133,6 +258,7 @@ impl Output {
     }
     pub fn submit(&self, m: &Model) {
         let mut slot = self.shared.slot.lock().unwrap();
+        slot.flush_expired(m.observed);
         let mut model = m.clone();
         model.evidence_records = slot.records;
         model.evidence_bytes = slot.bytes;
@@ -187,17 +313,24 @@ impl Output {
         slot.sequence = sequence;
         slot.records += 1;
         slot.bytes += bytes.len();
-        slot.events.push_back(Record {
-            bytes,
-            offset: 0,
-            pool,
-        });
+        slot.enqueue(
+            Record {
+                bytes,
+                offset: 0,
+                pool,
+            },
+            event,
+            m,
+            helper,
+            now,
+        );
         self.shared.changed.notify_one();
         Ok(())
     }
     pub fn stop(mut self) -> io::Result<()> {
         {
             let mut slot = self.shared.slot.lock().unwrap();
+            slot.flush_batch();
             slot.stop = true;
             slot.probe = 0;
             self.shared.changed.notify_one();
@@ -288,6 +421,140 @@ mod tests {
     fn model() -> Model {
         Model::new("01234567-89ab-cdef-0123-456789abcdef", "output").unwrap()
     }
+    fn start(o: &Output, m: &mut Model, now: u64) {
+        assert!(o.ready(false));
+        m.latency_run.valid = true;
+        m.probe += 1;
+        m.error = 0;
+        m.state = State::Pending;
+        m.dispatch = now;
+        m.start = 0;
+        m.end = 0;
+        o.event("dispatched", m, 23, now, Pool::Probe).unwrap();
+        m.start = now + 1;
+        o.event("started", m, 23, now + 3, Pool::Probe).unwrap();
+    }
+    fn finish(o: &Output, m: &mut Model, elapsed: u64) {
+        m.end = m.start + elapsed;
+        m.state = if m.error == 0 {
+            State::Healthy
+        } else {
+            State::Error
+        };
+        o.event("completed", m, 23, m.end + 4, Pool::Probe).unwrap();
+        o.finish_probe();
+    }
+    fn read(o: &Output) -> Vec<serde_json::Value> {
+        let slot = o.shared.slot.lock().unwrap();
+        assert_eq!(slot.records, slot.events.len() + slot.batch.records.len());
+        assert_eq!(
+            slot.bytes,
+            slot.events
+                .iter()
+                .chain(&slot.batch.records)
+                .map(|r| r.bytes.len())
+                .sum::<usize>()
+        );
+        slot.events
+            .iter()
+            .map(|r| {
+                assert!(r.bytes.len() <= LINE_LIMIT);
+                serde_json::from_slice(&r.bytes).unwrap()
+            })
+            .collect()
+    }
+    #[test]
+    fn healthy_batch_preserves_wide_timestamps_and_logical_sequence() {
+        let o = output();
+        let mut m = Model::new("01234567-89ab-cdef-0123-456789abcdef", &"e".repeat(95)).unwrap();
+        let base = u64::MAX - 1000;
+        m.latency_run.coverage_started_ns = base - 1;
+        m.probe = base;
+        let mut expected = Vec::new();
+        for i in 0..BATCH_PROBES as u64 {
+            assert!(read(&o).is_empty());
+            let t = base + 10 * i;
+            start(&o, &mut m, t);
+            finish(&o, &mut m, 1);
+            expected.push([t, t + 1, t + 3, t + 2, t + 6]);
+        }
+        let rows = read(&o);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["type"], "probe_evidence_batch");
+        assert_eq!(rows[0]["times_ns"], serde_json::json!(expected));
+        assert_eq!(rows[0]["first_event_sequence"], 1);
+        assert_eq!(rows[0]["first_probe"], base + 1);
+        o.event("observer_stopping", &m, 23, u64::MAX, Pool::Control)
+            .unwrap();
+        assert_eq!(read(&o)[1]["event_sequence"], BATCH_PROBES * 3 + 1);
+    }
+    #[test]
+    fn distress_flushes_prior_batch_and_pending_probe_before_completion() {
+        let o = output();
+        let mut m = model();
+        start(&o, &mut m, 10);
+        finish(&o, &mut m, 7);
+        start(&o, &mut m, 40);
+        assert!(read(&o).is_empty());
+        m.state = State::Distressed;
+        o.event("distressed", &m, 23, 1_000_000_041, Pool::Control)
+            .unwrap();
+        let rows = read(&o);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(
+            rows[0]["times_ns"],
+            serde_json::json!([[10, 11, 13, 18, 22]])
+        );
+        assert_eq!(rows[1]["event"], "dispatched");
+        assert_eq!(rows[2]["event"], "started");
+        assert_eq!(rows[3]["event"], "distressed");
+        finish(&o, &mut m, 1_500_000_000);
+        assert_eq!(read(&o)[4]["event_sequence"], 7);
+    }
+    #[test]
+    fn slow_error_and_discontinuous_probes_are_immediate() {
+        for case in ["latency", "threshold", "error", "coverage", "epoch"] {
+            let o = output();
+            let mut m = model();
+            start(&o, &mut m, 1);
+            finish(&o, &mut m, 10);
+            start(&o, &mut m, 100);
+            match case {
+                "latency" => m.latency_run.cutoff_ns = 9,
+                "threshold" => o.shared.slot.lock().unwrap().threshold_ns = 10,
+                "error" => m.fail(3),
+                "coverage" => m.latency_run.coverage_started_ns = 101,
+                "epoch" => m.epoch = "other".into(),
+                _ => unreachable!(),
+            }
+            finish(&o, &mut m, 10);
+            let rows = read(&o);
+            assert_eq!(rows.len(), 4, "{case}");
+            assert_eq!(rows[0]["times_ns"].as_array().unwrap().len(), 1);
+            assert_eq!(rows[3]["event"], "completed");
+        }
+    }
+    #[test]
+    fn heartbeat_and_graceful_stop_seal_short_batches() {
+        let mut o = output();
+        o.worker = Some(thread::spawn(|| {}));
+        let mut m = model();
+        start(&o, &mut m, 1);
+        finish(&o, &mut m, 10);
+        m.observed = BATCH_NS;
+        o.submit(&m);
+        assert!(read(&o).is_empty());
+        m.observed += 1;
+        o.submit(&m);
+        assert_eq!(read(&o).len(), 1);
+        start(&o, &mut m, BATCH_NS + 5);
+        finish(&o, &mut m, 10);
+        let shared = o.shared.clone();
+        o.stop().unwrap();
+        let slot = shared.slot.lock().unwrap();
+        assert_eq!(slot.events.len(), 2);
+        assert!(slot.batch.records.is_empty());
+    }
     #[test]
     fn fifo_retains_every_fast_slow_completion_and_bounded_reservations() {
         let o = output();
@@ -311,6 +578,29 @@ mod tests {
             assert!(r.bytes.len() <= LINE_LIMIT);
         }
         assert_eq!(s.model.as_ref().unwrap().probe, 100);
+    }
+    #[test]
+    fn backpressure_can_seal_a_partial_batch_without_new_capacity() {
+        let o = output();
+        let mut m = model();
+        for i in 1..=240 {
+            assert!(o.ready(false));
+            o.event("completed", &m, 23, i, Pool::Probe).unwrap();
+            o.finish_probe();
+        }
+        start(&o, &mut m, 300);
+        finish(&o, &mut m, 10);
+        start(&o, &mut m, 400);
+        finish(&o, &mut m, 10);
+        assert!(!o.ready(false));
+        m.pause_evidence(true, 450);
+        o.event("evidence_paused", &m, 23, 450, Pool::Control)
+            .unwrap();
+        let rows = read(&o);
+        assert_eq!(rows.len(), 242);
+        assert_eq!(rows[240]["times_ns"].as_array().unwrap().len(), 2);
+        assert_eq!(rows[241]["event"], "evidence_paused");
+        assert_eq!(rows[241]["event_sequence"], 247);
     }
     #[test]
     fn full_queue_stops_probe_admission_but_preserves_control_and_terminal_capacity() {

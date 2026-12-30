@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from rtnl_attribution import SECOND, exposure, reports
+from rtnl_attribution import SECOND, expand_batch, exposure, reports
 
 MS = SECOND // 1000
 
@@ -55,6 +55,45 @@ def analyze(events):
 
 
 class Attribution(unittest.TestCase):
+    def test_mixed_probe_batches_restore_exact_timings_and_split_runs(self):
+        rows = [holder(1, [(50, 450)])]
+        legacy = evidence(rows, [(5, 12), (13, 14), (15, 16), (39, 41)])
+        batch = dict(type='probe_evidence_batch', evidence_schema=1, process_epoch='observer',
+                     boot_id='boot', epoch='helper', observer_pid=7, helper_pid=8,
+                     first_probe=2, first_event_sequence=3, coverage_started_ns=0,
+                     times_ns=[[s - 9, s, s + 3, s + SECOND, s + SECOND + 4]
+                               for s in (13 * SECOND, 15 * SECOND)])
+        # Legacy fixture omits dispatches. Account for the two restored records.
+        tail = [dict(e, event_sequence=e['event_sequence'] + 2) for e in legacy[-2:]]
+        mixed = [*legacy[:4], batch, *tail]
+        self.assertEqual(analyze(mixed), analyze(legacy))
+        restored = expand_batch(batch)
+        self.assertEqual([e['event_sequence'] for e in restored], list(range(3, 9)))
+        self.assertEqual([e['event'] for e in restored], ['dispatched', 'started', 'completed'] * 2)
+        for i, (dispatch, start, announced, end, received) in enumerate(batch['times_ns']):
+            d, a, b = restored[i * 3:i * 3 + 3]
+            self.assertEqual((d['dispatch_ns'], a['started_ns'], a['received_monotonic_ns'],
+                              b['completed_ns'], b['received_monotonic_ns']),
+                             (dispatch, start, announced, end, received))
+            self.assertEqual(b['duration_ns'], end - start)
+        for bad in ([], [batch, batch], [dict(batch, evidence_schema=2)],
+                    [dict(batch, times_ns=batch['times_ns'][:1])],
+                    [dict(batch, times_ns=[[1, 2, 3, 4, 5], [6, 8, 7, 9, 10]])]):
+            report = analyze([*legacy[:4], *bad, *tail])
+            self.assertIsNone(report['slow_probes'])
+            self.assertIn('window', report)
+
+    def test_batch_with_delayed_start_receipt_and_invalid_rows(self):
+        batch = dict(type='probe_evidence_batch', evidence_schema=1, process_epoch='observer',
+                     boot_id='boot', epoch='helper', observer_pid=7, helper_pid=8,
+                     first_probe=1, first_event_sequence=1, coverage_started_ns=1,
+                     times_ns=[[1, 2, 4, 3, 5]])
+        self.assertEqual(expand_batch(batch)[2]['duration_ns'], 1)
+        for times in ([], [[1, 2, 3, 4]], [[1, 2, 3, 5, 4]], [[1, 2, 3, 3.5, 4]],
+                      [[1, 2, 3, 3, 2**64]], [[1, 2, 3, 3, 4]] * 21):
+            with self.assertRaises(ValueError):
+                expand_batch(dict(batch, times_ns=times))
+
     def test_live_samples_never_contribute_to_completed_totals(self):
         events = evidence([holder(1, [(50, 450)])])
         sample = dict(type='rtnl_capture_sample', process_epoch='oomd', capture_id='one',
