@@ -30,7 +30,7 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
 
       - name: Build documentation strictly
-        run: nix develop .#vpsadminos --command mkdocs build --strict
+        run: nix shell --inputs-from . --no-update-lock-file --no-write-lock-file nixpkgs#mkdocs --command mkdocs build --strict
 
       - name: Check livepatch skill routes
         run: |

@@ -732,7 +732,7 @@ fi
 if grep -Eq 'livepatch\.yml|tools/livepatch|runs-on: (self-hosted|\$\{\{)' "$docs_workflow"; then
   fail 'documentation workflow gained livepatch execution or a physical runner'
 fi
-grep -Fq 'nix develop .#vpsadminos --command mkdocs build --strict' "$docs_workflow" ||
+grep -Fxq '        run: nix shell --inputs-from . --no-update-lock-file --no-write-lock-file nixpkgs#mkdocs --command mkdocs build --strict' "$docs_workflow" ||
   fail 'strict documentation command changed'
 grep -Fq '(../../docs/os/livepatches/process.md)' "$source_root/skills/manage-livepatch/SKILL.md" ||
   fail 'livepatch process route is missing'
