@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: cachix/install-nix-action@v31.11.5
+      - uses: cachix/install-nix-action@v32.1.1
 
       - name: Build documentation strictly
         run: nix develop .#vpsadminos --command mkdocs build --strict
