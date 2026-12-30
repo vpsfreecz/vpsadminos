@@ -65,6 +65,17 @@ let
       install -Dm755 dirty-init "$out/bin/dirty-init"
     '';
   };
+  retryWriteProgram = pkgs.pkgsStatic.stdenv.mkDerivation {
+    name = "nfs-retry-write";
+    src = ./nfs-cancellation;
+    dontConfigure = true;
+    buildPhase = ''
+      "$CC" -std=gnu11 -O2 -Wall -Wextra -Werror -o retry-write retry-write.c
+    '';
+    installPhase = ''
+      install -Dm755 retry-write "$out/bin/retry-write"
+    '';
+  };
   dirtyInit = pkgs.writeScript "nfs-dirty-init.sh" ''
     #!/bin/sh
     set -eu
@@ -112,6 +123,8 @@ in
   testScript = ''
     require 'json'
     require 'shellwords'
+
+    ${builtins.readFile ./nfs-cancellation/retry_policy.rb}
 
     nfs_cancellation_example_filter = ${builtins.toJSON exampleFilter}
     unless nfs_cancellation_example_filter.empty?
@@ -222,8 +235,8 @@ in
       expect(cancellation_abi).to eq('NFS_CANCELLATION_ABI_READY')
 
       machine.all_succeed(
-        "mkdir -p /srv/nfs-cancellation /srv/nfs-cancellation-auth-null",
-        "chmod 0777 /srv/nfs-cancellation /srv/nfs-cancellation-auth-null",
+        "mkdir -p /srv/nfs-cancellation /srv/nfs-cancellation-auth-null /srv/nfs-retry-host",
+        "chmod 0777 /srv/nfs-cancellation /srv/nfs-cancellation-auth-null /srv/nfs-retry-host",
         "osctl-exportfs server new --address 10.0.0.10 " \
           "--nfs-versions 3,4,4.0,4.1,4.2 server1",
         "osctl-exportfs export add --directory /srv/nfs-cancellation " \
@@ -232,6 +245,8 @@ in
           "--host 192.168.1.0/24 " \
           "--options fsid=1235,rw,no_root_squash," \
           "sec=sys:krb5 server1",
+        "osctl-exportfs export add --directory /srv/nfs-retry-host " \
+          "--host '*' --options fsid=1236,rw,no_root_squash server1",
         "osctl-exportfs server start server1",
       )
       machine.wait_until_succeeds("test -s /run/osctl/exportfs/servers/server1/pid")
@@ -314,7 +329,7 @@ in
       end
     end
 
-    def nfs_cycle_mount_record(table, version, path, context)
+    def nfs_cycle_mount_record(table, version, path, context, export: '/srv/nfs-cancellation')
       records = table.lines.map(&:split).select { |fields| fields[1] == path }
       unless records.length == 1 && records.first.length == 6
         fail "#{context}: expected one six-field mount record for #{path}, got #{records.inspect}"
@@ -322,7 +337,7 @@ in
 
       record = records.first
       expected_type = version == '3' ? 'nfs' : 'nfs4'
-      unless record[0] == '10.0.0.10:/srv/nfs-cancellation' && record[2] == expected_type
+      unless record[0] == "10.0.0.10:#{export}" && record[2] == expected_type
         fail "#{context}: unexpected NFS source/type in #{record.inspect}"
       end
 
@@ -364,8 +379,8 @@ in
         options = record[3].split(',')
       end
       # Do not request a retry mode: assert the selected kernel source policy.
-      expect(options).to include('soft')
-      expect(options).not_to include('hard', 'softerr')
+      expect(options).to include('hard')
+      expect(options).not_to include('soft', 'softerr')
       init_pid
     end
 
@@ -738,6 +753,10 @@ in
           machine.succeeds("echo 1 > #{transport_trace}/tracing_on")
           mount_nfs('nfs1', version)
           mount_nfs('nfs2', version)
+        end
+
+        it "honors retry modes and recovers hard I/O beyond observed soft failure" do
+          check_nfs_retry_recovery(version, '${retryWriteProgram}/bin/retry-write')
         end
 
         it "drains an admitted shutdown writer before final unmount" do

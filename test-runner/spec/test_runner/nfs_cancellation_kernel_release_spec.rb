@@ -778,8 +778,9 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     )
   end
 
-  it 'keeps the stable active 67-example surface and protocol order' do
+  it 'keeps the stable active 71-example surface and protocol order' do
     common = [
+      'honors retry modes and recovers hard I/O beyond observed soft failure',
       'drains an admitted shutdown writer before final unmount',
       'cancels shared mounts on forced stop without cancelling another container',
       'cancels a mount already blocked inside the kernel',
@@ -798,7 +799,7 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
       'survives 25 forced stop/restart cycles with terminal cancellation'
     ]
     version_three = common.dup.insert(
-      1,
+      2,
       'releases a server after post-publication RPC auth setup fails',
       'shuts down a legacy server before the first NLM lock',
       'stops after tree cancellation while the payload cannot finish freezing'
@@ -1419,12 +1420,12 @@ RSpec.describe 'NFS cancellation running kernel assertion' do # rubocop:disable 
     expect(body_called).to be(false)
   end
 
-  it 'keeps the stable forced-soft policy separate from cancellation coverage' do
+  it 'covers hard retry recovery without shortening destructive cancellation timing' do
     expect(common_source).to include('nfsRetryOptions = "timeo=300,retrans=2";')
-    expect(teardown_script).to include("expect(options).to include('soft')")
-    expect(teardown_script).to include("expect(options).not_to include('hard', 'softerr')")
+    expect(teardown_script).to include("expect(options).to include('hard')")
+    expect(teardown_script).to include("expect(options).not_to include('soft', 'softerr')")
     expect(teardown_script).to include("vers=\#{version},proto=tcp,timeo=300,retrans=2")
-    expect(teardown_script).not_to include('retries an outage beyond soft timeout')
+    expect(teardown_script).to include('honors retry modes and recovers hard I/O beyond observed soft failure')
     expect(teardown_script).to include('cancels shared mounts on forced stop')
   end
 
