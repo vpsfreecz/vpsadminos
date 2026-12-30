@@ -17,7 +17,7 @@ module OsCtl::Cli
       @epoch = SecureRandom.uuid
       @snapshots = {}
       @collectors = { netif: enable_netif, zfs: enable_zfs, iostat: enable_zfs && enable_iostat }.freeze
-      @monitor = Top::Monitor.new(self)
+      @monitor = new_monitor
       @iostat = iostat_enabled? ? OsCtl::Lib::Zfs::IOStat.new : nil
       @host = Top::Host.new(iostat, enable_netif:, enable_zfs:)
       @mode = :realtime
@@ -171,6 +171,10 @@ module OsCtl::Cli
     end
 
     protected
+
+    def new_monitor
+      Top::Monitor.new(self)
+    end
 
     attr_reader :client, :nproc, :host, :subsystems, :monitor, :index, :iostat
 

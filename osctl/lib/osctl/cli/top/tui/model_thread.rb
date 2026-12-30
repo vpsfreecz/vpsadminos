@@ -27,8 +27,12 @@ module OsCtl::Cli::Top
     end
 
     def stop
+      return if @stopped
+
+      @stopped = true
+      @model.stop
       @queue << [:stop]
-      @thread.join
+      @thread&.join
     end
 
     def get_data
@@ -62,23 +66,40 @@ module OsCtl::Cli::Top
       @model.current_run?(row, **)
     end
 
+    def connection_status
+      @model.connection_status
+    end
+
     protected
 
     def work
       measure
+      next_sample = monotonic + @rate
 
       loop do
-        cmd, *args = @queue.pop(timeout: @rate)
+        cmd, *args = @queue.pop(timeout: (next_sample - monotonic).clamp(0, 1))
         return if cmd == :stop
 
-        kwargs = {}
-
         if cmd == :mode
-          kwargs[:mode] = args[0]
+          measure(mode: args[0])
+        elsif monotonic >= next_sample
+          measure
+          next_sample = monotonic + @rate
+        else
+          # A recovery handoff changes the projection, not the sampling clock.
+          @mutex.synchronize do
+            data = @model.data
+            if data != @data
+              @data = data
+              @generation += 1
+            end
+          end
         end
-
-        measure(**kwargs)
       end
+    end
+
+    def monotonic
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     def measure(mode: nil)

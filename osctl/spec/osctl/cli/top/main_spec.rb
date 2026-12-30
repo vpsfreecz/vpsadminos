@@ -8,10 +8,10 @@ RSpec.describe OsCtl::Cli::Top::Main do
   end
 
   it 'uses the tui when json is disabled and forwards process mode' do
-    model = instance_double(OsCtl::Cli::Top::PartialModel, setup: nil)
+    model = instance_double(OsCtl::Cli::Top::InteractiveModel, setup: nil, stop: nil)
     tui = instance_double(OsCtl::Cli::Top::Tui, start: nil)
-    allow(OsCtl::Cli::Top::PartialModel).to receive(:new).with(json: false, enable_netif: true,
-                                                               enable_zfs: true, enable_iostat: true).and_return(model)
+    allow(OsCtl::Cli::Top::InteractiveModel).to receive(:new).with(enable_netif: true,
+                                                                   enable_zfs: true, enable_iostat: true).and_return(model)
     allow(OsCtl::Cli::Top::Tui).to receive(:new).with(model, 2, enable_procs: false).and_return(tui)
 
     cmd(opts: { iostat: true, rate: 2, processes: false }).start

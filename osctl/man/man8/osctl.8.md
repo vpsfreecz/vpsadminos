@@ -1974,9 +1974,17 @@ transfer and start again.
   not send a final JSON record for the error.
   Readers that need to continue must relaunch the command after EOF and start
   with the new stream's epoch and baseline. Ordinary partial samples still
-  appear in the stream. The interactive view stays open and asks you to
-  relaunch `osctl ct top` when it can no longer verify the running container
-  list.
+  appear in the stream.
+
+  The interactive view reconnects automatically and retains the last known
+  containers while osctld is unavailable or their pools are not active yet.
+  Local readings continue only for a verified running instance, with a fresh
+  CPU baseline. Unavailable readings show `-`. Retained containers are marked
+  with `?` and cannot be entered until rediscovered. The connection status
+  is updated even while the display is paused or uses a slow refresh rate.
+  Node load averages remain visible and keep updating unless the display is paused.
+  If daemon or pool readiness is unknown, verify pool imports and relaunch
+  `osctl ct top`.
 
     `-r`, `--rate` *n*
       Refresh rate in seconds, defaults to 1 second.

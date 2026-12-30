@@ -1,4 +1,5 @@
 require 'osctl/cli/command'
+require 'osctl/cli/top/interactive_model'
 
 module OsCtl::Cli
   class Top::Main < Command
@@ -10,7 +11,7 @@ module OsCtl::Cli
         enable_zfs: opts.fetch(:zfs, true),
         enable_iostat: opts.fetch(:iostat, true)
       }
-      model = Top::PartialModel.new(json: json == true, **collectors)
+      model = json ? Top::PartialModel.new(json: true, **collectors) : Top::InteractiveModel.new(**collectors)
       model.setup
 
       kwargs = {}
@@ -28,7 +29,7 @@ module OsCtl::Cli
     rescue Top::PartialModel::MonitorLost => e
       raise GLI::CustomExit.new(e.message, 1)
     ensure
-      model&.stop if json
+      model&.stop
     end
 
     protected

@@ -57,6 +57,14 @@ module OsCtl::Cli::Top
       @last_mode = model_thread.mode
     end
 
+    def stop
+      return if @stopped
+
+      @stopped = true
+      model_thread.stop
+      procs_thread.stop if enable_procs
+    end
+
     def open
       empty_data = { containers: [] }
       data = { containers: [] }
@@ -111,7 +119,7 @@ module OsCtl::Cli::Top
         end
 
         render(now, procs_stats, data)
-        Curses.timeout = rate * 1000
+        Curses.timeout = [rate, 1].min * 1000
         input = Curses.getch
 
         if search_in_focus?
@@ -134,8 +142,6 @@ module OsCtl::Cli::Top
 
         case input
         when 'q'
-          procs_thread.stop if enable_procs
-          model_thread.stop
           return
 
         when Curses::Key::LEFT, '<'
@@ -227,13 +233,13 @@ module OsCtl::Cli::Top
         name: 'ctid',
         header_fmts: ['%-14s'] * 3,
         header_labels: [
-          ['Container'],
+          ['Container ID'],
           [''],
-          ['ID']
+          ['? unconfirmed']
         ],
         row_fmt: ['%-14s'],
         row_values: proc do |ct|
-          [format_ctid(ct[:id])]
+          [format_ctid(ct[:id], unconfirmed: ct[:unconfirmed])]
         end
       )
 
@@ -436,23 +442,26 @@ module OsCtl::Cli::Top
       setup_modules
 
       Curses.setpos(0, 0)
-      Curses.addstr("#{File.basename($0)} ct top - #{t.strftime('%H:%M:%S')}")
-      Curses.addstr(format(' [%.1fs]', last_measurement - t)) if last_measurement
+      Curses.clrtoeol
+      title = "#{File.basename($0)} ct top - #{t.strftime('%H:%M:%S')}"
+      title += format(' [%.1fs]', last_measurement - t) if last_measurement
 
       lavg = data[:loadavg] ? format_loadavgs(data[:loadavg]) : '?'
 
-      if compact?
-        Curses.addstr(" #{model_thread.mode}, loadavg #{lavg}")
-      else
-        Curses.addstr(" #{model_thread.mode} mode, load average #{lavg}")
-      end
+      title += if compact?
+                 " #{model_thread.mode}, loadavg #{lavg}"
+               else
+                 " #{model_thread.mode} mode, load average #{lavg}"
+               end
+      Curses.addstr(title)
 
-      if data[:invalid_reason] == 'monitor_unavailable'
-        Curses.setpos(1, 0)
-        Curses.addstr('Event monitoring lost. Relaunch ct top.')
-        i = status_bar(2, t, procs_stats, data)
-      else
-        i = status_bar(1, t, procs_stats, data)
+      i = status_bar(1, t, procs_stats, data)
+      Curses.setpos(i, 0)
+      Curses.clrtoeol
+      notice, column = connection_notice(title.length)
+      if notice
+        Curses.setpos(column ? 0 : i, column || 0)
+        Curses.addstr(notice)
       end
 
       Curses.attron(Curses.color_pair(1))
@@ -494,6 +503,32 @@ module OsCtl::Cli::Top
       stats(data, [@view_offset, shown_ct_count, ct_count]) if Curses.lines >= MIN_STATS_LINES
 
       Curses.refresh
+    end
+
+    # Never make room for a notice by shortening the three node load averages.
+    def connection_notice(title_length)
+      status = model_thread.connection_status
+      text = if status[:state] == 'live'
+               if status[:pending] > 0
+                 "#{status[:pending]} pool#{status[:pending] == 1 ? '' : 's'} pending"
+               elsif status[:unconfirmed] > 0
+                 "#{status[:unconfirmed]} CT unconfirmed"
+               end
+             elsif status[:retry_at]
+               seconds = [0, (status[:retry_at] - Process.clock_gettime(Process::CLOCK_MONOTONIC)).ceil].max
+               message = status[:state] == 'retry' ? "retry #{seconds}s" : "#{status[:state]}; retry #{seconds}s"
+               message += '; verify imports, relaunch' if ['readiness unknown', 'pool readiness unknown'].include?(status[:state])
+               message
+             else
+               status[:state]
+             end
+      return [nil, nil] unless text
+
+      ["osctld: #{text}", text].each do |candidate|
+        column = Curses.cols - candidate.length - 1
+        return [candidate, column] if column > title_length
+      end
+      ["osctld: #{text}"[0, Curses.cols - 1], nil]
     end
 
     def view_window(ct_count, row_count, page)
@@ -1113,12 +1148,11 @@ module OsCtl::Cli::Top
       model_thread.mode == :realtime
     end
 
-    def format_ctid(ctid)
-      if ctid.length > 12
-        "#{ctid[0..11]}.."
-      else
-        ctid
-      end
+    def format_ctid(ctid, unconfirmed: false)
+      # Keep the marker inside the existing fourteen-cell ID column.
+      limit = unconfirmed ? 11 : 12
+      label = ctid.length > limit ? "#{ctid[0, limit]}.." : ctid
+      unconfirmed ? "?#{label}" : label
     end
 
     def format_loadavgs(lavgs)

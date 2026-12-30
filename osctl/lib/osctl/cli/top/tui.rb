@@ -23,7 +23,8 @@ module OsCtl::Cli
       Curses.init_pair(HIGHLIGHTED, Curses::COLOR_YELLOW, Curses::COLOR_BLACK)
       Curses.init_pair(SELECTED_HIGHLIGHTED, Curses::COLOR_RED, Curses::COLOR_WHITE)
 
-      screen = Top::Tui::Main.new(model, rate, enable_procs: @enable_procs)
+      main = Top::Tui::Main.new(model, rate, enable_procs: @enable_procs)
+      screen = main
 
       loop do
         screen = screen.open
@@ -34,7 +35,11 @@ module OsCtl::Cli
     rescue Interrupt
       # stop
     ensure
-      Curses.close_screen
+      begin
+        main&.stop
+      ensure
+        Curses.close_screen
+      end
     end
   end
 end
