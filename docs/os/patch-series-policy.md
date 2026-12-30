@@ -10,9 +10,9 @@ chronological record of every repair made while developing those changes.
 ## Sources of truth
 
 Select work from operator instructions, canonical local Markdown, and live
-local Git, source, process, and test state. The single root agent owns review,
-execution, integration, and closure. There is no separate reviewer,
-orchestration identity, or issue/PR control plane. Retired Forgejo and Nexus
+local Git, source, process, and test state. The lead remains accountable for
+review, execution, integration, and closure. Follow the active team's ownership
+and independent-review requirements. Retired Forgejo and Nexus
 records are historical input only and cannot select work or add acceptance
 gates.
 
