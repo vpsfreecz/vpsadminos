@@ -1183,24 +1183,8 @@ module OsCtl::Cli::Top
     end
 
     def fill_row
+      Curses.clrtoeol
       yield
-      x, y = cursor
-      Curses.addstr(' ' * (Curses.cols - y))
-    end
-
-    def cursor
-      res = ''
-
-      $stdin.raw do |stdin|
-        $stdout << "\e[6n"
-        $stdout.flush
-        while (c = stdin.getc) != 'R'
-          res << c if c
-        end
-      end
-
-      m = res.match(/(?<row>\d+);(?<column>\d+)/)
-      [m[:column].to_i, m[:row].to_i]
     end
 
     # Screen without header and footer
