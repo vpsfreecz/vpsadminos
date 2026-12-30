@@ -118,11 +118,17 @@ file        /tank/log/ct/myct01.log                                             
 
 ## NFS during container shutdown
 
-With a kernel that provides host-controlled NFS cancellation, NFS mounts made
-inside containers retain their normal retry policy: the default is a hard mount.
-An unreachable or slow server does not by itself cause *osctld* to cancel I/O.
-Applications should synchronize their data and unmount NFS as part of an orderly
-shutdown.
+The vpsAdminOS 6.12.124 kernel preserves normal NFS retry policy inside
+containers. Omitted retry mode and explicit `hard` use hard mounts; explicit
+`soft` and `softerr` keep their requested modes. The retained vpsAdminOS 6.12.123
+kernel forces container mounts to `soft` unless `softerr` is requested, even
+when the mount asks for `hard`. Cancellation support alone does not determine
+retry policy.
+
+Hard mounts require cancellation-aware *osctld* and the kernel's cancellation
+controls for the shutdown behavior described below. An unreachable or slow
+server does not by itself cause *osctld* to cancel I/O. Applications should
+synchronize their data and unmount NFS as part of an orderly shutdown.
 
 When you run `osctl ct stop --kill` or a normal stop times out, *osctld*
 asks the kernel to freeze the container processes and cancel NFS requests.
@@ -154,9 +160,9 @@ state and the *osctld* log. A container that kept running may return I/O errors
 even on new NFS mounts. Restart it through *osctl* to obtain fresh namespaces.
 Do not try to revive the old namespace handles.
 
-On older kernels, *osctld* uses the available per-namespace or
-per-filesystem control, while the older kernel's forced-soft policy remains in
-effect. This mechanism does not implement cancellation of CIFS/SMB requests.
+On older kernels, *osctld* uses the available per-namespace or per-filesystem
+control without changing that kernel's retry policy. This mechanism does not
+implement cancellation of CIFS/SMB requests.
 
 ## Attaching containers
 Administrators can use `osctl ct attach` to enter containers and get root shell,
