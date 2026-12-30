@@ -393,11 +393,23 @@ whether the command succeeded.
 ## Stable-kernel NFS cancellation CI
 
 The `osctl/nfs-cancellation` test is part of the ordinary `ci` selector. It
-reads `stableKernelVersion` and the matching kernel record from
-`os/packages/linux/available-kernels.nix`, then boots that kernel through the
-normal vpsAdminOS stable-kernel package path. It has no separate kernel
-revision, archive hash, ZFS pin or version-specific test registration. Updating
-the stable kernel moves this regression to the new stable kernel automatically.
+resolves `stableKernelVersion` through
+`os/packages/linux/available-kernels.nix`, takes the source revision from that
+version's catalog entry, and boots build revision 1 through the normal
+vpsAdminOS stable-kernel package path. It has no separate kernel revision,
+archive hash, ZFS pin or version-specific test registration. Updating the stable
+kernel moves this regression to the new stable kernel automatically.
+
+The retry-policy oracle requires the normal hard-default policy provided by
+vpsAdminOS 6.12.124, not the forced-soft policy retained in 6.12.123. For NFSv3
+and NFSv4.0, 4.1 and 4.2, it checks negotiated host and container mount options
+on separate superblocks. During a selective outage, explicit `soft` must fail
+with EIO and `softerr` with ETIMEDOUT while default and explicit `hard` writes
+remain pending beyond those observed failures. After connectivity returns, the
+same hard writers must complete and flush; a server-side comparison verifies
+their data. The helper details and cleanup rules are documented in
+`tests/suite/osctl/nfs-cancellation/README.md`. These checks do not promise
+durability for writes interrupted by terminal cancellation.
 
 Before running examples, the guest verifies the actual kernel release and source
 revision. The suite covers NFSv3 and NFSv4 cancellation, per-server callback
@@ -421,8 +433,9 @@ the case where waiting for a full freeze could leave the original container
 running with NFS permanently disabled.
 
 The separate `osctl/nfs-cancellation-legacy` CI test boots the retained
-6.12.113 kernel with cgroup v1. This kernel exposes only per-filesystem
-NFS cancellation. The test holds the original NFSv3 mount open across
+6.12.113 kernel with cgroup v1, its native forced-soft policy and livepatch
+loading disabled. This kernel exposes only per-filesystem NFS cancellation.
+The test holds the original NFSv3 mount open across
 `osctl ct stop --kill` so it can check that the filesystem's `shutdown` flag
 changed from zero to one. It then starts the container, mounts the export
 again and verifies a write on the server.
