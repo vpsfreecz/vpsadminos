@@ -9,14 +9,7 @@ import ../../../../../make-test.nix (
     };
     kernelBuildRevision = 1;
     kernel = availableKernels.kernels.${kernelVersion}.builds.${toString kernelBuildRevision};
-    releasesThrough7 = map (ordinal: "${kernelVersion}.${toString ordinal}") (lib.range 1 7);
-    releasesBySet = {
-      "6.12.113.7" = releasesThrough7;
-      "6.12.113.8" = releasesThrough7 ++ [ "6.12.113.8" ];
-      "6.12.113.15" = map (ordinal: "${kernelVersion}.${toString ordinal}") (lib.range 1 15);
-    };
-    requestedSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
-    expectedReleases = releasesBySet.${requestedSetId} or null;
+    expectedAdmission = import ../../../ordinary-livepatch.nix { inherit lib; };
 
     probes = import ../../../../../suite/kernel/vpsadminos/sched-getaffinity-probes.nix {
       inherit pkgs;
@@ -51,6 +44,13 @@ import ../../../../../make-test.nix (
     testScript = ''
       require 'json'
 
+      ${builtins.readFile ../../../ordinary_livepatch.rb}
+
+      expected_admission = JSON.parse(<<~'LIVEPATCH_ADMISSION')
+        ${builtins.toJSON expectedAdmission}
+      LIVEPATCH_ADMISSION
+      admission_proof = OrdinaryLivepatch113.new(expected_admission)
+
       configure_examples do |config|
         config.default_order = :defined
       end
@@ -70,32 +70,7 @@ import ../../../../../make-test.nix (
         expect(machine.succeeds('cat /sys/devices/system/cpu/present')[1].strip).to eq('0-7')
         expect(machine.succeeds('cat /sys/devices/system/cpu/online')[1].strip).to eq('0-7')
 
-        admission_path = '/etc/livepatch-regression/admission.json'
-        admission_status, = machine.execute("test -e #{admission_path}")
-        @patched = admission_status == 0
-        if @patched
-          admission = JSON.parse(machine.succeeds("cat #{admission_path}")[1])
-          expected_releases = ${
-            if expectedReleases == null then "nil" else builtins.toJSON expectedReleases
-          }
-          raise 'captured regression has no supported requested release' unless expected_releases
-          expected_tip = expected_releases.last
-          expect(admission.fetch('schemaVersion')).to eq(1)
-          expect(admission.fetch('kernelVersion')).to eq('${kernelVersion}')
-          expect(admission.fetch('setId')).to eq(expected_tip)
-          expect(admission.fetch('tipRelease')).to eq(expected_tip)
-          expect(admission.fetch('plan').fetch('id')).to eq(expected_tip)
-          expect(admission.fetch('plan').fetch('members').map { |m| m.fetch('release') }).to eq(expected_releases)
-          expect(admission.fetch('captured').fetch('id')).to eq(expected_tip)
-          expect(admission.fetch('captured').fetch('members').map { |m| m.fetch('release') }).to eq(expected_releases)
-          # The existing gate verifies exact captured module bytes and the full
-          # enabled, converged, additive inventory before test-shell readiness.
-          machine.succeeds('test -f /run/livepatch-regression/verified')
-          expect(machine.succeeds('uname -r')[1].strip).to eq(expected_tip)
-        else
-          expect(machine.succeeds('uname -r')[1].strip).to eq('${kernelVersion}')
-          machine.succeeds('test -z "$(find /sys/kernel/livepatch -mindepth 1 -maxdepth 1 -type d -print)"')
-        end
+        admission_proof.verify!(machine)
 
         machine.mkdir_p('/scripts')
         %w[amd64 386].each do |arch|
@@ -127,6 +102,7 @@ import ../../../../../make-test.nix (
         { 'amd64' => 64, '386' => 32 }.each do |arch, word_bits|
           it "observes the exact short-buffer contract for #{arch}" do
             probe = lambda do |size|
+              admission_proof.verify!(machine)
               # A missing binary, an unsupported ABI or a broken container is
               # a setup failure: only a completed probe can report EINVAL.
               data = JSON.parse(machine.succeeds(
@@ -143,13 +119,13 @@ import ../../../../../make-test.nix (
             expect(wide.fetch('cpus')).to eq([0, 1, 2, 3])
 
             short = probe.call(8)
-            if @patched
+            if admission_proof.affinity_fixed?
               expect(short.fetch('return_value')).to eq(8)
               expect(short.fetch('errno')).to eq(0)
               expect(short.fetch('cpus')).to eq([0, 1, 2, 3])
             else
-              # This exact native defect is a green observation, not an xfail
-              # that could absorb unrelated setup or syscall failures.
+              # Native and admitted .6 retain this exact defect observation;
+              # admission still distinguishes those boots. Never an xfail.
               expect(short.fetch('return_value')).to eq(-1)
               expect(short.fetch('errno')).to eq(22)
               expect(short.fetch('cpus')).to eq([])
