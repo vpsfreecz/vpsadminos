@@ -318,6 +318,9 @@ let
     id = foreignMember.release;
     tipRelease = foreignMember.release;
     kernelVersion = foreignMember.kernelVersion;
+    targetRequirements = qualificationActualNfsSet.targetRequirements // {
+      inherit (foreignMember) kernelVersion;
+    };
     members = [ foreignMember ];
     oracleIds = [ ];
     oracles = [ ];

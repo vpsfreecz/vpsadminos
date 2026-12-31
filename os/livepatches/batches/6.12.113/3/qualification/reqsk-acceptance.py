@@ -289,6 +289,7 @@ Path(sys.argv[1]).write_text(str(operation))
     foreign_set = copy.deepcopy(selected)
     foreign_set.update(id="6.12.48.1", kernelVersion="6.12.48", tipRelease="6.12.48.1",
                        oracleIds=[], oracles=[])
+    foreign_set["targetRequirements"]["kernelVersion"] = foreign_set["kernelVersion"]
     foreign_member = copy.deepcopy(selected["members"][0])
     foreign_member.update(kernelVersion="6.12.48", release="6.12.48.1", releaseOrdinal=1,
                           predecessorRelease=None)

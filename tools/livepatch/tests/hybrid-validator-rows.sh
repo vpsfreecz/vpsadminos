@@ -43,6 +43,7 @@ jq '
   | ($source.sets[0]
       | .id = "6.12.48.1"
       | .kernelVersion = "6.12.48"
+      | .targetRequirements.kernelVersion = .kernelVersion
       | .tipRelease = "6.12.48.1"
       | .members = [(.members[0]
           | .kernelVersion = "6.12.48"
