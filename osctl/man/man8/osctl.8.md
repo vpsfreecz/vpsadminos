@@ -1987,8 +1987,11 @@ transfer and start again.
   rediscovered. Retained state counts (`Containers:~`) and host-minus-container
   readings (`~`) are approximate; an unverifiable retained running instance
   counts as unknown, not stopped. Independent node totals remain available.
-  The last-line footer shows connection status, even while the display is
-  paused or uses a slow refresh rate. Retained markers clear on rediscovery.
+  The last-line footer shows disconnection, the delay before reconnecting, and
+  when a connected daemon is still refreshing its container inventory. It also
+  shows pending pools or unconfirmed containers, even while the display is paused
+  or uses a slow refresh rate. The normal footer returns once the container
+  inventory is confirmed. Retained markers clear on rediscovery.
   Node load averages remain visible and keep updating unless the display is
   paused.
   If daemon or pool readiness is unknown, verify pool imports and relaunch
