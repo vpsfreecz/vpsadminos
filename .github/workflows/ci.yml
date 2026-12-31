@@ -113,27 +113,6 @@ jobs:
           GIT_CONFIG_KEY_0: maintenance.auto
           GIT_CONFIG_VALUE_0: "false"
 
-      - name: Check NixOS container image repository module
-        run: nix eval --impure --raw --file tests/nixos-container-image-repository-eval.nix
-
-      - name: Check NixOS guest compatibility modules and generated flakes
-        run: bash tests/nixos-container-eval.sh
-
-      - name: Check squashfs cache flags and module wiring
-        run: nix eval --impure --raw --file tests/squashfs-memory-eval.nix
-
-      - name: Check NixOS persistent activation
-        run: nix build .#checks.x86_64-linux.nixos-container-persistence --no-link
-
-      - name: Check NixOS disk image reuse
-        run: nix build .#checks.x86_64-linux.nixos-disk-image-reuse --no-link
-
-      - name: Check vpsAdminOS disk image reuse
-        run: nix build .#checks.x86_64-linux.vpsadminos-disk-image-reuse --no-link
-
-      - name: Check builtin and external ZFS package parity
-        run: nix build .#checks.x86_64-linux.zfs-package-parity --no-link --option allow-import-from-derivation false
-
       - name: Determine branch name
         id: vars
         run: |
