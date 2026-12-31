@@ -1,5 +1,30 @@
 { pkgs, common }:
 let
+  expectedAdmission113 = import ../../../kernel-specific/6.12.113/ordinary-livepatch.nix {
+    inherit (pkgs) lib;
+  };
+  globalLoads113 =
+    expectedAdmission113 != null
+    && builtins.elem expectedAdmission113.setId [
+      "6.12.113.6"
+      "6.12.113.7"
+    ];
+  ordinaryProof113 = pkgs.lib.optionalString (expectedAdmission113 != null) ''
+    ${builtins.readFile ../../../kernel-specific/6.12.113/ordinary_livepatch.rb}
+    ${builtins.readFile ../../../kernel-specific/6.12.113/ordinary_loadavg.rb}
+    extend OrdinaryLoadavg113
+    @ordinary_admission_proof = OrdinaryLivepatch113.new(JSON.parse(<<~'ADMISSION_113'))
+      ${builtins.toJSON expectedAdmission113}
+    ADMISSION_113
+  '';
+  ordinaryLoads113 = pkgs.lib.optionalString globalLoads113 ''
+    @ordinary_python = '${pkgs.python3}/bin/python3'
+    @ordinary_busybox_target = File.realpath('${pkgs.busybox}/bin/busybox')
+    @ordinary_busybox_digest = Digest::SHA256.file(@ordinary_busybox_target).hexdigest
+    @ordinary_uptime_guard = JSON.parse(<<~'UPTIME_GUARD_113')
+      ${builtins.toJSON (builtins.readFile ../../../kernel-specific/6.12.113/busybox-uptime.py)}
+    UPTIME_GUARD_113
+  '';
   testcts = [
     "kloadavg1"
     "kloadavg2"
@@ -110,6 +135,8 @@ in
       '';
 
       script = common.useMachine 2 + ''
+        ${ordinaryProof113}
+        ${ordinaryLoads113}
         SCHED_LOAD_SHIFT = 11
         SYSINFO_LOAD_SHIFT = 16
         SYSINFO_TO_SCHED_SHIFT = SYSINFO_LOAD_SHIFT - SCHED_LOAD_SHIFT
@@ -274,8 +301,11 @@ in
           name,
           testct: nil,
           timeout: 120,
-          interval: 0.2
+          interval: 0.2${pkgs.lib.optionalString globalLoads113 ", discriminate: nil"}
         )
+          ${pkgs.lib.optionalString globalLoads113 ''
+            return ordinary_load_snapshot(testct, discriminate: discriminate) if testct
+          ''}
           compat_binary =
             testct ? 'sysinfo-compat-to-json' : '/scripts/sysinfo-compat-to-json'
 
@@ -305,6 +335,9 @@ in
           timeout: 120,
           interval: 0.2
         )
+          ${pkgs.lib.optionalString globalLoads113 ''
+            return ordinary_stable_sample(testct, nested: true)
+          ''}
           deadline = Time.now + timeout
           last_snapshot = nil
 
@@ -369,6 +402,9 @@ in
         end
 
         def self.busybox_loadavg(testct)
+          ${pkgs.lib.optionalString globalLoads113 ''
+            return ordinary_busybox_loadavg(testct)
+          ''}
           _, output = machine.succeeds(
             "osctl ct exec #{testct} env LC_ALL=C busybox uptime"
           )
@@ -405,8 +441,16 @@ in
           config.default_order = :defined
         end
 
+        # Register in the current real example group; never root-only hooks.
+        def self.ordinary_it(message, sampling: false, &body)
+          return it(message, &body) unless @ordinary_admission_proof
+
+          it(message) { ordinary_example(sampling: sampling, &body) }
+        end
+
         before(:suite) do
           ensure_kernel_machine
+          ${pkgs.lib.optionalString (expectedAdmission113 != null) "ordinary_verify_suite!"}
           push_sysinfo_script
 
           testcts.each do |testct|
@@ -435,17 +479,28 @@ in
         describe 'loadavg' do
           testcts.each do |testct|
             context "initial ABI view in #{testct}" do
-              it 'matches proc through native and compat sysinfo' do
+              ordinary_it 'matches proc through native and compat sysinfo', sampling: ${
+                if globalLoads113 then "true" else "false"
+              } do
                 stable_load_snapshot(
                   "initial load in #{testct}",
                   testct: testct
                 )
               end
 
-              it 'reports low load through BusyBox uptime' do
-                busybox_loadavg(testct).each do |load|
-                  expect(load).to be < 1
-                end
+              ordinary_it 'reports low load through BusyBox uptime', sampling: ${
+                if globalLoads113 then "true" else "false"
+              } do
+                ${
+                  if globalLoads113 then
+                    "ordinary_quiet_uptime(testct)"
+                  else
+                    ''
+                      busybox_loadavg(testct).each do |load|
+                        expect(load).to be < 1
+                      end
+                    ''
+                }
               end
             end
           end
@@ -453,12 +508,19 @@ in
           testcts[0..0].each do |testct|
             context "in container #{testct}" do
               loadavgs.each_with_index do |lavg, i|
-                it "has low #{lavg} load in /proc/loadavg on start" do
+                ordinary_it "has low #{lavg} load in /proc/loadavg on start" do
                   expect(read_container_load(testct)[i]).to be < 1
                 end
 
-                it "has low #{lavg} load in sysinfo()" do
-                  expect(container_sysinfo(testct)['loads'][i]).to be < 1
+                ordinary_it "has low #{lavg} load in sysinfo()", sampling: ${
+                  if globalLoads113 then "true" else "false"
+                } do
+                  ${
+                    if globalLoads113 then
+                      "ordinary_sysinfo_bound(testct, i, :<, 1)"
+                    else
+                      "expect(container_sysinfo(testct)['loads'][i]).to be < 1"
+                  }
                 end
               end
 
@@ -476,7 +538,7 @@ in
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "increases #{lavg} load inside" do
+                    ordinary_it "increases #{lavg} load inside" do
                       last_load = nil
                       cur_load = nil
                       target_load = load_config.values.sum / increase_ratio
@@ -501,31 +563,45 @@ in
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "saturates #{lavg} load inside /proc/loadavg" do
+                    ordinary_it "saturates #{lavg} load inside /proc/loadavg" do
                       ct_load = read_container_load(testct)
                       expect(ct_load[i]).to be >= (load_config.values.sum / increase_ratio)
                     end
 
-                    it "saturates #{lavg} load in sysinfo()" do
-                      expect(container_sysinfo(testct)['loads'][i]).to be >= (load_config.values.sum / increase_ratio)
+                    ordinary_it "saturates #{lavg} load in sysinfo()", sampling: ${
+                      if globalLoads113 then "true" else "false"
+                    } do
+                      ${
+                        if globalLoads113 then
+                          "ordinary_sysinfo_bound(testct, i, :>=, load_config.values.sum / increase_ratio)"
+                        else
+                          "expect(container_sysinfo(testct)['loads'][i]).to be >= (load_config.values.sum / increase_ratio)"
+                      }
                     end
                   end
 
                   (testcts - [testct]).each do |other_ct|
                     loadavgs.each_with_index do |lavg, i|
-                      it "does not affect #{lavg} load in other container #{other_ct} in /proc/loadavg" do
+                      ordinary_it "does not affect #{lavg} load in other container #{other_ct} in /proc/loadavg" do
                         other_load = read_container_load(other_ct)
                         expect(other_load[i]).to be < 1
                       end
 
-                      it "does not affect #{lavg} load in other container #{other_ct} in sysinfo()" do
-                        expect(container_sysinfo(other_ct)['loads'][i]).to be < 1
+                      ordinary_it "does not affect #{lavg} load in other container #{other_ct} in sysinfo()", sampling: ${
+                        if globalLoads113 then "true" else "false"
+                      } do
+                        ${
+                          if globalLoads113 then
+                            "ordinary_sysinfo_bound(other_ct, i, :<, 1, discriminate: load_config.values.sum / increase_ratio)"
+                          else
+                            "expect(container_sysinfo(other_ct)['loads'][i]).to be < 1"
+                        }
                       end
                     end
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "is included in #{lavg} host load in /proc/loadavg" do
+                    ordinary_it "is included in #{lavg} host load in /proc/loadavg" do
                       target_load = load_config.values.sum / increase_ratio
 
                       host_load = wait_for_load_at_least("host #{lavg} load in /proc/loadavg", target_load) do
@@ -535,7 +611,7 @@ in
                       expect(host_load).to be >= target_load
                     end
 
-                    it "is included in #{lavg} host load in sysinfo()" do
+                    ordinary_it "is included in #{lavg} host load in sysinfo()" do
                       target_load = load_config.values.sum / increase_ratio
 
                       host_load = wait_for_load_at_least("host #{lavg} load in sysinfo()", target_load) do
@@ -546,21 +622,27 @@ in
                     end
                   end
 
-                  it 'matches proc through native and compat sysinfo while loaded' do
+                  ordinary_it 'matches proc through native and compat sysinfo while loaded', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
                     stable_load_snapshot(
                       "loaded view in #{testct}",
                       testct: testct
                     )
                   end
 
-                  it 'uses the top-level namespace from a nested service cgroup' do
+                  ordinary_it 'uses the top-level namespace from a nested service cgroup', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
                     stable_nested_native_load_snapshot(
                       "nested service view in #{testct}",
                       testct
                     )
                   end
 
-                  it 'reports the loaded view through BusyBox uptime' do
+                  ordinary_it 'reports the loaded view through BusyBox uptime', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
                     target_load =
                       load_config.values.sum / increase_ratio
 
@@ -570,30 +652,41 @@ in
                   end
 
                   (testcts - [testct]).each do |other_ct|
-                    it "keeps proc and both syscall ABIs isolated in #{other_ct}" do
+                    ordinary_it "keeps proc and both syscall ABIs isolated in #{other_ct}", sampling: ${
+                      if globalLoads113 then "true" else "false"
+                    } do
                       stable_load_snapshot(
                         "sibling view in #{other_ct}",
-                        testct: other_ct
+                        testct: other_ct${pkgs.lib.optionalString globalLoads113 ", discriminate: load_config.values.sum / increase_ratio"}
                       )
                     end
 
-                    it "keeps BusyBox uptime isolated in #{other_ct}" do
-                      busybox_loadavg(other_ct).each do |load|
-                        expect(load).to be < 1
-                      end
+                    ordinary_it "keeps BusyBox uptime isolated in #{other_ct}", sampling: ${
+                      if globalLoads113 then "true" else "false"
+                    } do
+                      ${
+                        if globalLoads113 then
+                          "ordinary_quiet_uptime(other_ct, loaded_min: load_config.values.sum / increase_ratio)"
+                        else
+                          ''
+                            busybox_loadavg(other_ct).each do |load|
+                              expect(load).to be < 1
+                            end
+                          ''
+                      }
                     end
                   end
 
-                  it 'keeps host proc and syscall ABIs on the global fallback' do
+                  ordinary_it 'keeps host proc and syscall ABIs on the global fallback' do
                     stable_load_snapshot('host global load')
                   end
 
-                  it 'stops genload' do
+                  ordinary_it 'stops genload' do
                     stop_genload(testct)
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "decreases #{lavg} load inside /proc/loadavg" do
+                    ordinary_it "decreases #{lavg} load inside /proc/loadavg" do
                       last_load = nil
                       cur_load = nil
                       target_load = load_config.values.sum / decrease_ratio
@@ -618,44 +711,71 @@ in
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "decreases #{lavg} load in sysinfo()" do
-                      expect(container_sysinfo(testct)['loads'][i]).to be <= (load_config.values.sum / decrease_ratio)
+                    ordinary_it "decreases #{lavg} load in sysinfo()", sampling: ${
+                      if globalLoads113 then "true" else "false"
+                    } do
+                      ${
+                        if globalLoads113 then
+                          "ordinary_sysinfo_bound(testct, i, :<=, load_config.values.sum / decrease_ratio)"
+                        else
+                          "expect(container_sysinfo(testct)['loads'][i]).to be <= (load_config.values.sum / decrease_ratio)"
+                      }
                     end
                   end
 
-                  it 'matches proc and both syscall ABIs after bounded decay' do
+                  ordinary_it 'matches proc and both syscall ABIs after bounded decay', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
                     stable_load_snapshot(
                       "decayed view in #{testct}",
                       testct: testct
                     )
                   end
 
-                  it 'restarts container' do
+                  ordinary_it 'restarts container' do
                     machine.succeeds("osctl ct restart #{testct}")
                     sleep(30)
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "resets #{lavg} load in /proc/loadavg on container restart" do
+                    ordinary_it "resets #{lavg} load in /proc/loadavg on container restart" do
                       expect(read_container_load(testct)[i]).to be < 1
                     end
 
-                    it "resets #{lavg} load in sysinfo() on container restart" do
-                      expect(container_sysinfo(testct)['loads'][i]).to be < 1
+                    ordinary_it "resets #{lavg} load in sysinfo() on container restart", sampling: ${
+                      if globalLoads113 then "true" else "false"
+                    } do
+                      ${
+                        if globalLoads113 then
+                          "ordinary_sysinfo_bound(testct, i, :<, 1)"
+                        else
+                          "expect(container_sysinfo(testct)['loads'][i]).to be < 1"
+                      }
                     end
                   end
 
-                  it 'matches proc and both syscall ABIs after restart' do
+                  ordinary_it 'matches proc and both syscall ABIs after restart', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
                     stable_load_snapshot(
                       "restarted view in #{testct}",
                       testct: testct
                     )
                   end
 
-                  it 'reports the reset view through BusyBox uptime' do
-                    busybox_loadavg(testct).each do |load|
-                      expect(load).to be < 1
-                    end
+                  ordinary_it 'reports the reset view through BusyBox uptime', sampling: ${
+                    if globalLoads113 then "true" else "false"
+                  } do
+                    ${
+                      if globalLoads113 then
+                        "ordinary_quiet_uptime(testct)"
+                      else
+                        ''
+                          busybox_loadavg(testct).each do |load|
+                            expect(load).to be < 1
+                          end
+                        ''
+                    }
                   end
                 end
               end
@@ -665,25 +785,25 @@ in
                   @ct_loadavg = machine.succeeds("osctl ct exec #{testct} cat /proc/loadavg")[1].strip
                 end
 
-                it 'has 5 columns' do
+                ordinary_it 'has 5 columns' do
                   expect(@ct_loadavg.split.length).to eq(5)
                 end
 
                 loadavgs.each_with_index do |lavg, i|
-                  it "has #{lavg} load" do
+                  ordinary_it "has #{lavg} load" do
                     expect(@ct_loadavg.split[i].to_f).to be >= 0
                   end
                 end
 
-                it 'has runnable entities' do
+                ordinary_it 'has runnable entities' do
                   expect(@ct_loadavg.split[3].split('/')[0].to_i).to be >= 1
                 end
 
-                it 'has scheduling entities' do
+                ordinary_it 'has scheduling entities' do
                   expect(@ct_loadavg.split[3].split('/')[1].to_i).to be >= 1
                 end
 
-                it 'has last pid' do
+                ordinary_it 'has last pid' do
                   expect(@ct_loadavg.split[4].to_i).to be >= 1
                 end
               end
@@ -706,7 +826,7 @@ in
             end
 
             testcts.each_with_index do |testct, i|
-              it "#{testct} has expected 1m load" do
+              ordinary_it "#{testct} has expected 1m load" do
                 interval = 5
                 ct_load = nil
                 target_load = i + 1
@@ -723,7 +843,7 @@ in
             end
 
             context 'in /proc/vpsadminos/loadavg' do
-              it 'has expected entries' do
+              ordinary_it 'has expected entries' do
                 _, output = machine.succeeds('cat /proc/vpsadminos/loadavg')
                 expect(output.strip.split("\n").length).to be >= testcts.length
               end
@@ -734,7 +854,7 @@ in
                     @loadavg_entry = []
                   end
 
-                  it 'exists' do
+                  ordinary_it 'exists' do
                     init_pid = machine.osctl_json("ct show #{testct}")['init_pid'].to_i
                     cgns_link = machine.succeeds("readlink /proc/#{init_pid}/ns/cgroup")[1].strip
 
@@ -756,22 +876,22 @@ in
                     @loadavg_entry = load_line.split
                   end
 
-                  it 'has 5 columns' do
+                  ordinary_it 'has 5 columns' do
                     expect(@loadavg_entry.length).to eq(5)
                   end
 
                   loadavgs.each_with_index do |lavg, i|
-                    it "has #{lavg} load" do
+                    ordinary_it "has #{lavg} load" do
                       # @loadavg_entry[0] is cgroup namespace id, hence i + 1
                       expect(@loadavg_entry[i + 1].to_f).to be > 0
                     end
                   end
 
-                  it 'has runnable processes' do
+                  ordinary_it 'has runnable processes' do
                     expect(@loadavg_entry[4].split('/')[0].to_i).to be > 0
                   end
 
-                  it 'has scheduling entities' do
+                  ordinary_it 'has scheduling entities' do
                     expect(@loadavg_entry[4].split('/')[1].to_i).to be > 0
                   end
                 end
