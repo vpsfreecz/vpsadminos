@@ -509,17 +509,25 @@ module OsCtl::Cli::Top
       status = model_thread.connection_status
       text = if status[:state] == 'live'
                if status[:pending] > 0
-                 "#{status[:pending]} pool#{status[:pending] == 1 ? '' : 's'} pending"
+                 "connected; #{status[:pending]} pool#{status[:pending] == 1 ? '' : 's'} pending"
                elsif status[:unconfirmed] > 0
-                 "#{status[:unconfirmed]} CT unconfirmed"
+                 "connected; #{status[:unconfirmed]} CT unconfirmed"
                end
-             elsif status[:retry_at]
-               seconds = [0, (status[:retry_at] - Process.clock_gettime(Process::CLOCK_MONOTONIC)).ceil].max
-               message = status[:state] == 'retry' ? "retry #{seconds}s" : "#{status[:state]}; retry #{seconds}s"
+             elsif status[:state] == 'syncing'
+               'connected; refreshing containers...'
+             elsif status[:state] == 'starting' && !status[:retry_at]
+               'connecting...'
+             else
+               seconds = status[:retry_at] && (status[:retry_at] - Process.clock_gettime(Process::CLOCK_MONOTONIC)).ceil
+               waiting = seconds && seconds > 0
+               reconnect = waiting ? "reconnecting in #{seconds}s" : 'reconnecting...'
+               message = if status[:state] == 'retry'
+                           waiting ? "disconnected; #{reconnect}" : reconnect
+                         else
+                           "#{status[:state]}; #{reconnect}"
+                         end
                message += '; verify imports, relaunch' if ['readiness unknown', 'pool readiness unknown'].include?(status[:state])
                message
-             else
-               status[:state]
              end
       "osctld: #{text}" if text
     end
@@ -869,6 +877,8 @@ module OsCtl::Cli::Top
         first = left ? left.length + 2 : 0
         room = [available - first, 0].max
         notice = notice.delete_prefix('osctld: ') if notice.length > room
+        notice = notice.sub('reconnecting in ', 'reconnect in ') if notice.length > room
+        notice = notice.sub('refreshing containers...', 'refreshing') if notice.length > room
         if notice.length > room && notice.include?('readiness unknown')
           notice = notice.sub(/(?:pool )?readiness unknown/, 'unknown')
         end

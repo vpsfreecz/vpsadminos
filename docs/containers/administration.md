@@ -259,8 +259,11 @@ measured value with missing contributors or an unconfirmed container roster.
 It does not estimate missing usage.
 
 If the connection to osctld is lost, the interactive view keeps the last known
-containers and reconnects automatically. The last-line footer shows the retry
-delay or pools waiting to become active, including while the display is paused.
+containers and reconnects automatically. The last-line footer shows when the
+daemon connection is lost, the delay before reconnecting, and when the connection
+is restored but the container inventory is still refreshing. It also shows pools
+waiting to become active, even while the display is paused. The normal footer
+returns once the container inventory is confirmed.
 Node load averages remain visible and keep updating unless the display is paused.
 Local CPU, memory, process, load, network and ZFS readings continue when the
 running instance and the relevant local sources can still be verified. Losing

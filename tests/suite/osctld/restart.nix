@@ -594,7 +594,7 @@ import ../../make-test.nix (
           rows = frame.fetch('rows')
           footer = rows.last
           fail 'ct top footer page is not on the last line' unless footer.match?(/\[\d+-\d+\/\d+\]$/)
-          notice = /osctld:|retry \d+s|pool(?:s)? pending|CT unconfirmed|readiness unknown/
+          notice = /osctld:|connecting\.\.\.|disconnected;|reconnect|connected;|pool(?:s)? pending|CT unconfirmed|readiness unknown/
           fail 'ct top status escaped the last-line footer' if rows[0...-1].any? { |row| row.match?(notice) }
           fail 'ct top static unconfirmed legend remains' if screen.include?('? unconfirmed')
           # All three node loads must remain visible, including at 75x12.
@@ -747,11 +747,11 @@ import ../../make-test.nix (
 
             machine.succeeds('sv -w 60 stop osctld')
             wait_tui_screen(job, name: 'graceful stop retains unconfirmed row') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('retry')
+              screen.include?(unconfirmed_label) && screen.include?('reconnect')
             end
             # Hold displayed data while connection status continues refreshing.
             wait_tui_screen(job, name: 'paused offline frame', key: 'p') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('retry')
+              screen.include?(unconfirmed_label) && screen.include?('reconnect')
             end
             machine.succeeds('zfs set org.vpsadminos.osctl:active=no tank')
             machine.succeeds('sv -w 60 start osctld')
@@ -803,7 +803,7 @@ import ../../make-test.nix (
             machine.succeeds('sv once osctld')
             kill_osctld
             wait_tui_screen(job, name: 'held-down abrupt restart retains unconfirmed row') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('retry')
+              screen.include?(unconfirmed_label) && screen.include?('reconnect')
             end
             machine.succeeds('sv -w 60 start osctld')
             wait_osctld_ready
@@ -814,7 +814,7 @@ import ../../make-test.nix (
             machine.succeeds("test $(cat #{job[:base]}.pid) = #{top_pid.strip}; kill -0 #{top_pid.strip}")
 
             machine.succeeds('sv -w 60 stop osctld')
-            wait_tui_screen(job, name: 'offline before timely quit') { |screen| screen.include?('retry') }
+            wait_tui_screen(job, name: 'offline before timely quit') { |screen| screen.include?('reconnect') }
             tui_input(job, 'q')
             wait_shell_job(job, timeout: 5)
           end

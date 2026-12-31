@@ -200,28 +200,59 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     allow(Curses).to receive_messages(lines: 17, clrtoeol: nil, setpos: nil, addstr: nil, refresh: nil, attron: nil, attroff: nil, color_pair: 0)
     screen.instance_variable_set(:@containers, [])
     screen.send(:render, Time.at(1), nil, { containers: [], invalid_reason: 'monitor_unavailable' })
-    expect(Curses).to have_received(:addstr).with('osctld: retry')
+    expect(Curses).to have_received(:addstr).with('osctld: reconnecting...')
   end
 
   it 'returns status text without choosing a title or spacer position' do
     setup_screen(netif: false, zfs: false)
     [120, 91, 75].each do |width|
       allow(Curses).to receive(:cols).and_return(width)
-      expect(screen.send(:connection_notice)).to eq('osctld: retry')
+      expect(screen.send(:connection_notice)).to eq('osctld: reconnecting...')
     end
   end
 
-  it 'uses monotonic countdown independently of the held sample and removes notices on recovery' do
+  it 'distinguishes connecting, monotonic backoff, reconnecting and connected inventory recovery' do
     setup_screen(netif: false, zfs: false)
     status = { state: 'retry', retry_at: 20.0, pending: 0, unconfirmed: 0 }
     allow(screen.send(:model_thread)).to receive(:connection_status) { status }
-    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(17.2, 18.2)
-    expect(screen.send(:connection_notice)).to eq('osctld: retry 3s')
-    expect(screen.send(:connection_notice)).to eq('osctld: retry 2s')
+    now = 17.2
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+    expect(screen.send(:connection_notice)).to eq('osctld: disconnected; reconnecting in 3s')
+    now = 18.2
+    expect(screen.send(:connection_notice)).to eq('osctld: disconnected; reconnecting in 2s')
+    [20.0, 20.2].each do |time|
+      now = time
+      expect(screen.send(:connection_notice)).to eq('osctld: reconnecting...')
+    end
+    status[:retry_at] = nil
+    expect(screen.send(:connection_notice)).to eq('osctld: reconnecting...')
+    status[:state] = 'starting'
+    expect(screen.send(:connection_notice)).to eq('osctld: connecting...')
+    status[:retry_at] = 20.0
+    now = 17.2
+    expect(screen.send(:connection_notice)).to eq('osctld: starting; reconnecting in 3s')
+    now = 20.0
+    expect(screen.send(:connection_notice)).to eq('osctld: starting; reconnecting...')
+    now = 17.2
+    ['readiness unknown', 'pool readiness unknown'].each do |reason|
+      status[:state] = reason
+      expect(screen.send(:connection_notice)).to eq("osctld: #{reason}; reconnecting in 3s; verify imports, relaunch")
+      now = 20.0
+      expect(screen.send(:connection_notice)).to eq("osctld: #{reason}; reconnecting...; verify imports, relaunch")
+      now = 17.2
+    end
+    status.update(state: 'syncing', retry_at: nil)
+    expect(screen.send(:connection_notice)).to eq('osctld: connected; refreshing containers...')
     status.update(state: 'live', retry_at: nil)
     expect(screen.send(:connection_notice)).to be_nil
+    status.update(pending: 1, unconfirmed: 2)
+    expect(screen.send(:connection_notice)).to eq('osctld: connected; 1 pool pending')
     status[:pending] = 2
-    expect(screen.send(:connection_notice)).to eq('osctld: 2 pools pending')
+    expect(screen.send(:connection_notice)).to eq('osctld: connected; 2 pools pending')
+    status[:pending] = 0
+    expect(screen.send(:connection_notice)).to eq('osctld: connected; 2 CT unconfirmed')
+    status[:unconfirmed] = 0
+    expect(screen.send(:connection_notice)).to be_nil
   end
 
   it 'preserves all node loads through compact/wide redraws and clears old notices' do
@@ -320,8 +351,9 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
         screen.send(:render, Time.at(1), nil, { containers: [], loadavg: [1.23, 4.56, 7.89] })
         _, title = writes.find { |_, text| text.include?(' ct top - ') }
         expect(title).to include('1.23', '4.56', '7.89')
-        at, notice = writes.find { |_, text| text.include?(reason) }
-        expect(notice).to include("#{reason}; retry #{3 - index}s; verify imports, relaunch")
+        at, notice = writes.find { |_, text| text.include?('verify imports, relaunch') }
+        expect(notice).to include('unknown', "in #{3 - index}s; verify imports, relaunch")
+        expect(notice).to match(/reconnect(?:ing)? in/)
         expect(notice.length).to be < width
         expect(at.first).to eq(11)
       end
@@ -438,7 +470,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       left = writes.first.last
       expect(left).to start_with('Search: ')
       expect(search).to end_with(left.delete_prefix('Search: '))
-      expect(writes.map(&:last).join).to include('retry 3s', 'verify imports, relaunch')
+      expect(writes.map(&:last).join).to match(/reconnect(?:ing)? in 3s; verify imports, relaunch/)
       expect(writes.last).to eq([[height - 1, width - '[11-15/30]'.length], '[11-15/30]'])
       expect(position).to eq([height - 1, left.length])
       writes.each_cons(2) { |(a, text), (b, _)| expect(a.last + text.length).to be < b.last }
@@ -452,7 +484,106 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     writes.clear
     screen.send(:footer, [0, 0, 0])
     expect(writes.map(&:last).join).to include('Selected container: none')
-    expect(writes.map(&:last).join).not_to include('osctld', 'retry', 'unconfirmed')
+    expect(writes.map(&:last).join).not_to include('osctld', 'reconnect', 'unconfirmed')
+  end
+
+  it 'redraws held compact and resized footers through recovery without stale suffixes or losing search and selection' do
+    setup_screen(netif: false, zfs: false)
+    status = { state: 'retry', retry_at: 20, pending: 0, unconfirmed: 0 }
+    model_thread = screen.send(:model_thread)
+    status_reads = 0
+    allow(model_thread).to receive(:connection_status) do
+      status_reads += 1
+      status
+    end
+    now = 17.2
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+    allow(Curses).to receive_messages(attron: nil, attroff: nil, color_pair: 0)
+    screen.instance_variable_set(:@paused, true)
+    screen.instance_variable_set(:@search_input, true)
+    search = 'very-long-search-' * 10
+    screen.instance_variable_set(:@search_string, search)
+    screen.instance_variable_set(:@containers, [{ pool: 'tank', id: 'ct10' }])
+    screen.instance_variable_set(:@view_offset, 0)
+    screen.instance_variable_set(:@current_row, 0)
+    position = nil
+    writes = []
+    line = ''
+    allow(Curses).to receive(:setpos) { |row, col| position = [row, col] }
+    allow(Curses).to receive(:clrtoeol) { line[position.last..] = ' ' * (Curses.cols - position.last) }
+    allow(Curses).to receive(:addstr) do |text|
+      writes << [position, text]
+      line[position.last, text.length] = text
+      position = [position.first, position.last + text.length]
+    end
+    [[75, 12], [140, 24]].each do |width, height|
+      allow(Curses).to receive_messages(cols: width, lines: height)
+      line = 'X' * width
+      frames = [
+        ['retry', 17.2, 0, 0, 'disconnected; reconnecting in 3s'],
+        ['retry', 18.2, 0, 0, 'disconnected; reconnecting in 2s'],
+        ['retry', 20.0, 0, 0, 'reconnecting...'],
+        ['syncing', 20.0, 0, 0, 'connected; refreshing containers...'],
+        ['live', 20.0, 1, 2, 'connected; 1 pool pending'],
+        ['live', 20.0, 0, 2, 'connected; 2 CT unconfirmed'],
+        ['live', 20.0, 0, 0, nil]
+      ]
+      frames.each do |state, time, pending, unconfirmed, expected|
+        status.update(state: state, pending: pending, unconfirmed: unconfirmed)
+        now = time
+        prior_reads = status_reads
+        writes.clear
+        screen.send(:footer, [10, 5, 30])
+        expect(status_reads).to eq(prior_reads + 1)
+        left = writes.first.last
+        expect(left).to start_with('Search: ')
+        expect(search).to end_with(left.delete_prefix('Search: '))
+        if expected
+          fitted = width == 75 && state == 'syncing' ? expected : "osctld: #{expected}"
+          expect(writes[1].last).to eq(fitted)
+        else
+          expect(writes.size).to eq(2)
+        end
+        expect(writes.last).to eq([[height - 1, width - '[11-15/30]'.length], '[11-15/30]'])
+        expect(position).to eq([height - 1, left.length])
+        writes.each_cons(2) { |(a, text), (b, _)| expect(a.last + text.length).to be < b.last }
+        # A persistent row must contain only this redraw, not the longer prior notice.
+        current = ' ' * width
+        writes.each { |(_, col), text| current[col, text.length] = text }
+        expect(line).to eq(current)
+        expect(screen.instance_variable_get(:@search_string)).to eq(search)
+        expect(screen.send(:paused?)).to be(true)
+      end
+    end
+    screen.instance_variable_set(:@search_input, false)
+    screen.instance_variable_set(:@search_string, '')
+    writes.clear
+    screen.send(:footer, [10, 5, 30])
+    expect(writes.first.last).to eq('Selected container: tank:ct10')
+    expect(line).not_to include('osctld:', 'reconnect', 'refreshing', 'pending', 'unconfirmed')
+  end
+
+  it 'shortens whole reconnect and refreshing phrases before clipping a crowded footer' do
+    setup_screen(netif: false, zfs: false)
+    status = { state: 'retry', retry_at: 20, pending: 0, unconfirmed: 0 }
+    allow(screen.send(:model_thread)).to receive(:connection_status) { status }
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(17.2)
+    allow(Curses).to receive_messages(cols: 75, lines: 12, clrtoeol: nil, attron: nil, attroff: nil, color_pair: 0)
+    screen.instance_variable_set(:@search_input, true)
+    screen.instance_variable_set(:@search_string, 'very-long-search-' * 10)
+    position = nil
+    writes = []
+    allow(Curses).to receive(:setpos) { |row, col| position = [row, col] }
+    allow(Curses).to receive(:addstr) { |text| writes << [position, text] }
+    { 'retry' => 'disconnected; reconnect in 3s', 'syncing' => 'connected; refreshing' }.each do |state, expected|
+      status[:state] = state
+      writes.clear
+      screen.send(:footer, [1_000_000_000, 5, 9_999_999_999])
+      expect(writes[1].last).to eq(expected)
+      expect(writes.last.last).to eq('[1000000001-1000000005/9999999999]')
+      writes.each_cons(2) { |(a, text), (b, _)| expect(a.last + text.length).to be < b.last }
+      expect(position).to eq([11, writes.first.last.length])
+    end
   end
 
   it 'marks retained counts and residuals approximate without changing independent node totals' do
