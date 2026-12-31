@@ -383,7 +383,6 @@ jobs:
         id: coverage
         env:
           EVENT_NAME: ${{ github.event_name }}
-          GITHUB_HEAD_REF_NAME: ${{ github.head_ref }}
           LIVEPATCH_CI_WORKSPACE: ${{ steps.workspace.outputs.directory }}
         run: |
           set -euo pipefail
@@ -392,11 +391,7 @@ jobs:
           capture="$LIVEPATCH_CI_WORKSPACE/capture/capture.json"
           reference="$LIVEPATCH_CI_WORKSPACE/capture/ordinary-reference.json"
           coverage="$LIVEPATCH_CI_WORKSPACE/capture/ordinary-coverage.json"
-          configuration=null
           source_revision=$(git rev-parse HEAD)
-          if [[ "$GITHUB_REF" == refs/heads/snajpa-6.18 || "$GITHUB_HEAD_REF_NAME" == snajpa-6.18 ]]; then
-            configuration='import ./os/configs/unstable.nix'
-          fi
           EVENT_NAME="$EVENT_NAME" \
           SOURCE_REVISION="$source_revision" \
           LIVEPATCH_PLAN="$plan" \
@@ -408,7 +403,7 @@ jobs:
               inherit flake;
               root = ./.;
               system = \"x86_64-linux\";
-              configuration = $configuration;
+              configuration = null;
               sourceRevision = builtins.getEnv \"SOURCE_REVISION\";
               event = builtins.getEnv \"EVENT_NAME\";
               plan = builtins.fromJSON (builtins.readFile (builtins.getEnv \"LIVEPATCH_PLAN\"));
