@@ -1,0 +1,91 @@
+From 09a17f40272f3163af138e5dd4e848b88fdb1a48 Mon Sep 17 00:00:00 2001
+From: Jakub Skokan <jakub.skokan@havefun.cz>
+Date: Sat, 2 Jan 2027 00:13:15 +0100
+Subject: [PATCH] [vpsAdminOS] net: skbuff: keep zerocopy rollback line-stable
+
+Carry the stream zerocopy error-accounting correction for CVE-2026-143210
+on the native Linux 6.12.113 source. Failed appends can leave fragment
+truesize and socket accounting behind when their new fragments are trimmed.
+Repeated failures can accumulate stale charges and wrap skb->truesize.
+
+Save the original truesize, retain the native error predicates and iterator
+rollback, and restore accounting only when the trim succeeds. Keep the
+original skb socket across the temporary assignment needed by trimming.
+Failed trims retain their charges; pure zerocopy skips socket-memory
+uncharge. The successful append and return paths remain unchanged.
+
+This vpsAdminOS adaptation removes five empty lines and reflows one comment
+without changing its words. These seven lines absorb the correction's
+added lines inside skb_zerocopy_iter_stream(). Preserve the native prefix
+and the entire suffix from its export, including the line-sensitive
+BUG_ON and WARN_ON_ONCE diagnostics in skb_try_coalesce(). This avoids
+unrelated source-line drift, not by admitting an extra replacement or
+changing coalescing behavior. Token equivalence does not establish emitted
+code, mixed-task transition or service safety; artifact and transition
+qualification remain necessary.
+
+The sole native parent is
+1dfea587406b7dd79973831d1677fb2418e5e9aa. This is a complete native
+projection, not a delta stacked on earlier livepatch source changes.
+The selected correction is stable/linux
+b6472e8db25035f727390d3afcd45b38b02e30d1, from upstream
+8b67debdfbf6b370312ebec5c9e0a1c39b5c7733. Chris Mason authored the
+correction, reported by Kyle Zeng. Willem de Bruijn revised its message;
+Jakub Kicinski accepted it and Sasha Levin carried the stable backport.
+Their correction supplies the accounting semantics; the line-preserving
+adaptation is vpsAdminOS work, not upstream behavior.
+
+Development history:
+v1: Carry the stable error rollback on native 6.12.113 while preserving the
+    source lines and bytes of the following functions.
+
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index 5608b5507b5bf03504a9093abaa865af2b82043e..3feaa3e7cee57c3fefa4e9f2ca857de4fd2cac6c 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -1881,35 +1881,35 @@ int skb_zerocopy_iter_stream(struct sock *sk, struct sk_buff *skb,
+ 			     struct msghdr *msg, int len,
+ 			     struct ubuf_info *uarg)
+ {
++	unsigned int orig_truesize = skb->truesize;
+ 	int err, orig_len = skb->len;
+-
+ 	if (uarg->ops->link_skb) {
+ 		err = uarg->ops->link_skb(skb, uarg);
+ 		if (err)
+ 			return err;
+ 	} else {
+ 		struct ubuf_info *orig_uarg = skb_zcopy(skb);
+-
+-		/* An skb can only point to one uarg. This edge case happens
+-		 * when TCP appends to an skb, but zerocopy_realloc triggered
+-		 * a new alloc.
+-		 */
++		/* An skb can only point to one uarg. This edge case happens when
++		 * TCP appends to an skb, but zerocopy_realloc triggered a new alloc. */
+ 		if (orig_uarg && uarg != orig_uarg)
+ 			return -EEXIST;
+ 	}
+-
+ 	err = __zerocopy_sg_from_iter(msg, sk, skb, &msg->msg_iter, len);
+ 	if (err == -EFAULT || (err == -EMSGSIZE && skb->len == orig_len)) {
++		u32 delta_truesize = skb->truesize - orig_truesize;
+ 		struct sock *save_sk = skb->sk;
+-
+ 		/* Streams do not free skb on error. Reset to prev state. */
+ 		iov_iter_revert(&msg->msg_iter, skb->len - orig_len);
+ 		skb->sk = sk;
+-		___pskb_trim(skb, orig_len);
++		if (!___pskb_trim(skb, orig_len)) {
++			skb->truesize -= delta_truesize;
++			sk_wmem_queued_add(sk, -delta_truesize);
++			if (!skb_zcopy_pure(skb))
++				sk_mem_uncharge(sk, delta_truesize);
++		}
+ 		skb->sk = save_sk;
+ 		return err;
+ 	}
+-
+ 	skb_zcopy_set(skb, uarg, NULL);
+ 	return skb->len - orig_len;
+ }
