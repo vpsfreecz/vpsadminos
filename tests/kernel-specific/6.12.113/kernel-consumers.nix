@@ -32,6 +32,10 @@ let
       );
       prefixReleases = map (ordinal: "6.12.113.${toString ordinal}") (lib.range 1 7);
       prefixCatalog = builtins.filter (unit: builtins.elem unit.batch.release prefixReleases) catalog;
+      retainedReleases = prefixReleases ++ [ "6.12.113.8" ];
+      retainedCatalog = builtins.filter (unit: builtins.elem unit.batch.release retainedReleases) catalog;
+      expectedReleases =
+        retainedReleases ++ map (ordinal: "6.12.113.${toString ordinal}") (lib.range 9 9);
       normalize =
         catalog:
         livepatchLib.normalizeCatalog {
@@ -43,6 +47,7 @@ let
           target = configured.kernelTarget;
         };
       prefix = normalize prefixCatalog;
+      retained = normalize retainedCatalog;
       normalized = normalize catalog;
       releases = map (entry: entry.batch.release) normalized;
       actual = config.system.build.livePatchModules;
@@ -58,9 +63,20 @@ let
           releaseOrdinal
           ;
       };
-      next = (lib.last normalized).batch;
+      next = (lib.last retained).batch;
       ancestors = map (entry: reference entry.batch) prefix;
       prefixUnchanged = lib.take (builtins.length prefixReleases) normalized == prefix;
+      retainedUnchanged = lib.take (builtins.length retainedReleases) normalized == retained;
+      extendedLineage = lib.imap0 (
+        index: entry:
+        let
+          preceding = map (unit: reference unit.batch) (
+            lib.take (builtins.length retainedReleases + index) normalized
+          );
+        in
+        entry.batch.lineage.predecessorBatch == lib.last preceding
+        && entry.batch.lineage.ancestors == preceding
+      ) (lib.drop (builtins.length retainedReleases) normalized);
       changedBuilderBatch = builtins.head (
         livepatchLib.normalizeBatches {
           target = configured.kernelTarget;
@@ -72,11 +88,13 @@ let
         }
       );
     in
-    assert releases == prefixReleases ++ [ "6.12.113.8" ];
+    assert releases == expectedReleases;
     assert prefixUnchanged;
+    assert retainedUnchanged;
     assert next.lineage.predecessorBatch == lib.last ancestors;
     assert next.lineage.ancestors == ancestors;
-    assert builtins.attrNames actual == releases;
+    assert lib.all (unchanged: unchanged) extendedLineage;
+    assert builtins.attrNames actual == expectedReleases;
     assert lib.all (entry: actual.${entry.batch.release}.batch == entry.batch) normalized;
     assert map (entry: entry.release) managerConfig.batches == releases;
     assert
@@ -95,7 +113,7 @@ let
     assert
       if config.boot.zfsBuiltin then
         lib.all (entry: entry.canonical.targetId == configured.kernelTarget.id) published.variants
-        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 7 1
+        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 8 1
         && builtins.elem (builtins.head published.variants).artifact.moduleName (
           map (variant: variant.name) (builtins.head managerConfig.batches).variants
         )
