@@ -104,6 +104,82 @@ let
   ];
   releasePlan = mkPlan [ (mkEntry 1 "fix-a" "oracle-a" "release") ];
   agedRows = plan: builtins.filter (row: row.role == "aged-transition") plan.rows;
+  livepatchContext = mkLivepatchContext system;
+  testPrefixes = livepatchContext.qualificationTestPrefixes;
+  testOrdinals = lib.range 6 14;
+  testPrefixName = n: "r6_12_113_${toString n}";
+  normalPlan = livepatchContext.qualification;
+  normalSet = lib.findFirst (set: set.kernelVersion == "6.12.113") null normalPlan.sets;
+  normalReleases = builtins.filter (release: release.kernelVersion == "6.12.113") normalPlan.releases;
+  checkTestPrefix =
+    n:
+    let
+      prefix = testPrefixes.${testPrefixName n};
+      set = builtins.head prefix.sets;
+      members = lib.take n normalSet.members;
+      oracleIds = builtins.concatLists (map (member: member.oracleIds) members);
+      oracles = builtins.filter (oracle: builtins.elem oracle.id oracleIds) normalSet.oracles;
+      fixRows = builtins.filter (row: row.scope == "fix") prefix.rows;
+      genericRows = builtins.filter (row: row.scope == "set") prefix.rows;
+      coverageCount = lib.foldl' (total: oracle: total + builtins.length oracle.platforms) 0 oracles;
+    in
+    prefix.selectedSets == 1
+    && prefix.sourceRevision == normalPlan.sourceRevision
+    && prefix.system == system
+    && set.id == "6.12.113.${toString n}"
+    && set.tipRelease == set.id
+    && set.members == members
+    && prefix.releases == lib.take n normalReleases
+    && map (member: member.releaseOrdinal) set.members == lib.range 1 n
+    &&
+      set.targetRequirements == {
+        kernelVersion = "6.12.113";
+        kernelBuildRevision = 1;
+        mode = "additive";
+        unameProtocol = "vpsadminos-additive-uname-v1";
+      }
+    && set.oracleIds == map (oracle: oracle.id) oracles
+    && set.oracles == oracles
+    && builtins.all (row: row.setId == set.id) prefix.rows
+    && builtins.length genericRows == 8
+    && builtins.length fixRows == coverageCount
+    &&
+      map (row: row.platform.id) (agedRows prefix) == [
+        "amd"
+        "intel"
+      ]
+    && builtins.all (
+      row:
+      row.aging == {
+        checkpointSeconds = 60;
+        developmentDwellSeconds = 300;
+        releaseDwellSeconds = 1800;
+        dwellSeconds = 1800;
+        evidenceClass = "release";
+      }
+    ) (agedRows prefix)
+    &&
+      prefix.counts == {
+        catalogReleases = n;
+        normalizedReleases = n;
+        plannedMembers = n;
+        requiredProfilePlatformTuples = 8;
+        activeOracles = builtins.length oracles;
+        coverageTuples = coverageCount;
+        plannedRows = 8 + coverageCount;
+        matrixRows = 8 + coverageCount;
+      }
+    &&
+      prefix.matrix.include == map (row: {
+        inherit (row)
+          expectedOutcome
+          profileId
+          rowId
+          runnerClass
+          setId
+          timeoutClass
+          ;
+      }) prefix.rows;
 
   planOneFile = pkgs.writeText "livepatch-plan-one.json" (builtins.toJSON planOne);
   planTwoFile = pkgs.writeText "livepatch-plan-two.json" (builtins.toJSON planTwo);
@@ -249,6 +325,9 @@ let
   );
 in
 assert (builtins.head planOne.sets).targetRequirements.kernelBuildRevision == 1;
+assert
+  builtins.attrNames testPrefixes == lib.sort builtins.lessThan (map testPrefixName testOrdinals);
+assert builtins.all checkTestPrefix testOrdinals;
 assert (builtins.head planTwo.sets).targetRequirements.kernelBuildRevision == 1;
 assert planOne.counts.plannedMembers == 1;
 assert planOne.counts.matrixRows == 10;

@@ -341,6 +341,29 @@ let
           sourceRevision = if vpsadminosGithubRev == null then "unversioned" else vpsadminosGithubRev;
         };
       plans = map (planFor catalog) catalogKernelVersions;
+      ordinal =
+        unit:
+        builtins.fromJSON (nixpkgs.lib.removePrefix "${unit.batch.kernelVersion}." unit.batch.release);
+      stackThrough =
+        unit:
+        builtins.filter (
+          member: member.batch.kernelVersion == unit.batch.kernelVersion && ordinal member <= ordinal unit
+        ) catalog;
+      qualificationTestPrefixes =
+        # Test-only complete sets; validating the full plan must precede projection.
+        assert builtins.deepSeq qualification true;
+        builtins.listToAttrs (
+          map
+            (unit: {
+              name = "r${nixpkgs.lib.replaceStrings [ "." ] [ "_" ] unit.batch.release}";
+              value = planFor (stackThrough unit) unit.batch.kernelVersion;
+            })
+            (
+              builtins.filter (
+                unit: unit.batch.kernelVersion == "6.12.113" && ordinal unit >= 6 && ordinal unit <= 14
+              ) catalog
+            )
+        );
       batchChecks =
         pkgs:
         nixpkgs.lib.foldl' mergeChecks { } (
@@ -348,21 +371,16 @@ let
             unit:
             let
               inherit (unit.batch) kernelVersion;
-              ordinal =
-                member: builtins.fromJSON (pkgs.lib.removePrefix "${kernelVersion}." member.batch.release);
               check =
                 (root + "/os/livepatches/batches")
                 + "/${kernelVersion}/${toString (ordinal unit)}/qualification/check.nix";
-              stack = builtins.filter (
-                member: member.batch.kernelVersion == kernelVersion && ordinal member <= ordinal unit
-              ) catalog;
             in
             nixpkgs.lib.optional (builtins.pathExists check) {
               "livepatch-qualification-${pkgs.lib.replaceStrings [ "." ] [ "_" ] unit.batch.release}" =
                 import check
                   {
                     inherit pkgs;
-                    plan = planFor stack kernelVersion;
+                    plan = planFor (stackThrough unit) kernelVersion;
                     ciTools = livepatchCiTools.${system};
                   };
             }
@@ -415,7 +433,12 @@ let
       ) { } catalogKernelVersions;
     in
     {
-      inherit packages qualification batchChecks;
+      inherit
+        packages
+        qualification
+        batchChecks
+        qualificationTestPrefixes
+        ;
 
     };
   testsOutputs = import (root + "/nix/flake/tests.nix") {
@@ -487,6 +510,9 @@ in
     livepatchQualificationPlanner = import (root + "/os/livepatches/qualification.nix") {
       lib = nixpkgs.lib;
     };
+    livepatchQualificationTestPrefixes = forAllSystems (
+      system: (mkLivepatchContext system).qualificationTestPrefixes
+    );
     inherit testFramework;
   };
   nixpkgsPath = nixpkgs.outPath;

@@ -7,6 +7,8 @@ let
   repo = ../../../../../..;
   newRelease = "6.12.113.6";
   previousRelease = "6.12.113.5";
+  previousAgingSettings =
+    (import ../../5/qualification/default.nix).profileSettings."set/vendor-aged-transition";
   oracleId = "conntrack-ipv6-fragment-operation-safety";
   operationLabel = "valid IPv6 fragment reassembly with conntrack and nftables counter progress";
   targetSet =
@@ -18,6 +20,18 @@ let
     // {
       setId = previousRelease;
       rowId = pkgs.lib.replaceStrings [ "${targetSet.id}--" ] [ "${previousRelease}--" ] row.rowId;
+    }
+    // pkgs.lib.optionalAttrs (row ? aging && row.aging != null) {
+      # This synthetic .5 plan keeps its actual tip's development aging policy.
+      aging = row.aging // {
+        inherit (previousAgingSettings) developmentDwellSeconds releaseDwellSeconds;
+        evidenceClass = previousAgingSettings.selectedEvidenceClass;
+        dwellSeconds =
+          if previousAgingSettings.selectedEvidenceClass == "development-short" then
+            previousAgingSettings.developmentDwellSeconds
+          else
+            previousAgingSettings.releaseDwellSeconds;
+      };
     };
   previousMembers = builtins.filter (member: member.release != newRelease) targetSet.members;
   previousReleases = builtins.filter (release: release.release != newRelease) plan.releases;
