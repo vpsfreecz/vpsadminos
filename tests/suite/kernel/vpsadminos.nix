@@ -24,9 +24,13 @@ import ../../make-test.nix (
     testScriptJobs = 6;
 
     machines = {
-      cgv1 = common.mkMachine { cgroupsVersion = 1; };
+      cgv1 = common.mkMachine {
+        cgroupsVersion = 1;
+        preferUnstable = false;
+      };
       cgv2 = common.mkMachine {
         cgroupsVersion = 2;
+        preferUnstable = false;
         extraConfig = loadavg.machineConfig;
       };
     };

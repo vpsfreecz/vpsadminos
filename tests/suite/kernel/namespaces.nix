@@ -58,7 +58,7 @@ import ../../make-test.nix (
       Test vpsAdminOS kernel namespaces used by LXC containers
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
 
     machines = {
       plain = plainMachine;

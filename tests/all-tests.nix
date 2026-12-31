@@ -191,6 +191,10 @@ let
               }
             ];
           }
+          "kernel/cpu-view/cgroups-v1-portable"
+          "osctl/ct-exec-v1-portable"
+          "osctl/ct-exec-v2-portable"
+          "osctld/direct-start-portable"
           "kernel/cpu-view/cgroups-v2"
           "kernel/loadavg"
           "kernel/vpsadminos"

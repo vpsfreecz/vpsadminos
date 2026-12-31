@@ -339,7 +339,7 @@ import ../../make-test.nix (
     '';
 
     tags = [
-      "ci"
+
       "regression"
     ];
 

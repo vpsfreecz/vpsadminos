@@ -2146,7 +2146,7 @@ import ../../make-test.nix (
       Test vpsAdminOS tracing namespace tooling in containers
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
 
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;

@@ -14,7 +14,6 @@ import ../../make-test.nix (
   in
   {
     name = "kernel-syslogns";
-    # No comparable whole-parent timing for the two-guest fixture yet.
     schedulingCost = 10;
 
     description = ''
@@ -24,7 +23,6 @@ import ../../make-test.nix (
     tags = [ "ci" ];
     testScriptJobs = 6;
 
-    machines.cgv2 = common.mkMachine { cgroupsVersion = 2; };
     machines.stable = common.mkMachine {
       cgroupsVersion = 2;
       extraConfig =

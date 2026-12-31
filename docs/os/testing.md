@@ -652,8 +652,33 @@ The duplicate split tests remain available as direct diagnostics without the
 `ci` tag, for example `./test-runner.sh test 'kernel/misc#*'`. In a workflow
 dispatch that applies `-t ci`, select the umbrella script instead, such as
 `kernel/vpsadminos#misc-attrs`; the split selector does not match that tag.
-Unique CPU-view-v2 stable/unstable affinity, syslogns and release-specific tests
-keep their existing selectors and coverage.
+With the default profile, the umbrella guests inherit the stable kernel.
+`kernel/syslogns` uses one identity-checked stable/r1 guest. Shared
+`kernel/cpu-view/cgroups-v2` checks ordinary quotas on eight possible CPUs and
+raw native/compat affinity on a separate stable guest with eight online and 128
+possible CPUs. Its ordinary matrix omits only the two above-host quota cases;
+the exact-release matrix retains them.
+
+Ordinary CI also includes `kernel/cpu-view/cgroups-v1-portable`,
+`osctl/ct-exec-v1-portable`, `osctl/ct-exec-v2-portable` and
+`osctld/direct-start-portable`. They reuse the original scripts, without the
+above-host CPU quota contexts, downstream-only tracing instrumentation or the
+unqualified namespace-identity loop, respectively. Helper operations, protected
+mounts, output/status, networking and lifecycle/security assertions remain.
+These new whole parents default to scheduling cost 10 pending comparable
+successful full-parent evidence; existing parent costs are unchanged.
+
+The original unsuffixed v1 CPU, memory, namespace, tracing, exec, direct-start,
+selftest, systemd eBPF and ZFS release contracts stay discoverable without `ci`.
+The native-only `osctl/ct-chown-filecaps#native` remains in CI; the mapped-only
+release fixture does not. Run release-owned IDs directly without `-t ci`, for
+example `./test-runner.sh test 'kernel/cpu-view/cgroups-v2-6.18.49#*'`. See the
+release ownership notes in `tests/kernel-specific/6.18.49/README.md`.
+`kernel/loadavg` already inherits the shared profile.
+
+Manual `ci-unstable` changes inherited configuration only, on any ref. It does
+not change tags, add release-owned tests to CI or override exact fixture pins.
+Pushes and pull requests do not select unstable from a branch name.
 
 ## Expected failure
 A test can be expected to fail. The failure is shown, but it does not result
