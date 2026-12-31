@@ -75,6 +75,17 @@ module OsCtl::Cli
       @limit_states.fetch(key)
     end
 
+    # Interactive attribution also fences every objset contributing to an
+    # aggregate, including child datasets. Keep the existing JSON source key.
+    def dataset_sources
+      return unless data[:zfsio]
+
+      roots = dataset ? [host.objsets[dataset]] : host.pools.map { |pool| host.objsets[pool] }
+      roots.flat_map { |root| objset_sources(root) }.sort
+    rescue StandardError
+      nil
+    end
+
     def delta_error(other)
       return 'invalid_window' unless time > other.time
 
@@ -92,6 +103,12 @@ module OsCtl::Cli
     protected
 
     attr_reader :host, :subsystems, :group_path, :dataset, :netifs
+
+    def objset_sources(objset)
+      raise Error, 'unavailable objset identity' unless objset && objset.source_id
+
+      [[objset.dataset_name, objset.source_id]] + objset.subdatasets.flat_map { |child| objset_sources(child) }
+    end
 
     def raw(value)
       value.is_a?(OsCtl::Lib::Cli::Presentable) ? value.raw : value

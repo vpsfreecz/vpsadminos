@@ -6,14 +6,18 @@ module OsCtl::Cli
   # roster and its first frame are handed off together after recovery validates
   # its channels. JSON continues to use PartialModel without this cache.
   class Top::InteractiveModel < Top::PartialModel
-    Context = Struct.new(:generation, :local_revision, :inventory, :catalog, :proofs, :managed,
-                         :pending, :pools, :subsystems, :live, :candidate, keyword_init: true)
+    Context = Struct.new(:generation, :local_revision, :inventory, :catalog, :proofs, :sources, :managed,
+                         :pending, :pools, :local_pools, :subsystems, :live, :candidate, :known,
+                         :host, :collector, :collector_sources, keyword_init: true)
 
     def initialize(**)
       @sampling_mutex = Mutex.new
       @local_revision = @reconciled_local_revision = 0
       @trusted_inventory = []
       @trusted_proofs = {}
+      @trusted_sources = {}
+      @local_pools = []
+      @known_roster = false
       @managed = []
       @pending = []
       @status = { state: 'starting', retry_at: nil }
@@ -46,7 +50,9 @@ module OsCtl::Cli
         @generation += 1
         @monitor_coverage = :unavailable
         @status = { state:, retry_at: }
-        # Invalidate old attribution immediately without restamping samples.
+        @strict_previous = nil
+        # Authority changes immediately; the installed sample's readings,
+        # timestamps and cumulative origins do not.
         @snapshots.each_value { |frame| restrict_frame(frame, nil, live: false) }
       end
     end
@@ -61,9 +67,6 @@ module OsCtl::Cli
     def reconcile(snapshot, &block)
       @sampling_mutex.synchronize do
         context = sync { candidate_context(snapshot) }
-        # Collector replacement is outside the publication lock. Samples from
-        # the previous pool set cannot survive the generation/source fence.
-        refresh_collectors(context)
         sample(context, &block)
       end
     end
@@ -75,6 +78,14 @@ module OsCtl::Cli
     end
 
     protected
+
+    def actionable_run?(row)
+      @managed.include?(ident(row))
+    end
+
+    def new_host(collector = iostat)
+      Top::Host.new(collector, enable_netif: netif_enabled?, enable_zfs: zfs_enabled?, independent_zfs: true)
+    end
 
     def new_monitor
       Top::Recovery.new(self)
@@ -91,23 +102,30 @@ module OsCtl::Cli
     def current_context
       Context.new(generation: @generation, local_revision: @local_revision, inventory: copy_data(@trusted_inventory),
                   catalog: containers.to_h { |ct| [ct.ident, ct.snapshot] }, proofs: @trusted_proofs.dup,
-                  managed: @managed.dup, pending: @pending.dup, pools: @pools,
+                  sources: @trusted_sources.dup, managed: @managed.dup, pending: @pending.dup, pools: @pools,
+                  local_pools: @local_pools, known: @known_roster,
                   subsystems: @trusted_subsystems, live: @monitor_coverage == :active, candidate: false)
     end
 
     def refresh_collectors(context)
-      return unless iostat
+      context.collector_sources = pool_sources(context)
+      context.host = @host.snapshot
+      if iostat && context.collector_sources != @collector_sources
+        # Stage a replacement without stopping the installed reader. A rejected
+        # candidate cannot replace its collector or the published baselines.
+        context.collector = OsCtl::Lib::Zfs::IOStat.new(pools: context.local_pools.map { |pool| pool[:name] })
+        context.collector.start
+        context.host = new_host(context.collector)
+      end
+      context.host.pools.replace(context.local_pools.map { |pool| pool[:name] })
+    end
 
-      pools = context.pools.select { |pool| pool[:state] == 'active' }
-      sources = [context.generation, pools.map { |pool| pool.values_at(:name, :dataset) }]
-      return if sources == @collector_sources
+    def pool_sources(context)
+      context.local_pools.map { |pool| pool.values_at(:name, :dataset) }.sort
+    end
 
-      replacement = OsCtl::Lib::Zfs::IOStat.new(pools: pools.map { |pool| pool[:name] })
-      iostat.stop
-      replacement.start
-      @iostat = replacement
-      @host = Top::Host.new(replacement, enable_netif: netif_enabled?, enable_zfs: zfs_enabled?)
-      @collector_sources = sources
+    def host
+      @sampling_thread == Thread.current && @sampling_context ? @sampling_context.host : @host
     end
 
     def candidate_context(snapshot)
@@ -125,38 +143,38 @@ module OsCtl::Cli
         netifs = snapshot[:netifs]
         ct.netifs = if netif_enabled? && managed.include?(ct.ident) && netifs
                       netifs.select { |i| i[:pool] == ct.pool && i[:ctid] == ct.id }.map { |i| Top::Container::NetIf.new(i) }
+                    elsif !managed.include?(ct.ident)
+                      index[ct.ident]&.snapshot&.netifs
                     end
         [ct.ident, ct]
       end
+      local_pools = snapshot[:pools].select { |pool| active.include?(pool[:name]) } +
+                    @local_pools.select { |pool| !active.include?(pool[:name]) && retained.any? { |ct| ct[:pool] == pool[:name] } }
       Context.new(generation: @generation, local_revision: @local_revision, inventory:, catalog:, proofs: @trusted_proofs.dup, managed:, pending:,
-                  pools: snapshot[:pools], subsystems: snapshot[:subsystems] || {}, live: true, candidate: true)
+                  sources: @trusted_sources.dup, pools: snapshot[:pools], local_pools:, known: true,
+                  subsystems: snapshot[:subsystems] || @trusted_subsystems, live: true, candidate: true)
     end
 
     def sample(context)
+      retired_collector = nil
+      previous_subsystems = @subsystems
       @sampling_thread = Thread.current
       @sampling_context = context
       @ended = []
+      @source_changed = false
       @subsystems = context.subsystems
-      @host.pools.replace(context.pools.map { |pool| pool[:name] })
-      key = [context.generation, context.live, context.inventory.map { |ct| ct.values_at(:pool, :id, :state, :init_pid, :group_path, :dataset) },
-             context.pools.map { |pool| pool.values_at(:name, :dataset, :state) }]
-      if @history_key != key
-        @previous = @strict_previous = nil
-        @history_key = key
-      end
+      refresh_collectors(context)
       sweep = acquire
-      if sweep.rows.any? { |id, row| row.start_run && context.proofs[id] != proof_key(row.start_run) }
-        @previous = @strict_previous = nil
-      end
+      validate_sources(sweep, context)
       history = build_history(sweep, {})
+      history.closed = false unless context.known
       complete_roster = context.live && context.pending.empty? && context.managed.sort == context.inventory.map { |ct| ident(ct) }.sort
-      history.closed = false unless complete_roster
       labels = context.catalog.transform_values(&:cpu_package_inuse)
       reason = complete_roster ? strict_verdict(sweep, history, sweep.generation).first : 'retained_inventory'
       frames = MODES.to_h { |mode| [mode, project_partial(sweep, history, {}, labels, mode, reason)] }
       frames.each_value do |frame|
         frame[:containers].reject! { |row| row[:pool] && @ended.include?(ident(row)) }
-        restrict_frame(frame, history, live: context.live, complete: complete_roster, managed: context.managed)
+        restrict_frame(frame, history, live: context.live, complete: complete_roster, managed: context.managed, inventory: context.inventory)
       end
       return false if block_given? && !yield
 
@@ -173,13 +191,20 @@ module OsCtl::Cli
           @trusted_inventory = copy_data(context.inventory.reject { |ct| pruned.include?(ident(ct)) })
           @containers = context.catalog.except(*pruned).values
           rebuild_index
-          @trusted_proofs = context.proofs.except(*pruned)
+          retained = @trusted_inventory.map { |ct| ident(ct) } - context.managed
+          @trusted_proofs = context.proofs.slice(*retained)
+          @trusted_sources = context.sources.slice(*retained)
           history.rows.each do |id, row|
-            @trusted_proofs[id] = proof_key(row.start_run) if context.managed.include?(id)
+            next unless context.managed.include?(id)
+
+            @trusted_proofs[id] = proof_key(row.start_run)
+            @trusted_sources[id] = measurement_sources(row)
           end
           @managed = context.managed
           @pending = context.pending
           @pools = context.pools
+          @local_pools = context.local_pools
+          @known_roster = true
           @trusted_subsystems = context.subsystems
           @monitor_coverage = :active
           @status = { state: 'live', retry_at: nil }
@@ -189,16 +214,27 @@ module OsCtl::Cli
           frame.update(sample_completed_monotonic_ns: completed, measurement_window_completed_monotonic_ns: completed)
         end
         @previous = history
+        @previous_pool_sources = pool_sources(context)
         @strict_previous = complete_roster ? history : nil
         @snapshots = frames
+        @host = context.host
+        if context.collector
+          retired_collector = @iostat
+          @iostat = context.collector
+          context.collector = nil
+          @collector_sources = context.collector_sources
+        end
         # A local proof change is an invalidation, even if the daemon fields
         # have not caught up yet. Unchanged control polls otherwise never sample.
-        @local_revision += 1 if !context.candidate && context.live && !@ended.empty?
+        @local_revision += 1 if !context.candidate && context.live && (!@ended.empty? || @source_changed || !history.closed)
       end
       true
     ensure
+      @subsystems = previous_subsystems
       @sampling_context = nil
       @sampling_thread = nil
+      retired_collector&.stop
+      context.collector&.stop
     end
 
     def sample_inventory
@@ -229,6 +265,8 @@ module OsCtl::Cli
 
       proof = Top::RunIdentity.new(pid: attrs[:init_pid], id: attrs[:id], group_path: attrs[:group_path],
                                    v1: OsCtl::Lib::CGroup.v1?, pid_namespace:, capture_namespaces: true)
+      return [nil, 'invalid_run'] unless proof.pid_namespace_identity && proof.load_namespace
+
       unless context&.candidate && context.managed.include?(ident(attrs))
         expected = context ? context.proofs[ident(attrs)] : sync { @trusted_proofs[ident(attrs)] }
         unless expected && expected == proof_key(proof)
@@ -248,41 +286,64 @@ module OsCtl::Cli
       [proof.ticks, proof.pid_namespace_identity, proof.load_namespace]
     end
 
-    def restrict_frame(frame, history, live:, complete: false, managed: [])
+    def row_identity(row)
+      [super, proof_key(row.start_run)]
+    end
+
+    def measurement_sources(row)
+      measurement = row.measurement
+      { tx: measurement&.netif_sources, rx: measurement&.netif_sources, zfsio: measurement&.dataset_sources }
+    end
+
+    def validate_sources(sweep, context)
+      sweep.rows.each do |id, row|
+        next unless row.measurement
+        next if context.candidate && context.managed.include?(id)
+
+        actual = measurement_sources(row)
+        %i[tx rx zfsio].each do |field|
+          expected = context.sources.dig(id, field)
+          next if expected && expected == actual[field]
+
+          row.measurement.data[field] = nil
+          @source_changed = true if expected != actual[field]
+        end
+      end
+    end
+
+    def source_discontinuity?(field, key, sweep, dataset_changed)
+      super || (field == :zfsio && key.nil? && @previous_pool_sources != pool_sources(@sampling_context))
+    end
+
+    def source_replaced?(field, current, old)
+      return super unless field == :zfsio
+
+      current&.dataset_sources != old&.dataset_sources
+    end
+
+    def project_partial(sweep, ...)
+      super.merge(zfs: sweep.machine.local_zfs_diff(@previous&.machine))
+    end
+
+    def restrict_frame(frame, history, live:, complete: false, managed: [], inventory: nil)
       unless complete
-        frame.update(complete: false, inventory_complete: false, state_counts: nil)
-        frame[:zfs] = nil
-        clear_attribution(frame[:node_totals], :zfsio, history, nil) if frame[:node_totals]
+        frame.update(complete: false, inventory_complete: false, state_counts_approximate: true)
+        if inventory
+          frame[:state_counts] = if @sampling_context.known
+                                   inventory.map do |ct|
+                                     ct[:state] == 'running' && !history.rows.has_key?(ident(ct)) ? 'unknown' : ct[:state]
+                                   end.tally
+                                 end
+        end
         host_row = frame[:containers].find { |row| !row[:pool] }
-        %i[memory nproc cpu_usage cpu_us tx rx zfsio].each { |field| host_row[field] = nil } if host_row
+        host_row[:approximate] = true if host_row
       end
       frame[:invalid_reason] = 'retained_inventory' unless live
       frame[:containers].each do |row|
         next unless row[:pool]
 
         row[:unconfirmed] = !live || !managed.include?(ident(row))
-        next if live && managed.include?(ident(row))
-
-        %i[tx rx zfsio].each { |field| clear_attribution(row, field, history, ident(row)) }
-        # On an asynchronous loss the last displayed rate is no longer current.
-        next if history
-
-        row[:cpu_usage] = nil
-        clear_attribution(row, :cpu_us, nil, ident(row))
-        row.update(cpu_baseline_sequence: nil, cpu_window_started_monotonic_ns: nil)
       end
-      return if live
-
-      frame[:zfs] = nil
-      [frame[:node_totals], *frame[:containers].reject { |row| row[:pool] }].compact.each do |row|
-        %i[tx rx zfsio].each { |field| clear_attribution(row, field, history, nil) }
-      end
-    end
-
-    def clear_attribution(row, field, history, key)
-      row[field] = nil
-      row[:column_windows]&.delete(field)
-      history&.origins&.delete([key, field])
     end
   end
 end
