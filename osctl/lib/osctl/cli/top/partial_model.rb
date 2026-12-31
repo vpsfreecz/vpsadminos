@@ -157,7 +157,8 @@ module OsCtl::Cli
       sync do
         live = index[ident(row)]
         snapshot = @snapshots.fetch(:realtime, {})
-        @monitor_coverage == :active && live&.running? && live.init_pid == row[:init_pid] && live.group_path == row[:group_path] &&
+        @monitor_coverage == :active && actionable_run?(row) && live&.running? &&
+          live.init_pid == row[:init_pid] && live.group_path == row[:group_path] &&
           !dirty?(@changes, :lifecycle, live.ident) && snapshot.fetch(:containers, []).any? do |ct|
             ct.values_at(:pool, :id, :group_path, :init_pid, :init_start_time_ticks, :run_verified) ==
               row.values_at(:pool, :id, :group_path, :init_pid, :init_start_time_ticks, :run_verified)
@@ -166,6 +167,11 @@ module OsCtl::Cli
     end
 
     protected
+
+    # Called under the final action-validation lock after local proof acquisition.
+    def actionable_run?(_row)
+      true
+    end
 
     # The final fence only adjusts already prepared rows and histories. No
     # collector or projection runs here, regardless of incoming event rate.
@@ -490,6 +496,10 @@ module OsCtl::Cli
                   population_matches: !!population_matches, closed: !!closed, origins: {})
     end
 
+    def row_identity(row)
+      row.identity
+    end
+
     def dirty?(changes, type, key = nil)
       changes[[type, nil]] || changes[[type, key]]
     end
@@ -517,7 +527,7 @@ module OsCtl::Cli
       reason = host_delta_error(sweep.machine.current_cpu, previous.machine.current_cpu, wall: true)
       reason ||= history.rows.each_value.lazy.filter_map do |row|
         old = previous.rows[row.ct.ident]
-        if !old || old.identity != row.identity || dirty?(sweep.between, :lifecycle, row.ct.ident)
+        if !old || row_identity(old) != row_identity(row) || dirty?(sweep.between, :lifecycle, row.ct.ident)
           'initial_baseline'
         else
           row.measurement.delta_error(old.measurement)
@@ -647,7 +657,7 @@ module OsCtl::Cli
       row_data.update(gauges(measurement))
       add_gauge_errors(row_data, measurement)
       previous = @previous&.rows&.[](key)
-      previous = nil unless previous&.identity == row.identity && !dirty?(sweep.between, :lifecycle, key)
+      previous = nil unless previous && row_identity(previous) == row_identity(row) && !dirty?(sweep.between, :lifecycle, key)
       old = previous&.measurement
       elapsed = interval(measurement, old)
       cpu_error ||= cpu_pair_error(measurement, old, elapsed)
@@ -787,7 +797,7 @@ module OsCtl::Cli
       residual = { id: '[host]', pool: nil, init_pid: nil, init_start_time_ticks: nil,
                    cpu_limit: nil, memory_limit: nil, loadavg: node[:loadavg], column_windows: {} }
       roster_compatible = @previous&.closed && sweep.between.keys.none? { |type, _| type == :lifecycle } &&
-                          @previous.rows.values.map(&:identity).sort == history.rows.values.map(&:identity).sort
+                          @previous.rows.values.map { |row| row_identity(row) }.sort == history.rows.values.map { |row| row_identity(row) }.sort
       %i[memory nproc cpu_usage cpu_us tx rx zfsio].each do |field|
         next unless history.closed && node[field] && rows.all? { |row| row[field] }
         next if !%i[memory nproc].include?(field) && !roster_compatible

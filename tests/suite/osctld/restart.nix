@@ -5,11 +5,99 @@ import ../../make-test.nix (
       require 'io/console'
       require 'json'
       require 'pty'
+      require 'strscan'
+
+      # Only accept a fresh clear-delimited redraw, and retain its terminal
+      # coordinates. Removing CSI bytes alone cannot prove footer placement.
+      class TerminalFrame
+        def initialize(height, width)
+          @height, @width = height, width
+          @rows = Array.new(height) { Array.new(width, ' ') }
+          @row = @column = 0
+          @saved = [0, 0]
+          @last = ' '
+        end
+
+        def render(bytes)
+          input = StringScanner.new(bytes.dup.force_encoding('UTF-8').scrub)
+          until input.eos?
+            if (sequence = input.scan(/\e\[[0-?]*[ -\/]*[@-~]/))
+              control(sequence)
+            elsif input.scan(/\e[()][0-9A-Za-z]|\e[=>]/)
+              # Character-set and keypad modes do not change coordinates.
+            elsif input.scan(/\e7/)
+              @saved = [@row, @column]
+            elsif input.scan(/\e8/)
+              @row, @column = @saved
+            else
+              char = input.getch
+              case char
+              when "\r" then @column = 0
+              when "\n" then @row = [@row + 1, @height - 1].min
+              when "\b" then @column = [@column - 1, 0].max
+              when "\t" then @column = [(@column / 8 + 1) * 8, @width - 1].min
+              else write(char) if char >= ' '
+              end
+            end
+          end
+          @rows.map { |row| row.join.rstrip }
+        end
+
+        def write(char)
+          if @column >= @width
+            @column = 0
+            @row = [@row + 1, @height - 1].min
+          end
+          @rows[@row][@column] = char
+          @column += 1
+          @last = char
+        end
+
+        def control(sequence)
+          values = sequence[2...-1].split(';').map(&:to_i)
+          count = [values.fetch(0, 1), 1].max
+          case sequence[-1]
+          when 'H', 'f'
+            @row = count - 1
+            @column = [values.fetch(1, 1), 1].max - 1
+          when 'A' then @row -= count
+          when 'B' then @row += count
+          when 'C' then @column += count
+          when 'D' then @column -= count
+          when 'G', '`' then @column = count - 1
+          when 'd' then @row = count - 1
+          when 'b' then count.times { write(@last) }
+          when 'X' then (@column...[@column + count, @width].min).each { |column| @rows[@row][column] = ' ' }
+          when 'K'
+            range = case values.fetch(0, 0)
+                    when 1 then 0..[@column, @width - 1].min
+                    when 2 then 0...@width
+                    else @column...@width
+                    end
+            range.each { |column| @rows[@row][column] = ' ' }
+          when 'J'
+            if values.fetch(0, 0) == 2
+              @rows = Array.new(@height) { Array.new(@width, ' ') }
+            else
+              (@row...@height).each do |row|
+                first = row == @row ? @column : 0
+                (first...@width).each { |column| @rows[row][column] = ' ' }
+              end
+            end
+          when 'm', 'h', 'l', 'r', 't'
+            # Attributes, modes and the scrolling region do not move the cursor.
+          else raise "unsupported terminal control: #{sequence.inspect}"
+          end
+          @row = @row.clamp(0, @height - 1)
+          @column = @column.clamp(0, @width)
+        end
+      end
 
       base = ARGV.fetch(0)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
       command = 'stty cols 75 rows 12; exec osctl ct top --rate 10 --no-processes --no-zfs --no-netif'
       status = nil
+      dimensions = [12, 75]
       PTY.spawn({ 'TERM' => 'xterm' }, 'sh', '-c', command) do |reader, writer, pid|
         File.write("#{base}.pid", pid.to_s)
         previous = nil
@@ -43,10 +131,10 @@ import ../../make-test.nix (
               elsif pending && frame_started && !screen.empty?
                 # Only a new clear-delimited frame can acknowledge an input.
                 # Keep binary bytes until idle, including split UTF-8/escapes.
-                plain = screen.dup.force_encoding('UTF-8').scrub
-                  .gsub(/\e\[[0-?]*[ -\/]*[@-~]/, "").gsub(/\e[()][0-9A-Za-z]/, "")
+                rows = TerminalFrame.new(*dimensions).render(screen)
+                plain = rows.join("\n")
                 frame_number += 1
-                frame = { sequence: pending, number: frame_number, screen: plain }
+                frame = { sequence: pending, number: frame_number, screen: plain, rows:, dimensions: }
                 File.write("#{base}.screen.tmp", plain)
                 File.rename("#{base}.screen.tmp", "#{base}.screen")
                 File.write("#{base}.frame.tmp", JSON.generate(frame))
@@ -71,7 +159,8 @@ import ../../make-test.nix (
                   screen = +"".b
                   frame_started = false
                   if key == 'wide' || key == 'compact'
-                    writer.winsize = key == 'wide' ? [24, 140] : [12, 75]
+                    dimensions = key == 'wide' ? [24, 140] : [12, 75]
+                    writer.winsize = dimensions
                     Process.kill('WINCH', pid)
                   else
                     writer.write(key)
@@ -502,6 +591,12 @@ import ../../make-test.nix (
           job[:pending_input] = nil
           job[:last_frame] = frame.fetch('number')
           screen = frame.fetch('screen')
+          rows = frame.fetch('rows')
+          footer = rows.last
+          fail 'ct top footer page is not on the last line' unless footer.match?(/\[\d+-\d+\/\d+\]$/)
+          notice = /osctld:|retry \d+s|pool(?:s)? pending|CT unconfirmed|readiness unknown/
+          fail 'ct top status escaped the last-line footer' if rows[0...-1].any? { |row| row.match?(notice) }
+          fail 'ct top static unconfirmed legend remains' if screen.include?('? unconfirmed')
           # All three node loads must remain visible, including at 75x12.
           loads = /load(?:avg| average)\s+\d+\.\d+,\s*\d+\.\d+,\s*\d+\.\d+/
           next screen if screen.match?(loads) && predicate.call(screen)
@@ -646,7 +741,7 @@ import ../../make-test.nix (
           init_pid = machine.osctl_json("ct show #{ctid}").fetch('init_pid')
           with_top_terminal do |job|
             wait_tui_screen(job, name: 'initial confirmed compact frame') do |screen|
-              screen.include?(label) && !screen.include?('osctld:')
+              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
             end
             _, top_pid = machine.succeeds("cat #{job[:base]}.pid")
 
@@ -693,15 +788,15 @@ import ../../make-test.nix (
             machine.succeeds('osctl pool import tank')
             wait_osctld_ready
             wait_tui_screen(job, name: 'delayed import confirms the retained row') do |screen|
-              screen.include?(label) && !screen.include?('osctld:')
+              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
             end
             wait_tui_screen(job, name: '140x24 confirmed frame and footer', key: 'wide') do |screen|
               screen.include?('load average') && screen.include?('Selected container:') &&
-                screen.include?(label) && !screen.include?('osctld:')
+                screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
             end
             wait_tui_screen(job, name: '75x12 confirmed return before abrupt restart', key: 'compact') do |screen|
-              screen.include?('loadavg') && !screen.include?('Selected container:') &&
-                screen.include?(label) && !screen.include?('osctld:')
+              screen.include?('loadavg') && screen.lines.last.include?('Selected container:') &&
+                screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
             end
 
             # Keep runit down after SIGKILL so the retry is observable.
@@ -713,7 +808,7 @@ import ../../make-test.nix (
             machine.succeeds('sv -w 60 start osctld')
             wait_osctld_ready
             wait_tui_screen(job, name: 'abrupt restart recovers confirmed row') do |screen|
-              screen.include?(label) && !screen.include?('osctld:')
+              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
             end
             expect(machine.osctl_json("ct show #{ctid}").fetch('init_pid')).to eq(init_pid)
             machine.succeeds("test $(cat #{job[:base]}.pid) = #{top_pid.strip}; kill -0 #{top_pid.strip}")

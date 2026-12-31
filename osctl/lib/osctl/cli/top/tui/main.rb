@@ -235,7 +235,7 @@ module OsCtl::Cli::Top
         header_labels: [
           ['Container ID'],
           [''],
-          ['? unconfirmed']
+          ['']
         ],
         row_fmt: ['%-14s'],
         row_values: proc do |ct|
@@ -456,22 +456,20 @@ module OsCtl::Cli::Top
       Curses.addstr(title)
 
       i = status_bar(1, t, procs_stats, data)
-      Curses.setpos(i, 0)
-      Curses.clrtoeol
-      notice, column = connection_notice(title.length)
-      if notice
-        Curses.setpos(column ? 0 : i, column || 0)
-        Curses.addstr(notice)
+      if Curses.lines >= MIN_STATS_LINES
+        Curses.setpos(i, 0)
+        Curses.clrtoeol
+        i += 1
       end
 
       Curses.attron(Curses.color_pair(1))
-      i = header(i + 1)
+      i = header(i)
       j = 0
       Curses.attroff(Curses.color_pair(1))
 
       ct_count = @containers.length
       @view_offset, view_ct_count, @view_page_max, @view_page =
-        view_window(ct_count, Curses.lines - stats_rows - i, view_page)
+        view_window(ct_count, Curses.lines - [stats_rows, 1].max - i, view_page)
       shown_ct_count = [view_ct_count, ct_count - @view_offset].min
       visible = @containers[@view_offset, shown_ct_count]
       @current_row = visible.index { |ct| row_key(ct) == @selection_key } if @selection_key
@@ -497,16 +495,17 @@ module OsCtl::Cli::Top
         i += 1
         j += 1
 
-        break if i >= (Curses.lines - stats_rows)
+        break if i >= (Curses.lines - [stats_rows, 1].max)
       end
 
       stats(data, [@view_offset, shown_ct_count, ct_count]) if Curses.lines >= MIN_STATS_LINES
+      footer([@view_offset, shown_ct_count, ct_count])
 
       Curses.refresh
     end
 
-    # Never make room for a notice by shortening the three node load averages.
-    def connection_notice(title_length)
+    # Status is sampled on every redraw, independently of held measurements.
+    def connection_notice
       status = model_thread.connection_status
       text = if status[:state] == 'live'
                if status[:pending] > 0
@@ -522,13 +521,7 @@ module OsCtl::Cli::Top
              else
                status[:state]
              end
-      return [nil, nil] unless text
-
-      ["osctld: #{text}", text].each do |candidate|
-        column = Curses.cols - candidate.length - 1
-        return [candidate, column] if column > title_length
-      end
-      ["osctld: #{text}"[0, Curses.cols - 1], nil]
+      "osctld: #{text}" if text
     end
 
     def view_window(ct_count, row_count, page)
@@ -629,7 +622,7 @@ module OsCtl::Cli::Top
 
       if model_thread.zfs_enabled?
         # ZFS ARC
-        arc = data[:zfs] && data[:zfs][:arcstats][:arc]
+        arc = data.dig(:zfs, :arcstats, :arc)
 
         Curses.setpos(pos += 1, 0)
         Curses.addstr('ARC:    ')
@@ -641,16 +634,16 @@ module OsCtl::Cli::Top
           Curses.addstr(' c,    ')
           bold { Curses.addstr(format('%8s', humanize_data(arc[:size]))) }
           Curses.addstr(compact? ? ' s, ' : ' size, ')
-          bold { Curses.addstr(format('%8.2f', format_percent(arc[:hit_rate]))) }
+          bold { Curses.addstr(arc[:hit_rate] ? format('%8.2f', format_percent(arc[:hit_rate])) : format('%8s', '-')) }
           Curses.addstr(compact? ? ' hit, ' : ' hitrate, ')
-          bold { Curses.addstr(format('%6d', arc[:misses])) }
+          bold { Curses.addstr(arc[:misses] ? format('%6d', arc[:misses]) : format('%6s', '-')) }
           Curses.addstr(compact? ? ' mis' : ' missed ')
 
         else
           Curses.addstr('calculating')
         end
 
-        l2arc = data[:zfs] && data[:zfs][:arcstats][:l2arc]
+        l2arc = data.dig(:zfs, :arcstats, :l2arc)
 
         if l2arc && l2arc[:size] > 0
           Curses.setpos(pos += 1, 0)
@@ -660,9 +653,9 @@ module OsCtl::Cli::Top
           Curses.addstr(' size, ')
           bold { Curses.addstr(format('%8s', humanize_data(l2arc[:asize]))) }
           Curses.addstr(' asize,')
-          bold { Curses.addstr(format('%8.2f', humanize_data(l2arc[:hit_rate]))) }
+          bold { Curses.addstr(l2arc[:hit_rate] ? format('%8.2f', humanize_data(l2arc[:hit_rate])) : format('%8s', '-')) }
           Curses.addstr(' hitrate, ')
-          bold { Curses.addstr(format('%6d', l2arc[:misses])) }
+          bold { Curses.addstr(l2arc[:misses] ? format('%6d', l2arc[:misses]) : format('%6s', '-')) }
           Curses.addstr(' missed ')
         end
 
@@ -670,13 +663,20 @@ module OsCtl::Cli::Top
 
       # Containers
       Curses.setpos(pos += 1, 0)
-      Curses.addstr('Containers: ')
+      Curses.addstr(data[:state_counts_approximate] ? 'Containers:~' : 'Containers: ')
       counts = data[:state_counts]
-      %w[total starting running stopping stopped].each_with_index do |state, i|
+      states = %w[total starting running stopping stopped]
+      states << 'unknown' if counts && counts.fetch('unknown', 0) > 0
+      labels = if states.include?('unknown') && compact?
+                 %w[total start run stopng stop unk]
+               else
+                 states
+               end
+      states.each_with_index do |state, i|
         count = counts && (state == 'total' ? counts.values.sum : counts.fetch(state, 0))
         bold { Curses.addstr(format('%3s', count || '-')) }
-        Curses.addstr(" #{state}")
-        Curses.addstr(', ') if i < 4
+        Curses.addstr(" #{labels[i]}")
+        Curses.addstr(', ') if i < states.length - 1
       end
 
       @status_bar_cols += pos - orig_pos + 1
@@ -726,7 +726,12 @@ module OsCtl::Cli::Top
            (m.name == 'zfsio' && ct[:zfsio].nil?) || (m.name == 'loadavg' && ct[:loadavg].nil?)
           ['-'] * m.row_fmt.length
         else
-          m.row_values.call(ct)
+          values = m.row_values.call(ct)
+          if ct[:approximate] && m.name != 'loadavg'
+            values.map { |value| value.to_s == '-' ? value : "~#{value}" }
+          else
+            values
+          end
         end
       end.flatten)
     end
@@ -830,40 +835,53 @@ module OsCtl::Cli::Top
       Curses.setpos(Curses.lines - pos, 0)
       pos -= 1
       Curses.addstr('─' * Curses.cols)
-      Curses.setpos(Curses.lines - pos, 0)
+    end
 
-      search_msg = nil
-
-      fill_row do
-        if search_in_focus? || search_active?
-          search_msg = "Search: #{search_string}"
-          Curses.addstr(search_msg)
-          next
-        end
-
-        Curses.addstr('Selected container: ')
-
-        if @current_row && (ct = @containers[@view_offset + @current_row])
-          if ct[:id] == '[host]'
-            Curses.addstr('host system')
-          else
-            Curses.addstr("#{ct[:pool]}:#{ct[:id]}")
-          end
-        else
-          Curses.addstr('none')
-        end
-      end
-
+    def footer(ct_view)
+      row = Curses.lines - 1
+      Curses.setpos(row, 0)
+      Curses.clrtoeol
       offset, view_count, ct_count = ct_view
       view_from = view_count > 0 ? offset + 1 : 0
       page = format('[%d-%d/%d]', view_from, offset + view_count, ct_count)
-
-      Curses.setpos(Curses.lines - pos, Curses.cols - page.length)
+      page_column = Curses.cols - page.length
+      available = [page_column - 1, 0].max
+      notice = connection_notice
+      searching = search_in_focus? || (search_string && search_active?)
+      left = if searching
+               short_notice = notice&.delete_prefix('osctld: ')&.sub(/(?:pool )?readiness unknown/, 'unknown')
+               budget = notice ? (available - short_notice.length - 2).clamp(9, [available / 3, 9].max) : available
+               tail = search_string.to_s.chars.last([budget - 9, 0].max).join
+               "Search: #{tail}"
+             elsif !notice
+               ct = @current_row && @containers[@view_offset + @current_row]
+               selected = if !ct
+                            'none'
+                          elsif ct[:id] == '[host]'
+                            'host system'
+                          else
+                            "#{ct[:pool]}:#{ct[:id]}"
+                          end
+               "Selected container: #{selected}"[0, available]
+             end
+      Curses.addstr(left) if left
+      if notice
+        first = left ? left.length + 2 : 0
+        room = [available - first, 0].max
+        notice = notice.delete_prefix('osctld: ') if notice.length > room
+        if notice.length > room && notice.include?('readiness unknown')
+          notice = notice.sub(/(?:pool )?readiness unknown/, 'unknown')
+        end
+        message = notice[0, room]
+        column = first + [((room - message.length) / 2), 0].max
+        Curses.setpos(row, column)
+        bold { Curses.addstr(message) }
+      end
+      Curses.setpos(row, page_column)
       Curses.addstr(page)
-
       return unless search_in_focus?
 
-      Curses.setpos(Curses.lines - pos, search_msg.length)
+      Curses.setpos(row, left.length)
     end
 
     def get_data

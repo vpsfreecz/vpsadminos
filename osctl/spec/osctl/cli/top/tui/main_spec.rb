@@ -203,11 +203,11 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     expect(Curses).to have_received(:addstr).with('osctld: retry')
   end
 
-  it 'fits notices only after the complete title and otherwise uses the existing spacer' do
+  it 'returns status text without choosing a title or spacer position' do
     setup_screen(netif: false, zfs: false)
-    [[120, 75, 'osctld: retry', 106], [91, 80, 'retry', 85], [75, 70, 'osctld: retry', nil]].each do |width, title, text, col|
+    [120, 91, 75].each do |width|
       allow(Curses).to receive(:cols).and_return(width)
-      expect(screen.send(:connection_notice, title)).to eq([text, col])
+      expect(screen.send(:connection_notice)).to eq('osctld: retry')
     end
   end
 
@@ -216,12 +216,12 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     status = { state: 'retry', retry_at: 20.0, pending: 0, unconfirmed: 0 }
     allow(screen.send(:model_thread)).to receive(:connection_status) { status }
     allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(17.2, 18.2)
-    expect(screen.send(:connection_notice, 40).first).to eq('osctld: retry 3s')
-    expect(screen.send(:connection_notice, 40).first).to eq('osctld: retry 2s')
+    expect(screen.send(:connection_notice)).to eq('osctld: retry 3s')
+    expect(screen.send(:connection_notice)).to eq('osctld: retry 2s')
     status.update(state: 'live', retry_at: nil)
-    expect(screen.send(:connection_notice, 40)).to eq([nil, nil])
+    expect(screen.send(:connection_notice)).to be_nil
     status[:pending] = 2
-    expect(screen.send(:connection_notice, 110)).to eq(['osctld: 2 pools pending', nil])
+    expect(screen.send(:connection_notice)).to eq('osctld: 2 pools pending')
   end
 
   it 'preserves all node loads through compact/wide redraws and clears old notices' do
@@ -247,7 +247,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       expect(title).to include('1.23', '4.56', '7.89')
       expect(title.length).to be < width
       notice_at, = writes.find { |_, text| text.include?('1 pool pending') }
-      expect(notice_at.first == 0 ? notice_at.last > title.length : notice_at.last == 0).to be(true)
+      expect(notice_at.first).to eq(11)
 
       status[:pending] = 0
       writes.clear
@@ -260,6 +260,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
 
   it 'renders the 24-row footer and page without stdin, preserving the search cursor' do
     setup_screen(netif: false, zfs: false)
+    allow(screen.send(:model_thread)).to receive(:connection_status).and_return(state: 'live', pending: 0, unconfirmed: 0)
     allow(Curses).to receive_messages(cols: 140, lines: 24, attron: nil, attroff: nil, color_pair: 0)
     events = []
     position = nil
@@ -287,11 +288,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       footer = events.drop(events.index([:clear, [23, 0]]))
       expect(footer.first).to eq([:clear, [23, 0]])
       if search.empty?
-        expected = [
-          [:text, [23, 0], 'Selected container: '],
-          [:text, [23, 0], "tank:ct#{offset}"]
-        ]
-        expect(footer[1..2]).to eq(expected)
+        expect(footer[1]).to eq([:text, [23, 0], "Selected container: tank:ct#{offset}"])
       else
         expect(footer[1]).to eq([:text, [23, 0], 'Search: ct'])
         expect(footer[-2]).to eq([:position, [23, 'Search: ct'.length]])
@@ -326,7 +323,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
         at, notice = writes.find { |_, text| text.include?(reason) }
         expect(notice).to include("#{reason}; retry #{3 - index}s; verify imports, relaunch")
         expect(notice.length).to be < width
-        expect(at.first == 0 ? at.last > title.length : at.last == 0).to be(true)
+        expect(at.first).to eq(11)
       end
     end
   end
@@ -359,7 +356,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       writes.clear
       screen.send(:render, Time.at(1), nil, { containers: rows, loadavg: [1, 2, 3] })
       expect(writes.any? { |_, text| text.include?('1 pool pending') }).to be(true)
-      expect(writes.any? { |_, text| text.include?('? unconfirmed') }).to be(true)
+      expect(writes.any? { |_, text| text.include?('? unconfirmed') }).to be(false)
       expect(writes.map(&:last)).to include('confirmed      ', '?abcdefghijk.. ', '?pending       ')
       row_at, = writes.find { |_, text| text == '?abcdefghijk.. ' }
       rendered = writes.select { |at, _| at == row_at }.map(&:last).join
@@ -379,6 +376,110 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       expect(screen.instance_variable_get(:@highlighted_cts)).to eq([selection])
       expect(retained[:id]).to eq('abcdefghijklmnop')
     end
+  end
+
+  it 'preserves table capacity in every connection state and across the short/tall boundary' do
+    setup_screen(netif: true, zfs: true)
+    status = { state: 'retry', retry_at: nil, pending: 0, unconfirmed: 0 }
+    allow(screen.send(:model_thread)).to receive(:connection_status) { status }
+    allow(Curses).to receive_messages(setpos: nil, clrtoeol: nil, addstr: nil, refresh: nil, attron: nil, attroff: nil, color_pair: 0)
+    rows = 30.times.map { |i| { id: "ct#{i}" } }
+    screen.instance_variable_set(:@containers, rows)
+    screen.instance_variable_set(:@enable_procs, true)
+    screen.instance_variable_set(:@highlighted_cts, [])
+    screen.instance_variable_set(:@view_page, 0)
+    shown = []
+    allow(screen).to receive(:print_row) { |ct| shown << ct }
+    [[75, 12, 3], [80, 24, 10], [140, 24, 8], [140, 30, 14], [75, 17, 8], [75, 18, 4], [75, 17, 8]].each do |width, height, capacity|
+      allow(Curses).to receive_messages(cols: width, lines: height)
+      screen.instance_variable_set(:@header, nil)
+      screen.instance_variable_set(:@modules, nil)
+      %w[retry syncing live].each do |state|
+        status[:state] = state
+        shown.clear
+        screen.send(:render, Time.at(1), Hash.new(0), { containers: rows, loadavg: [1, 2, 3] })
+        expect(shown.size).to eq(capacity), "#{width}x#{height} #{state}: #{shown.size} slots, expected #{capacity}"
+        expect(screen.send(:max_rows)).to eq(capacity)
+      end
+    end
+    screen.instance_variable_set(:@enable_procs, false)
+    allow(screen.send(:model_thread)).to receive_messages(netif_enabled?: false, zfs_enabled?: false, iostat_enabled?: false)
+    screen.instance_variable_set(:@header, nil)
+    screen.instance_variable_set(:@modules, nil)
+    allow(Curses).to receive_messages(cols: 75, lines: 12)
+    shown.clear
+    screen.send(:render, Time.at(1), Hash.new(0), { containers: rows })
+    expect(shown.size).to eq(5)
+    expect(screen.send(:max_rows)).to eq(5)
+  end
+
+  it 'shares a cleared footer with a bounded search tail and page while status changes on held data' do
+    setup_screen(netif: false, zfs: false)
+    status = { state: 'pool readiness unknown', retry_at: 20, pending: 0, unconfirmed: 1 }
+    allow(screen.send(:model_thread)).to receive(:connection_status) { status }
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(17)
+    allow(Curses).to receive_messages(attron: nil, attroff: nil, color_pair: 0)
+    screen.instance_variable_set(:@paused, true)
+    screen.instance_variable_set(:@search_input, true)
+    search = 'very-long-search-' * 10
+    screen.instance_variable_set(:@search_string, search)
+    position = nil
+    writes = []
+    clears = []
+    allow(Curses).to receive(:setpos) { |row, col| position = [row, col] }
+    allow(Curses).to receive(:addstr) { |text| writes << [position, text] }
+    allow(Curses).to receive(:clrtoeol) { clears << position }
+    [[75, 12], [140, 24], [75, 17], [140, 18]].each do |width, height|
+      allow(Curses).to receive_messages(cols: width, lines: height)
+      writes.clear
+      clears.clear
+      screen.send(:footer, [10, 5, 30])
+      expect(clears).to eq([[height - 1, 0]])
+      left = writes.first.last
+      expect(left).to start_with('Search: ')
+      expect(search).to end_with(left.delete_prefix('Search: '))
+      expect(writes.map(&:last).join).to include('retry 3s', 'verify imports, relaunch')
+      expect(writes.last).to eq([[height - 1, width - '[11-15/30]'.length], '[11-15/30]'])
+      expect(position).to eq([height - 1, left.length])
+      writes.each_cons(2) { |(a, text), (b, _)| expect(a.last + text.length).to be < b.last }
+      expect(screen.instance_variable_get(:@search_string)).to eq(search)
+      expect(screen.send(:paused?)).to be(true)
+    end
+    status.update(state: 'live', retry_at: nil, unconfirmed: 0)
+    screen.instance_variable_set(:@search_input, false)
+    screen.instance_variable_set(:@search_string, '')
+    screen.instance_variable_set(:@containers, [])
+    writes.clear
+    screen.send(:footer, [0, 0, 0])
+    expect(writes.map(&:last).join).to include('Selected container: none')
+    expect(writes.map(&:last).join).not_to include('osctld', 'retry', 'unconfirmed')
+  end
+
+  it 'marks retained counts and residuals approximate without changing independent node totals' do
+    setup_screen(netif: false, zfs: false)
+    allow(Curses).to receive_messages(cols: 75, setpos: nil, attron: nil, attroff: nil)
+    text = []
+    allow(Curses).to receive(:addstr) { |value| text << value }
+    screen.send(:status_bar, 1, Time.at(1), nil, { state_counts_approximate: true, state_counts: { 'running' => 1, 'unknown' => 1 } })
+    counts = text.join.split('Containers:~').last
+    expect(counts).to include('  2 total', '  1 run', '  1 unk')
+    expect(counts.length + 'Containers:~'.length).to be <= 75
+    text.clear
+    screen.instance_variable_set(:@sort_index, 0)
+    screen.send(:print_row, { id: '[host]', approximate: true, memory: 1024, nproc: 3, cpu_usage: 10, loadavg: [1, 2, 3] })
+    expect(text.join).to include('~1.0K', '~3', '~10')
+    expect(text.join).not_to include('~1.00')
+  end
+
+  it 'renders available ARC gauges while rate counters are warming after a gap' do
+    setup_screen(netif: false, zfs: true)
+    allow(Curses).to receive_messages(setpos: nil, attron: nil, attroff: nil)
+    text = []
+    allow(Curses).to receive(:addstr) { |value| text << value }
+    arcstats = { arc: { c_max: 100, c: 80, size: 70, hit_rate: nil, misses: nil },
+                 l2arc: { size: 60, asize: 50, hit_rate: nil, misses: nil } }
+    expect { screen.send(:status_bar, 1, Time.at(1), nil, { zfs: { arcstats: } }) }.not_to raise_error
+    expect(text.join).to include('ARC:', 'L2ARC:', '70', '60', '-')
   end
 
   it 'renders incomplete null core and optional row values as unknown' do

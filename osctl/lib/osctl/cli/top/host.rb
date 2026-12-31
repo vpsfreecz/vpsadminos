@@ -58,10 +58,11 @@ module OsCtl::Cli
     attr_reader :pools, :objsets, :netif_stats, :cpu_error, :current_cpu
 
     # @param iostat_reader [OsCtl::Lib::Zfs::IOStat, nil]
-    def initialize(iostat_reader, enable_netif: true, enable_zfs: true)
+    def initialize(iostat_reader, enable_netif: true, enable_zfs: true, independent_zfs: false)
       super({ id: '[host]', pool: nil, group_path: '', state: 'running' },
             enable_netif:, enable_zfs:)
       @iostat_reader = iostat_reader
+      @independent_zfs = independent_zfs
       @pools = []
       @current_cpu = nil
       @zfs_sample = nil
@@ -112,6 +113,19 @@ module OsCtl::Cli
       nil
     end
 
+    # Interactive node sources are independent: an ARC gap must not hide a
+    # healthy iostat reader (and vice versa). JSON keeps zfs_diff's contract.
+    def local_zfs_diff(previous)
+      current = zfs_sample || {}
+      old = previous&.zfs_sample || {}
+      iostat = begin
+        current[:iostat] && get_iostat(current[:iostat])
+      rescue StandardError
+        nil
+      end
+      { arcstats: local_arcstats(current[:arcstats], old[:arcstats]), iostat: }
+    end
+
     def snapshot
       copy = super
       copy.instance_variable_set(:@pools, @pools.dup)
@@ -133,9 +147,26 @@ module OsCtl::Cli
     end
 
     def measure_zfs
-      @zfs_sample = { arcstats: Top::ArcStats.new, iostat: iostat_reader && iostat_reader.current_all }
-    rescue StandardError
-      @zfs_sample = nil
+      unless @independent_zfs
+        begin
+          @zfs_sample = { arcstats: Top::ArcStats.new, iostat: iostat_reader && iostat_reader.current_all }
+        rescue StandardError
+          @zfs_sample = nil
+        end
+        return
+      end
+
+      arcstats = begin
+        Top::ArcStats.new
+      rescue StandardError
+        nil
+      end
+      iostat = begin
+        iostat_reader && iostat_reader.current_all
+      rescue StandardError
+        nil
+      end
+      @zfs_sample = { arcstats:, iostat: }
     end
 
     def measure_objsets
@@ -169,6 +200,40 @@ module OsCtl::Cli
           misses: current.l2_misses(previous)
         }
       }
+    end
+
+    def local_arcstats(current, previous)
+      return unless current
+
+      arc_pair = arc_counter_pair?(current, previous, :hits, :misses)
+      l2_pair = arc_counter_pair?(current, previous, :l2_hits, :l2_misses)
+      {
+        arc: {
+          c_max: current.c_max,
+          c: current.c,
+          size: current.size,
+          hit_rate: arc_pair ? current.hit_rate(previous) : nil,
+          misses: arc_pair ? current.misses(previous) : nil
+        },
+        l2arc: {
+          size: current.l2_size,
+          asize: current.l2_asize,
+          hit_rate: l2_pair ? current.l2_hit_rate(previous) : nil,
+          misses: l2_pair ? current.l2_misses(previous) : nil
+        }
+      }
+    rescue StandardError
+      nil
+    end
+
+    def arc_counter_pair?(current, previous, *keys)
+      previous && keys.all? do |key|
+        value = current.public_send(key)
+        prior = previous.public_send(key)
+        value.is_a?(Numeric) && prior.is_a?(Numeric) && prior >= 0 && value >= prior
+      end
+    rescue StandardError
+      false
     end
 
     def get_iostat(current)

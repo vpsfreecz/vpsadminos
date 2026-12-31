@@ -249,18 +249,26 @@ cumulative total for that counter starts over. Press `m` to switch modes.
 One missing reading does not hide other containers or their measurements. A
 `-` means the reading is unavailable, for example while a newly started
 container is waiting for a second CPU reading. In the totals, `~` marks a
-measured subtotal that excludes missing contributors. It is not an estimate
-of the full total.
+measured value with missing contributors or an unconfirmed container roster.
+It does not estimate missing usage.
 
 If the connection to osctld is lost, the interactive view keeps the last known
-containers and reconnects automatically. A status notice shows the retry delay or
-pools waiting to become active. Node load averages remain visible and keep
-updating unless the display is paused. Local memory, process and load readings
-can continue for a container whose running instance can still be verified.
-CPU usage needs a fresh pair of readings; unavailable measurements show `-`.
+containers and reconnects automatically. The last-line footer shows the retry
+delay or pools waiting to become active, including while the display is paused.
+Node load averages remain visible and keep updating unless the display is paused.
+Local CPU, memory, process, load, network and ZFS readings continue when the
+running instance and the relevant local sources can still be verified. Losing
+the connection alone does not reset rate windows or cumulative totals. A missing
+reading, changed source or reset counter affects only the dependent measurements;
+rates need two compatible readings and unavailable measurements show `-`.
+
 Retained containers are marked with `?` and cannot be entered until osctld has
-rediscovered them. Containers from missing or inactive
-pools are not removed just because osctld has restarted.
+rediscovered them. Retained state counts (`Containers:~`) and host-minus-container
+readings (`~`) are approximate because the roster is not yet confirmed. A retained
+running instance that cannot be verified counts as unknown, not stopped. The
+independently measured node totals remain available. Containers from missing or
+inactive pools are not removed just because osctld has restarted. Once the
+containers are rediscovered, the retained markers disappear.
 
 If the status says that readiness is unknown, the daemon may be too old to
 report it. Verify that the expected pools have imported, then relaunch

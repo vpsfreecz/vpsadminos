@@ -1978,11 +1978,19 @@ transfer and start again.
 
   The interactive view reconnects automatically and retains the last known
   containers while osctld is unavailable or their pools are not active yet.
-  Local readings continue only for a verified running instance, with a fresh
-  CPU baseline. Unavailable readings show `-`. Retained containers are marked
-  with `?` and cannot be entered until rediscovered. The connection status
-  is updated even while the display is paused or uses a slow refresh rate.
-  Node load averages remain visible and keep updating unless the display is paused.
+  Local CPU, memory, process, load, network and ZFS readings continue for a
+  verified running instance and unchanged local sources. A connection loss
+  alone does not reset rate windows or cumulative totals. Missing readings,
+  changed sources and reset counters affect only dependent measurements;
+  rates require two compatible readings. Unavailable readings show `-`.
+  Retained containers are marked with `?` and cannot be entered until
+  rediscovered. Retained state counts (`Containers:~`) and host-minus-container
+  readings (`~`) are approximate; an unverifiable retained running instance
+  counts as unknown, not stopped. Independent node totals remain available.
+  The last-line footer shows connection status, even while the display is
+  paused or uses a slow refresh rate. Retained markers clear on rediscovery.
+  Node load averages remain visible and keep updating unless the display is
+  paused.
   If daemon or pool readiness is unknown, verify pool imports and relaunch
   `osctl ct top`.
 
