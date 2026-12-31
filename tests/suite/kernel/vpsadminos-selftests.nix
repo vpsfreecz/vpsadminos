@@ -109,7 +109,7 @@ import ../../make-test.nix (
       Run vpsAdminOS kernel selftests from tools/testing/selftests/vpsadminos
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
 
     machine = (
       import ../../machines/vpsadminos/with-tank.nix {

@@ -259,12 +259,12 @@ import ../../make-test.nix (
       Test how file capabilities behave after osctl ct chown in native and zfs map modes
     '';
 
-    tags = [ "ci" ];
+    tags = pkgs.lib.optional (modes == [ "native" ]) "ci";
 
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;
       # The mapped file-capability contract requires the selected kernel/ZFS pair.
-      config.system.vpsadminos.enableUnstable = true;
+      config.system.vpsadminos.enableUnstable = pkgs.lib.mkIf (builtins.elem "zfs" modes) true;
     };
 
     testScripts = builtins.listToAttrs (

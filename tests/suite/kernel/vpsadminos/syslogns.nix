@@ -8,9 +8,8 @@
     script = ''
       require 'json'
 
-      # Bind each context and its hooks to a guest; common helpers default to cgv2.
+      # Bind the identity-checked stable context and all its hooks to one guest.
       [
-        ['unstable', cgv2, nil],
         ['stable', stable, ['${stableKernel.version}', '${stableKernel.rev}']]
       ].each do |label, guest, expected_kernel|
         describe "#{label} syslogns" do

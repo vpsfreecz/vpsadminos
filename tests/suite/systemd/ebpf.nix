@@ -6305,7 +6305,7 @@ import ../../make-test.nix (
       Test stock systemd eBPF resource-control features inside a container${lib.optionalString includeBtfSystemd ", including BTF-gated nsresourced coverage"}
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
 
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;

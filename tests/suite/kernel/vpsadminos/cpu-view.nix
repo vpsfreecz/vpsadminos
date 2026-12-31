@@ -1,21 +1,13 @@
 {
   common,
   nativeAffinity ? null,
+  ordinaryKernel ? null,
+  includeAboveHost ? true,
 }:
 let
   nativeAffinityScript = ''
     require 'json'
     require 'shellwords'
-
-    # The existing quota/cpuset assertions retain the selected unstable kernel.
-    before(:suite) do
-      evidence = JSON.parse(machine.succeeds(
-        'cat /run/booted-system/etc/vpsadminos/security-evidence.json'
-      )[1])
-      expect(evidence.fetch('kernelVersion')).to eq('${nativeAffinity.unstable.version}')
-      expect(evidence.fetch('kernelSourceRevision')).to eq('${nativeAffinity.unstable.rev}')
-      expect(machine.succeeds('uname -r')[1].strip).to eq('${nativeAffinity.unstable.version}')
-    end
 
     def self.native_affinity(arch, size, container: true, mode: '--sentinel')
       command = "/scripts/affinity-#{arch} #{size} #{mode}"
@@ -252,7 +244,16 @@ let
             @cpu_view_testct = nil
             vm_cpu_count = ${toString common.vmCpuCount}
             at_host_cpu_limit = vm_cpu_count * 100
-            above_host_cpu_limit = (vm_cpu_count + 2) * 100
+          ''
+          + (
+            if includeAboveHost then
+              ''
+                above_host_cpu_limit = (vm_cpu_count + 2) * 100
+              ''
+            else
+              ""
+          )
+          + ''
 
             def self.testct
               @cpu_view_testct ||= get_container_id('${prefix}')
@@ -264,6 +265,22 @@ let
 
             before(:suite) do
               ensure_kernel_machine
+          ''
+          + (
+            if cgroupsVersion == 2 && ordinaryKernel != null then
+              ''
+                require 'json'
+                evidence = JSON.parse(machine.succeeds(
+                  'cat /run/booted-system/etc/vpsadminos/security-evidence.json'
+                )[1])
+                expect(evidence.fetch('kernelVersion')).to eq('${ordinaryKernel.version}')
+                expect(evidence.fetch('kernelSourceRevision')).to eq('${ordinaryKernel.rev}')
+                expect(machine.succeeds('uname -r')[1].strip).to eq('${ordinaryKernel.version}')
+              ''
+            else
+              ""
+          )
+          + ''
               cleanup_containers_with_prefix('${prefix}')
               push_cpu_view_scripts
 
@@ -513,9 +530,18 @@ let
                 check_cpus(at_host_cpu_limit, vm_cpu_count)
               end
 
-              context 'above host capacity' do
-                check_cpus(above_host_cpu_limit, vm_cpu_count)
-              end
+          ''
+          + (
+            if includeAboveHost then
+              ''
+                context 'above host capacity' do
+                  check_cpus(above_host_cpu_limit, vm_cpu_count)
+                end
+              ''
+            else
+              ""
+          )
+          + ''
 
               context 'with 500% limit' do
                 check_cpus(500, 5)
@@ -563,9 +589,18 @@ let
                 check_cpus(at_host_cpu_limit, vm_cpu_count)
               end
 
-              context 'above host capacity' do
-                check_cpus(above_host_cpu_limit, vm_cpu_count)
-              end
+          ''
+          + (
+            if includeAboveHost then
+              ''
+                context 'above host capacity' do
+                  check_cpus(above_host_cpu_limit, vm_cpu_count)
+                end
+              ''
+            else
+              ""
+          )
+          + ''
             end
           ''
           + (if cgroupsVersion == 2 && nativeAffinity != null then nativeAffinityScript else "");

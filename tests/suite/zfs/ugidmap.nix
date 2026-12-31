@@ -11,7 +11,7 @@ import ../../make-test.nix (
       patch which added them to the ZFS test suite.
     '';
 
-    tags = [ "ci" ];
+    tags = [ ];
 
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;

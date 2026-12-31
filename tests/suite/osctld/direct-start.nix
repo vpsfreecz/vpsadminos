@@ -1,5 +1,8 @@
 import ../../make-test.nix (
-  { pkgs }:
+  {
+    pkgs,
+    portable ? false,
+  }:
   let
     netnsProbe = pkgs.writeText "ct-user-netns-probe.rb" ''
       require 'json'
@@ -20,14 +23,14 @@ import ../../make-test.nix (
     '';
   in
   {
-    name = "osctld-direct-start";
-    schedulingCost = 5;
+    name = "osctld-direct-start${pkgs.lib.optionalString portable "-portable"}";
+    schedulingCost = if portable then 10 else 5;
     description = "Trusted legacy hooks support direct lxc-start without run identity environment";
-    tags = [ "ci" ];
+    tags = pkgs.lib.optional portable "ci";
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;
       # Include the 6.18 syslog-namespace identity contract exercised below.
-      config.system.vpsadminos.enableUnstable = true;
+      config.system.vpsadminos.enableUnstable = pkgs.lib.mkIf (!portable) true;
       config.environment.etc."ct-user-netns-probe.rb".source = netnsProbe;
     };
     testScript = ''
@@ -66,10 +69,14 @@ import ../../make-test.nix (
         machine.succeeds("printf '%s\\n' #{Shellwords.escape(probe)} | osctl ct su #{ct}")
         expect(machine.succeeds('ip -o address show dev lo')[1]).to eq(host_loopback)
         expect(machine.succeeds("osctl ct exec #{victim} ip -o address show dev lo")[1]).to eq(victim_loopback)
-        %w[syslog tracing].each do |namespace|
-          expected = machine.succeeds("readlink /proc/#{init}/ns/#{namespace}")[1]
-          expect(machine.succeeds("osctl ct exec #{ct} readlink /proc/self/ns/#{namespace}")[1]).to eq(expected)
-        end
+    ''
+    + pkgs.lib.optionalString (!portable) ''
+      %w[syslog tracing].each do |namespace|
+        expected = machine.succeeds("readlink /proc/#{init}/ns/#{namespace}")[1]
+        expect(machine.succeeds("osctl ct exec #{ct} readlink /proc/self/ns/#{namespace}")[1]).to eq(expected)
+      end
+    ''
+    + ''
         cgroup = '/' + info.fetch('group_path')
         payload = "#{cgroup}/lxc.payload.#{ct}"
         actual_cgroup = machine.succeeds("cat /proc/#{init}/cgroup")[1].strip

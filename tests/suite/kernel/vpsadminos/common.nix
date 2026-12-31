@@ -106,8 +106,8 @@ let
         {
           imports = [ extraConfig ];
 
-          # These contracts exercise the selected 6.18 downstream interfaces,
-          # which are not provided by the older stable kernel line.
+          # Release-specific consumers request the selected unstable interfaces.
+          # Portable consumers opt out and inherit their ordinary profile.
           system.vpsadminos.enableUnstable = lib.mkIf preferUnstable true;
 
           boot.qemu = {

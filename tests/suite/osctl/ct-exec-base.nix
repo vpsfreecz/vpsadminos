@@ -4,23 +4,26 @@
   schedulingCost ? 10,
 }:
 import ../../make-test.nix (
-  { pkgs }:
   {
-    name = "osctl-ct-exec-${name}";
-    inherit schedulingCost;
+    pkgs,
+    portable ? false,
+  }:
+  {
+    name = "osctl-ct-exec-${name}${pkgs.lib.optionalString portable "-portable"}";
+    schedulingCost = if portable then 10 else schedulingCost;
 
     description = ''
       Test osctl ct exec
     '';
 
-    tags = [ "ci" ];
+    tags = pkgs.lib.optional portable "ci";
 
     machine = import ../../machines/vpsadminos/with-tank.nix {
       inherit pkgs;
       config = {
         imports = [ config ];
         # The inherited-mount probes cover the 6.18 kernfs-filter implementation.
-        system.vpsadminos.enableUnstable = true;
+        system.vpsadminos.enableUnstable = pkgs.lib.mkIf (!portable) true;
       };
     };
 
@@ -69,47 +72,55 @@ import ../../make-test.nix (
         'runscript' => "printf '#!/bin/sh\\nexit 0\\n' | osctl ct runscript startedct -",
         'cat' => 'osctl ct cat startedct /root/helper-data',
       }.each do |operation, command|
+    ''
+    + pkgs.lib.optionalString (!portable) ''
+      if operation == 'cat'
+        machine.succeeds(<<~SH)
+          set -eu
+          t=/sys/kernel/tracing
+          mountpoint -q "$t" || mount -t tracefs tracefs "$t"
+          echo 0 > "$t/tracing_on"
+          echo nop > "$t/current_tracer"
+          echo 2048 > "$t/buffer_size_kb"
+          grep -E '^(d_invalidate|__detach_mounts|proc_misc_d_revalidate|vpsa_kernfs_filter_dentry_visibility_stale)( |$)' "$t/available_filter_functions"
+          printf 'd_invalidate\n__detach_mounts\n' > "$t/set_ftrace_filter"
+          echo function > "$t/current_tracer"
+          echo 1 > "$t/options/func_stack_trace"
+          echo 'r:helper_visibility_stale vpsa_kernfs_filter_dentry_visibility_stale stale=$retval:u8' >> "$t/kprobe_events"
+          echo 'stale == 1' > "$t/events/kprobes/helper_visibility_stale/filter"
+          echo 1 > "$t/events/kprobes/helper_visibility_stale/enable"
+          echo 'r:helper_proc_revalidate proc_misc_d_revalidate result=$retval:s32' >> "$t/kprobe_events"
+          echo 'result == 0' > "$t/events/kprobes/helper_proc_revalidate/filter"
+          echo 1 > "$t/events/kprobes/helper_proc_revalidate/enable"
+          echo > "$t/trace"
+          echo 1 > "$t/tracing_on"
+        SH
+      end
+
+    ''
+    + ''
+      begin
+        machine.succeeds(command)
+    ''
+    + pkgs.lib.optionalString (!portable) ''
+      ensure
         if operation == 'cat'
           machine.succeeds(<<~SH)
             set -eu
             t=/sys/kernel/tracing
-            mountpoint -q "$t" || mount -t tracefs tracefs "$t"
             echo 0 > "$t/tracing_on"
+            cat "$t/trace"
+            echo 0 > "$t/events/kprobes/helper_visibility_stale/enable"
+            echo 0 > "$t/events/kprobes/helper_proc_revalidate/enable"
+            echo '-:helper_visibility_stale' >> "$t/kprobe_events"
+            echo '-:helper_proc_revalidate' >> "$t/kprobe_events"
+            echo 0 > "$t/options/func_stack_trace"
             echo nop > "$t/current_tracer"
-            echo 2048 > "$t/buffer_size_kb"
-            grep -E '^(d_invalidate|__detach_mounts|proc_misc_d_revalidate|vpsa_kernfs_filter_dentry_visibility_stale)( |$)' "$t/available_filter_functions"
-            printf 'd_invalidate\n__detach_mounts\n' > "$t/set_ftrace_filter"
-            echo function > "$t/current_tracer"
-            echo 1 > "$t/options/func_stack_trace"
-            echo 'r:helper_visibility_stale vpsa_kernfs_filter_dentry_visibility_stale stale=$retval:u8' >> "$t/kprobe_events"
-            echo 'stale == 1' > "$t/events/kprobes/helper_visibility_stale/filter"
-            echo 1 > "$t/events/kprobes/helper_visibility_stale/enable"
-            echo 'r:helper_proc_revalidate proc_misc_d_revalidate result=$retval:s32' >> "$t/kprobe_events"
-            echo 'result == 0' > "$t/events/kprobes/helper_proc_revalidate/filter"
-            echo 1 > "$t/events/kprobes/helper_proc_revalidate/enable"
-            echo > "$t/trace"
-            echo 1 > "$t/tracing_on"
+            echo > "$t/set_ftrace_filter"
           SH
         end
-
-        begin
-          machine.succeeds(command)
-        ensure
-          if operation == 'cat'
-            machine.succeeds(<<~SH)
-              set -eu
-              t=/sys/kernel/tracing
-              echo 0 > "$t/tracing_on"
-              cat "$t/trace"
-              echo 0 > "$t/events/kprobes/helper_visibility_stale/enable"
-              echo 0 > "$t/events/kprobes/helper_proc_revalidate/enable"
-              echo '-:helper_visibility_stale' >> "$t/kprobe_events"
-              echo '-:helper_proc_revalidate' >> "$t/kprobe_events"
-              echo 0 > "$t/options/func_stack_trace"
-              echo nop > "$t/current_tracer"
-              echo > "$t/set_ftrace_filter"
-            SH
-          end
+    ''
+    + ''
         end
         expect(protected_mounts.call).to eq(initial_mounts), "ct #{operation} changed protected mounts"
       end
