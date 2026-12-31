@@ -35,7 +35,7 @@ let
       retainedReleases = prefixReleases ++ [ "6.12.113.8" ];
       retainedCatalog = builtins.filter (unit: builtins.elem unit.batch.release retainedReleases) catalog;
       expectedReleases =
-        retainedReleases ++ map (ordinal: "6.12.113.${toString ordinal}") (lib.range 9 9);
+        retainedReleases ++ map (ordinal: "6.12.113.${toString ordinal}") (lib.range 9 10);
       normalize =
         catalog:
         livepatchLib.normalizeCatalog {
@@ -94,7 +94,7 @@ let
     assert next.lineage.predecessorBatch == lib.last ancestors;
     assert next.lineage.ancestors == ancestors;
     assert lib.all (unchanged: unchanged) extendedLineage;
-    assert builtins.attrNames actual == expectedReleases;
+    assert builtins.attrNames actual == lib.sort builtins.lessThan expectedReleases;
     assert lib.all (entry: actual.${entry.batch.release}.batch == entry.batch) normalized;
     assert map (entry: entry.release) managerConfig.batches == releases;
     assert
@@ -113,7 +113,7 @@ let
     assert
       if config.boot.zfsBuiltin then
         lib.all (entry: entry.canonical.targetId == configured.kernelTarget.id) published.variants
-        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 8 1
+        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 9 1
         && builtins.elem (builtins.head published.variants).artifact.moduleName (
           map (variant: variant.name) (builtins.head managerConfig.batches).variants
         )
