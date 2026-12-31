@@ -164,6 +164,8 @@ in
             # still carry the missing values in the package-local platform record.
             if kernel ? buildDTBs && kernel ? target then
               kernel
+            else if !(kernel ? kernelBuild) then
+              throw "boot.kernelPackage must carry a kernelBuild binding from the selected kernel environment"
             else
               let
                 hostPlatform = kernel.kernelBuild.pkgs.stdenv.hostPlatform;
