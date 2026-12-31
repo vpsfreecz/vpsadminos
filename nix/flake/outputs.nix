@@ -360,7 +360,7 @@ let
             })
             (
               builtins.filter (
-                unit: unit.batch.kernelVersion == "6.12.113" && ordinal unit >= 6 && ordinal unit <= 14
+                unit: unit.batch.kernelVersion == "6.12.113" && ordinal unit >= 6 && ordinal unit <= 15
               ) catalog
             )
         );

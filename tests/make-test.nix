@@ -96,7 +96,7 @@ let
   prefixRowId = builtins.getEnv "VPSADMINOS_LIVEPATCH_ROW_ID";
   prefixSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
   prefixInvocation =
-    assert builtins.elem prefixRequest (map (n: "6.12.113.${toString n}") (lib.range 6 14));
+    assert builtins.elem prefixRequest (map (n: "6.12.113.${toString n}") (lib.range 6 15));
     assert !(extraArgs ? livepatchPrefixTestVM);
     assert !(extraArgs ? livepatchQualificationTestTip);
     assert !(extraArgs ? livepatchTest) && !(extraArgs ? livepatchRegressionTest);

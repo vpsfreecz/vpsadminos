@@ -6,8 +6,8 @@ let
   ordinary =
     builtins.getEnv "VPSADMINOS_CONFIG" == toString ../../configs/vpsadminos/livepatch-regression.nix;
   requested = ordinary && builtins.match "6\\.12\\.113\\..*" setId != null;
-  tips = map (n: "${kernelVersion}.${toString n}") (lib.range 6 15);
-  ordinal = lib.findFirst (n: setId == "${kernelVersion}.${toString n}") null (lib.range 6 15);
+  tips = map (n: "${kernelVersion}.${toString n}") (lib.range 6 16);
+  ordinal = lib.findFirst (n: setId == "${kernelVersion}.${toString n}") null (lib.range 6 16);
   releases = map (n: "${kernelVersion}.${toString n}") (lib.range 1 ordinal);
   plan = builtins.fromJSON (builtins.readFile (builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN"));
   capture = builtins.fromJSON (builtins.readFile (builtins.getEnv "VPSADMINOS_LIVEPATCH_CAPTURE"));
@@ -23,7 +23,7 @@ else
   # the presence of admission.json (also installed on configuration bypasses).
   # B validates F, the configured target and exact captured module identities.
   assert builtins.elem setId tips;
-  assert if ordinal == 15 then prefix == "" else prefix == setId;
+  assert if ordinal == 16 then prefix == "" else prefix == setId;
   assert builtins.length plannedSets == 1 && builtins.length capturedSets == 1;
   assert planned.kernelVersion == kernelVersion && planned.tipRelease == setId;
   assert plan.system == "x86_64-linux";

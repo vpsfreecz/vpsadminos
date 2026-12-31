@@ -100,10 +100,10 @@ let
       ]
       ++ builtins.tail members
     );
-  # The current full plan/capture is valid, but its .15 tip is not a test prefix.
-  fullPrefixArgs = (prefixArgs 14) // {
-    tip = "6.12.113.15";
-    setId = "6.12.113.15";
+  # The current full plan/capture is valid, but its .16 tip is not a test prefix.
+  fullPrefixArgs = (prefixArgs 15) // {
+    tip = "6.12.113.16";
+    setId = "6.12.113.16";
     planJson = builtins.toJSON prefixContext.qualification;
     captureJson = builtins.unsafeDiscardStringContext (
       builtins.toJSON (prefixCapture prefixContext.qualification)
@@ -114,6 +114,8 @@ let
     ((prefixArgs 6) // { tip = "6.12.113.7"; })
     ((prefixArgs 7) // { tip = "6.12.113.6"; })
     ((prefixArgs 6) // { tip = "6.12.113.15"; })
+    ((prefixArgs 6) // { tip = "6.12.113.16"; })
+    ((prefixArgs 6) // { tip = "6.12.120.3"; })
     ((prefixArgs 6) // { tip = "6.12.113.015"; })
     ((prefixArgs 6) // { tip = ""; })
     ((prefixArgs 6) // { setId = null; })
@@ -543,7 +545,7 @@ let
   readinessGate =
     readinessEvaluation.content.environment.etc."livepatch-autoload-readiness/gate".source;
 in
-assert builtins.all (n: bindPrefix (prefixArgs n) == "6.12.113.${toString n}") (lib.range 6 14);
+assert builtins.all (n: bindPrefix (prefixArgs n) == "6.12.113.${toString n}") (lib.range 6 15);
 assert builtins.all (
   n:
   let
@@ -556,7 +558,7 @@ assert builtins.all (
       rowId = (builtins.head (prefixPlan n).rows).rowId;
     }
   ) == args.tip
-) (lib.range 6 14);
+) (lib.range 6 15);
 assert builtins.all prefixFails prefixNegatives;
 assert
   !(builtins.tryEval (

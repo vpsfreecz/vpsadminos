@@ -89,7 +89,7 @@ let
       assert config.boot.kernelVersion == "6.12.113";
       assert configuredTarget.kernelTarget.id == "configured-6-12-113-94a59bbed3e8";
       assert builtins.length matches == 1;
-      assert builtins.elem qualificationTestTip (map (n: "6.12.113.${toString n}") (range 6 14));
+      assert builtins.elem qualificationTestTip (map (n: "6.12.113.${toString n}") (range 6 15));
       # Normalize and validate the whole catalog before taking the test prefix.
       assert builtins.deepSeq normalizedGenericCatalog true;
       assert map (entry: entry.batch.release) prefix == map (n: "6.12.113.${toString n}") ordinals;

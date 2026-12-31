@@ -37,13 +37,18 @@ let
           target = configured.kernelTarget;
         };
       prefix = normalize (builtins.filter (unit: unit.batch.release == "6.12.120.1") catalog);
+      retainedReleases = map (ordinal: "6.12.120.${toString ordinal}") (lib.range 1 2);
+      retained = normalize (
+        builtins.filter (unit: builtins.elem unit.batch.release retainedReleases) catalog
+      );
       normalized = normalize catalog;
       prefixUnchanged = lib.take 1 normalized == prefix;
+      retainedUnchanged = lib.take 2 normalized == retained;
       batches = map (entry: entry.batch) normalized;
       releases = map (batch: batch.release) batches;
       root = (builtins.head prefix).batch;
-      predecessor = {
-        inherit (root)
+      reference = batch: {
+        inherit (batch)
           inputDigest
           moduleName
           payloadRevision
@@ -51,22 +56,38 @@ let
           releaseOrdinal
           ;
       };
-      successor = lib.last batches;
+      predecessor = reference root;
+      # Keep the existing .2 successor projection independent of the new tip.
+      successor = builtins.elemAt batches 1;
+      extendedLineage = lib.imap0 (
+        index: entry:
+        let
+          preceding = map (unit: reference unit.batch) (lib.take (2 + index) normalized);
+        in
+        entry.batch.lineage.predecessorBatch == lib.last preceding
+        && entry.batch.lineage.ancestors == preceding
+      ) (lib.drop 2 normalized);
       actual = config.system.build.livePatchModules;
       manager = auditJSON config.system.build.livePatchManagerConfig.text;
     in
-    assert
-      releases == [
-        "6.12.120.1"
-        "6.12.120.2"
-      ];
+    assert releases == map (ordinal: "6.12.120.${toString ordinal}") (lib.range 1 3);
+    assert map (batch: batch.releaseOrdinal) batches == lib.range 1 3;
     assert prefixUnchanged && root.releaseOrdinal == 1;
+    assert root.lineage.predecessorBatch == null && root.lineage.ancestors == [ ];
+    assert retainedUnchanged;
     assert successor.lineage.predecessorBatch == predecessor;
     assert successor.lineage.ancestors == [ predecessor ];
+    assert lib.all (unchanged: unchanged) extendedLineage;
     assert builtins.attrNames actual == releases;
     assert lib.all (batch: actual.${batch.release}.batch == batch) batches;
     assert lib.all (entry: entry.compatibility == [ ]) normalized;
     assert map (batch: batch.release) manager.batches == releases;
+    assert
+      map (batch: builtins.length batch.variants) manager.batches == [
+        1
+        1
+        1
+      ];
     assert
       map (batch: map (variant: variant.name) batch.variants) manager.batches
       == map (batch: [ batch.moduleName ]) batches;

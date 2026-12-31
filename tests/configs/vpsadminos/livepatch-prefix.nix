@@ -23,6 +23,7 @@ let
     "6.12.113.12"
     "6.12.113.13"
     "6.12.113.14"
+    "6.12.113.15"
   ];
   # Ordinary selection remains the explicit set ID. The first row is used only
   # to force the unchanged complete-document validator, never to choose a set.

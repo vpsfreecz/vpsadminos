@@ -107,7 +107,7 @@ let
   agedRows = plan: builtins.filter (row: row.role == "aged-transition") plan.rows;
   livepatchContext = mkLivepatchContext system;
   testPrefixes = livepatchContext.qualificationTestPrefixes;
-  testOrdinals = lib.range 6 14;
+  testOrdinals = lib.range 6 15;
   testPrefixName = n: "r6_12_113_${toString n}";
   normalPlan = livepatchContext.qualification;
   normalSet = lib.findFirst (set: set.kernelVersion == "6.12.113") null normalPlan.sets;
@@ -255,7 +255,7 @@ let
     # One retained .1 variant follows all canonical modules in store paths.
     &&
       lib.splitString "\n" view.paths == (map (release: toString (normalModule release)) releases)
-      ++ lib.drop 15 (lib.splitString "\n" normalView.paths);
+      ++ lib.drop 16 (lib.splitString "\n" normalView.paths);
   failsProjection = os: !(builtins.tryEval (builtins.deepSeq (targetView os) true)).success;
   checkTestPrefix =
     n:
@@ -474,7 +474,7 @@ assert (builtins.head planOne.sets).targetRequirements.kernelBuildRevision == 1;
 assert
   builtins.attrNames testPrefixes == lib.sort builtins.lessThan (map testPrefixName testOrdinals);
 assert builtins.all checkTestPrefix testOrdinals;
-assert normalView.assertions && builtins.length (builtins.attrNames normalView.modules) == 15;
+assert normalView.assertions && builtins.length (builtins.attrNames normalView.modules) == 16;
 assert builtins.all checkProjection testOrdinals;
 assert
   targetView (targetSystem {
@@ -484,13 +484,13 @@ assert failsProjection (targetSystem {
   modules = [ { _module.args.livepatchQualificationTestTip = "6.12.113.6"; } ];
 });
 assert failsProjection (projectedTarget 6 { specialArgs.livepatchPrefixTestVM = "6.12.113.7"; });
-assert failsProjection (projectedTarget 14 { specialArgs.livepatchPrefixTestVM = "6.12.113.13"; });
+assert failsProjection (projectedTarget 15 { specialArgs.livepatchPrefixTestVM = "6.12.113.14"; });
 assert failsProjection (targetSystem {
-  specialArgs.livepatchPrefixTestVM = "6.12.113.15";
+  specialArgs.livepatchPrefixTestVM = "6.12.113.16";
   modules = [
     {
       osctl.test-shell.enable = true;
-      _module.args.livepatchQualificationTestTip = "6.12.113.15";
+      _module.args.livepatchQualificationTestTip = "6.12.113.16";
     }
   ];
 });

@@ -18,6 +18,11 @@ import ../../../../../make-template.nix (
             "6.12.120.1"
             "6.12.120.2"
           ];
+          "6.12.120.3" = [
+            "6.12.120.1"
+            "6.12.120.2"
+            "6.12.120.3"
+          ];
         };
         requestedSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
         expectedReleases = releasesBySet.${requestedSetId} or null;
