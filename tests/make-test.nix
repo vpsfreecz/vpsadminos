@@ -88,8 +88,43 @@ let
   livepatchRegressionEnabled = testConfig.livepatchRegression.enable or false;
   livepatchRegressionFixture = (testAttrs.labels or { }).livepatchRegressionFixture or null;
   livepatchAutoloadReadinessEnabled = testConfig.livepatchAutoloadReadiness.enable or false;
+  prefixRequest = builtins.getEnv "VPSADMINOS_LIVEPATCH_QUALIFICATION_PREFIX";
+  prefixRequested = prefixRequest != "" && livepatchRegressionFixture == null;
+  genericPrefix =
+    builtins.getEnv "VPSADMINOS_ENABLE_GENERIC_LIVEPATCH_QUALIFICATION" == "1"
+    && builtins.getEnv "VPSADMINOS_ONLY_GENERIC_LIVEPATCH_QUALIFICATION" == "1";
+  prefixRowId = builtins.getEnv "VPSADMINOS_LIVEPATCH_ROW_ID";
+  prefixSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
+  prefixInvocation =
+    assert builtins.elem prefixRequest (map (n: "6.12.113.${toString n}") (lib.range 6 14));
+    assert !(extraArgs ? livepatchPrefixTestVM);
+    assert !(extraArgs ? livepatchQualificationTestTip);
+    assert !(extraArgs ? livepatchTest) && !(extraArgs ? livepatchRegressionTest);
+    if genericPrefix then
+      assert !livepatchRegressionEnabled && prefixSetId == "" && prefixRowId != "";
+      assert ((testAttrs.labels or { }).livepatch-set or null) == prefixRequest;
+      assert builtins.elem testAttrs.name [
+        "kernel-livepatch-set-${prefixRowId}"
+        "kernel-livepatch-fix-${prefixRowId}"
+      ];
+      true
+    else
+      assert builtins.getEnv "VPSADMINOS_ENABLE_GENERIC_LIVEPATCH_QUALIFICATION" == "";
+      assert builtins.getEnv "VPSADMINOS_ONLY_GENERIC_LIVEPATCH_QUALIFICATION" == "";
+      assert livepatchRegressionEnabled && prefixRowId == "" && prefixSetId != "";
+      assert
+        builtins.getEnv "VPSADMINOS_CONFIG" == toString ./configs/vpsadminos/livepatch-regression.nix;
+      assert configuration != null;
+      true;
   effectiveConfiguration =
-    if livepatchRegressionEnabled && livepatchRegressionFixture != null then null else configuration;
+    if livepatchRegressionEnabled && livepatchRegressionFixture != null then
+      null
+    else if prefixRequested && !genericPrefix then
+      # The supplied function is opaque. Use the actual overlay once in its
+      # existing configuration slot, never compose it with an arbitrary caller.
+      import ./configs/vpsadminos/livepatch-regression.nix
+    else
+      configuration;
 
   testScriptJobs = testAttrs.testScriptJobs or 1;
   machineShellNames = machine: machine.shells or [ ];
@@ -100,7 +135,7 @@ let
       or (if machineBootMode machine == "firmware" then "virtconsole" else "virtserialport");
 
   vpsadminosSystem =
-    cfg:
+    name: cfg:
     let
       testShells = machineTestShells cfg;
       exactNixpkgsRevision =
@@ -118,10 +153,14 @@ let
       {
         inherit
           pkgs
-          extraArgs
           system
           ;
         configuration = effectiveConfiguration;
+        extraArgs =
+          extraArgs
+          // lib.optionalAttrs (prefixRequested && (!genericPrefix || name == "machine")) {
+            livepatchPrefixTestVM = prefixRequest;
+          };
         modules =
           modules
           ++ (cfg.modules or [ ])
@@ -238,7 +277,7 @@ let
     else if spin == "nixos" then
       nixosMachineTestConfig name machine (nixosSystem name machine)
     else if spin == "vpsadminos" then
-      vpsadminosMachineTestConfig machine (vpsadminosSystem machine)
+      vpsadminosMachineTestConfig machine (vpsadminosSystem name machine)
     else
       builtins.throw "Unsupported machine spin '${spin}', expected 'nixos' or 'vpsadminos'";
 
@@ -494,6 +533,7 @@ let
     builtins.toJSON renderedTestConfig
   );
 in
+assert !prefixRequested || prefixInvocation;
 {
   config = renderedTestConfig;
   json = jsonConfig;

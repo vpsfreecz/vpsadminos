@@ -2,10 +2,159 @@
   pkgs,
   root,
   system,
+  mkLivepatchContext,
 }:
 
 let
   lib = pkgs.lib;
+  prefixContext = mkLivepatchContext system;
+  prefixPlan = n: prefixContext.qualificationTestPrefixes."r6_12_113_${toString n}";
+  prefixHash = lib.concatStrings (lib.replicate 64 "a");
+  prefixLock = builtins.hashFile "sha256" (root + "/flake.lock");
+  prefixCapture = p: {
+    schemaVersion = 1;
+    rawBuildLogIdentity = "per-realization-only";
+    inherit (p) sourceRevision selectedSets;
+    flakeLockSha256 = prefixLock;
+    counts = {
+      plannedMembers = p.counts.plannedMembers;
+      capturedMembers = p.counts.plannedMembers;
+    };
+    sets = map (set: {
+      inherit (set) id;
+      members = map (
+        member:
+        let
+          module =
+            prefixContext.packages."livepatch-release-${lib.replaceStrings [ "." ] [ "_" ] member.release}";
+        in
+        {
+          inherit (member) release;
+          identity = {
+            producer = toString module;
+            module = "${module}/${module.batch.installPath}";
+            inherit (module.batch) moduleName inputDigest;
+            targetId = module.kernelTarget.id;
+            inherit (p) sourceRevision;
+            flakeLockSha256 = prefixLock;
+            # Only unavailable realized audit fields are inert evaluation fixtures.
+            moduleSha256 = prefixHash;
+            manifestSha256 = prefixHash;
+            inspectionSha256 = prefixHash;
+            closureSha256 = prefixHash;
+            vermagic = "evaluation-only";
+          };
+          audit = {
+            deriver = module.drvPath;
+            requisites = [ (toString module) ];
+            buildLogIdentity = "per-realization-only";
+            buildLogSha256 = prefixHash;
+          };
+        }
+      ) set.members;
+    }) p.sets;
+  };
+  prefixArgs =
+    n:
+    let
+      p = prefixPlan n;
+    in
+    {
+      tip = "6.12.113.${toString n}";
+      setId = "6.12.113.${toString n}";
+      planJson = builtins.toJSON p;
+      captureJson = builtins.unsafeDiscardStringContext (builtins.toJSON (prefixCapture p));
+      inherit (p) sourceRevision;
+      sourceDirty = false;
+      flakeLockSha256 = prefixLock;
+    };
+  bindPrefix = import (root + "/tests/configs/vpsadminos/livepatch-prefix.nix");
+  prefixFails = args: !(builtins.tryEval (builtins.deepSeq (bindPrefix args) true)).success;
+  mutatePrefixPlan = f: (prefixArgs 6) // { planJson = builtins.toJSON (f (prefixPlan 6)); };
+  mutatePrefixCapture =
+    f:
+    (prefixArgs 6)
+    // {
+      captureJson = builtins.unsafeDiscardStringContext (
+        builtins.toJSON (f (prefixCapture (prefixPlan 6)))
+      );
+    };
+  mutatePrefixMembers =
+    f: mutatePrefixCapture (c: c // { sets = map (s: s // { members = f s.members; }) c.sets; });
+  mutatePrefixIdentity =
+    name: value:
+    mutatePrefixMembers (
+      members:
+      let
+        m = builtins.head members;
+      in
+      [
+        (
+          m
+          // {
+            identity = m.identity // {
+              ${name} = value;
+            };
+          }
+        )
+      ]
+      ++ builtins.tail members
+    );
+  # The current full plan/capture is valid, but its .15 tip is not a test prefix.
+  fullPrefixArgs = (prefixArgs 14) // {
+    tip = "6.12.113.15";
+    setId = "6.12.113.15";
+    planJson = builtins.toJSON prefixContext.qualification;
+    captureJson = builtins.unsafeDiscardStringContext (
+      builtins.toJSON (prefixCapture prefixContext.qualification)
+    );
+  };
+  prefixNegatives = [
+    fullPrefixArgs
+    ((prefixArgs 6) // { tip = "6.12.113.7"; })
+    ((prefixArgs 7) // { tip = "6.12.113.6"; })
+    ((prefixArgs 6) // { tip = "6.12.113.15"; })
+    ((prefixArgs 6) // { tip = "6.12.113.015"; })
+    ((prefixArgs 6) // { tip = ""; })
+    ((prefixArgs 6) // { setId = null; })
+    ((prefixArgs 6) // { setId = "6.12.113.7"; })
+    ((prefixArgs 6) // { rowId = (builtins.head (prefixPlan 6).rows).rowId; })
+    (
+      (prefixArgs 6)
+      // {
+        setId = null;
+        rowId = "not-a-row";
+      }
+    )
+    ((prefixArgs 6) // { sourceDirty = true; })
+    ((prefixArgs 6) // { sourceRevision = "wrong-source"; })
+    ((prefixArgs 6) // { flakeLockSha256 = lib.concatStrings (lib.replicate 64 "b"); })
+    (mutatePrefixPlan (p: p // { system = "aarch64-linux"; }))
+    (mutatePrefixPlan (
+      p:
+      p
+      // {
+        sets = map (
+          s:
+          s
+          // {
+            targetRequirements = s.targetRequirements // {
+              kernelBuildRevision = 2;
+            };
+          }
+        ) p.sets;
+      }
+    ))
+    (mutatePrefixPlan (
+      p: p // { sets = map (s: s // { members = lib.reverseList s.members; }) p.sets; }
+    ))
+    (mutatePrefixMembers builtins.tail)
+    (mutatePrefixMembers lib.reverseList)
+    (mutatePrefixMembers (members: members ++ [ (builtins.head members) ]))
+    (mutatePrefixIdentity "targetId" "foreign-target")
+    (mutatePrefixIdentity "sourceRevision" "wrong-source")
+    (mutatePrefixCapture (c: c // { selectedSets = 0; }))
+  ];
   runtimeRoot = "/tmp/vpsadminos-livepatch-regression-check";
   kernelVersion = "6.12.113";
   setId = "6.12.113.2";
@@ -394,6 +543,40 @@ let
   readinessGate =
     readinessEvaluation.content.environment.etc."livepatch-autoload-readiness/gate".source;
 in
+assert builtins.all (n: bindPrefix (prefixArgs n) == "6.12.113.${toString n}") (lib.range 6 14);
+assert builtins.all (
+  n:
+  let
+    args = prefixArgs n;
+  in
+  bindPrefix (
+    args
+    // {
+      setId = null;
+      rowId = (builtins.head (prefixPlan n).rows).rowId;
+    }
+  ) == args.tip
+) (lib.range 6 14);
+assert builtins.all prefixFails prefixNegatives;
+assert
+  !(builtins.tryEval (
+    builtins.deepSeq (import (root + "/tests/configs/vpsadminos/livepatch-regression.nix") {
+      inherit config lib pkgs;
+      livepatchPrefixTestVM = "6.12.113.6";
+      livepatchRegressionTest = {
+        inherit
+          plan
+          capture
+          setId
+          runtimeRoot
+          manager
+          uname
+          modprobe
+          reboot
+          ;
+      };
+    }) true
+  )).success;
 assert
   !(sentinel {
     enabled = false;

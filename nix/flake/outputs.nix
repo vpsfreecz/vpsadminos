@@ -496,6 +496,7 @@ let
       nixpkgs
       root
       testFramework
+      vpsadminosSystem
       ;
   };
 in

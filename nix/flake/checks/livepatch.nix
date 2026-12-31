@@ -6,6 +6,7 @@
   mergeChecks,
   nixpkgs,
   root,
+  vpsadminosSystem,
   ...
 }:
 
@@ -43,7 +44,12 @@
           '';
 
       livepatch-regression = import (root + "/tests/configs/vpsadminos/livepatch-regression-test.nix") {
-        inherit pkgs root system;
+        inherit
+          pkgs
+          root
+          system
+          mkLivepatchContext
+          ;
       };
 
       livepatch-qualification = import (root + "/os/livepatches/tests/default.nix") {
@@ -55,6 +61,7 @@
           pkgs
           root
           system
+          vpsadminosSystem
           ;
       };
     }

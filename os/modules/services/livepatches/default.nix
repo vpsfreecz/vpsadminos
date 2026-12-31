@@ -72,6 +72,29 @@ let
         catalog = selectedCatalog;
         target = configuredTarget.kernelTarget;
       };
+  qualificationTestTip = config._module.args.livepatchQualificationTestTip or null;
+  deploymentCatalog =
+    if qualificationTestTip == null then
+      normalizedGenericCatalog
+    else
+      let
+        matches = filter (entry: entry.batch.release == qualificationTestTip) normalizedGenericCatalog;
+        count = (builtins.head matches).batch.releaseOrdinal;
+        prefix = take count normalizedGenericCatalog;
+        ordinals = range 1 count;
+      in
+      assert livepatchTest == null;
+      assert (specialArgs.livepatchPrefixTestVM or null) == qualificationTestTip;
+      assert config.osctl.test-shell.enable;
+      assert config.boot.kernelVersion == "6.12.113";
+      assert configuredTarget.kernelTarget.id == "configured-6-12-113-94a59bbed3e8";
+      assert builtins.length matches == 1;
+      assert builtins.elem qualificationTestTip (map (n: "6.12.113.${toString n}") (range 6 14));
+      # Normalize and validate the whole catalog before taking the test prefix.
+      assert builtins.deepSeq normalizedGenericCatalog true;
+      assert map (entry: entry.batch.release) prefix == map (n: "6.12.113.${toString n}") ordinals;
+      assert map (entry: entry.batch.releaseOrdinal) prefix == ordinals;
+      prefix;
   livepatchModule =
     if livepatchTest == null then
       kernelPkgs.callPackage ../../../packages/livepatch-module/default.nix { inherit bindNativeTools; }
@@ -130,7 +153,7 @@ let
         builtins.toJSON batch.manifest
       );
     }
-  ) normalizedGenericCatalog;
+  ) deploymentCatalog;
   genericBatches = map (deployment: deployment.batch) genericDeployments;
   genericModulePackages =
     map (deployment: deployment.module) genericDeployments

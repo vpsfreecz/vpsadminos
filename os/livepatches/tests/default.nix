@@ -6,6 +6,7 @@
   pkgs,
   root,
   system,
+  vpsadminosSystem,
 }:
 
 let
@@ -111,6 +112,151 @@ let
   normalPlan = livepatchContext.qualification;
   normalSet = lib.findFirst (set: set.kernelVersion == "6.12.113") null normalPlan.sets;
   normalReleases = builtins.filter (release: release.kernelVersion == "6.12.113") normalPlan.releases;
+  # Independent normal producers, never identities read back from a projection.
+  normalModule = release: livepatchContext.packages.${livepatchPackageName release};
+  evalHash = lib.concatStrings (lib.replicate 64 "a");
+  lockHash = builtins.hashFile "sha256" (root + "/flake.lock");
+  prefixCapture = plan: {
+    schemaVersion = 1;
+    rawBuildLogIdentity = "per-realization-only";
+    inherit (plan) sourceRevision selectedSets;
+    flakeLockSha256 = lockHash;
+    counts = {
+      plannedMembers = plan.counts.plannedMembers;
+      capturedMembers = plan.counts.plannedMembers;
+    };
+    sets = map (set: {
+      inherit (set) id;
+      members = map (
+        member:
+        let
+          module = normalModule member.release;
+        in
+        {
+          inherit (member) release;
+          identity = {
+            producer = toString module;
+            module = "${module}/${module.batch.installPath}";
+            moduleName = module.batch.moduleName;
+            targetId = module.kernelTarget.id;
+            inputDigest = module.batch.inputDigest;
+            inherit (plan) sourceRevision;
+            flakeLockSha256 = lockHash;
+            # Evaluation-only document fixtures, not realized audit evidence.
+            moduleSha256 = evalHash;
+            manifestSha256 = evalHash;
+            inspectionSha256 = evalHash;
+            closureSha256 = evalHash;
+            vermagic = "evaluation-only";
+          };
+          audit = {
+            deriver = module.drvPath;
+            requisites = [ (toString module) ];
+            buildLogIdentity = "per-realization-only";
+            buildLogSha256 = evalHash;
+          };
+        }
+      ) set.members;
+    }) plan.sets;
+  };
+  checkedTip =
+    n:
+    let
+      plan = testPrefixes.${testPrefixName n};
+    in
+    import (root + "/tests/configs/vpsadminos/livepatch-prefix.nix") {
+      tip = "6.12.113.${toString n}";
+      setId = "6.12.113.${toString n}";
+      planJson = builtins.toJSON plan;
+      captureJson = builtins.unsafeDiscardStringContext (builtins.toJSON (prefixCapture plan));
+      inherit (plan) sourceRevision;
+      sourceDirty = false;
+      flakeLockSha256 = lockHash;
+    };
+  targetSystem =
+    extra:
+    vpsadminosSystem {
+      inherit system;
+      configuration = null;
+      specialArgs = extra.specialArgs or { };
+      modules = [
+        (root + "/os/configs/qemu.nix")
+        {
+          boot.kernelVersion = "6.12.113";
+          services.live-patches = {
+            enable = true;
+            loadOnBoot = false;
+            loadOnSwitch = false;
+          };
+        }
+      ]
+      ++ (extra.modules or [ ]);
+    };
+  normalTarget = targetSystem { };
+  projectedTarget =
+    n: extra:
+    targetSystem {
+      specialArgs = {
+        livepatchPrefixTestVM = "6.12.113.${toString n}";
+      }
+      // (extra.specialArgs or { });
+      modules = [
+        {
+          osctl.test-shell.enable = true;
+          _module.args.livepatchQualificationTestTip = checkedTip n;
+        }
+      ]
+      ++ (extra.modules or [ ]);
+    };
+  targetView =
+    os:
+    let
+      c = os.config;
+    in
+    {
+      modules = builtins.mapAttrs (_: module: {
+        producer = toString module;
+        inherit (module.batch) moduleName installPath lineage;
+        manifest = module.manifest;
+      }) c.system.build.livePatchModules;
+      manager = builtins.fromJSON (
+        builtins.unsafeDiscardStringContext c.system.build.livePatchManagerConfig.text
+      );
+      monitor = builtins.fromJSON (
+        builtins.unsafeDiscardStringContext c.environment.etc."vpsadminos/livepatch-monitor.json".text
+      );
+      paths = c.environment.etc."livepatch-store-path".text;
+      assertions = builtins.all (a: a.assertion) c.assertions;
+    };
+  normalView = targetView normalTarget;
+  checkProjection =
+    n:
+    let
+      view = targetView (projectedTarget n { });
+      releases = map (i: "6.12.113.${toString i}") (lib.range 1 n);
+      expectedModules = builtins.listToAttrs (
+        map (release: {
+          name = release;
+          value = normalView.modules.${release};
+        }) releases
+      );
+      manager = normalView.manager // {
+        batches = lib.take n normalView.manager.batches;
+      };
+      monitor = normalView.monitor // {
+        modules = lib.take n normalView.monitor.modules;
+      };
+    in
+    view.assertions
+    && view.modules == expectedModules
+    && view.manager == manager
+    && map (batch: batch.release) view.manager.batches == releases
+    && view.monitor == monitor
+    # One retained .1 variant follows all canonical modules in store paths.
+    &&
+      lib.splitString "\n" view.paths == (map (release: toString (normalModule release)) releases)
+      ++ lib.drop 15 (lib.splitString "\n" normalView.paths);
+  failsProjection = os: !(builtins.tryEval (builtins.deepSeq (targetView os) true)).success;
   checkTestPrefix =
     n:
     let
@@ -328,6 +474,29 @@ assert (builtins.head planOne.sets).targetRequirements.kernelBuildRevision == 1;
 assert
   builtins.attrNames testPrefixes == lib.sort builtins.lessThan (map testPrefixName testOrdinals);
 assert builtins.all checkTestPrefix testOrdinals;
+assert normalView.assertions && builtins.length (builtins.attrNames normalView.modules) == 15;
+assert builtins.all checkProjection testOrdinals;
+assert
+  targetView (targetSystem {
+    specialArgs.livepatchPrefixTestVM = "6.12.113.6";
+  }) == normalView;
+assert failsProjection (targetSystem {
+  modules = [ { _module.args.livepatchQualificationTestTip = "6.12.113.6"; } ];
+});
+assert failsProjection (projectedTarget 6 { specialArgs.livepatchPrefixTestVM = "6.12.113.7"; });
+assert failsProjection (projectedTarget 14 { specialArgs.livepatchPrefixTestVM = "6.12.113.13"; });
+assert failsProjection (targetSystem {
+  specialArgs.livepatchPrefixTestVM = "6.12.113.15";
+  modules = [
+    {
+      osctl.test-shell.enable = true;
+      _module.args.livepatchQualificationTestTip = "6.12.113.15";
+    }
+  ];
+});
+assert failsProjection (
+  projectedTarget 6 { modules = [ { osctl.test-shell.enable = lib.mkForce false; } ]; }
+);
 assert (builtins.head planTwo.sets).targetRequirements.kernelBuildRevision == 1;
 assert planOne.counts.plannedMembers == 1;
 assert planOne.counts.matrixRows == 10;

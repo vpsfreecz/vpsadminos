@@ -1,4 +1,4 @@
-{
+args@{
   config,
   lib,
   pkgs,
@@ -10,6 +10,16 @@ let
   planPath = builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN";
   capturePath = builtins.getEnv "VPSADMINOS_LIVEPATCH_CAPTURE";
   rowId = builtins.getEnv "VPSADMINOS_LIVEPATCH_ROW_ID";
+  prefixRequest = args.livepatchPrefixTestVM or null;
+  checkedPrefix = import ./livepatch-prefix.nix {
+    tip = prefixRequest;
+    planJson = builtins.readFile planPath;
+    captureJson = builtins.readFile capturePath;
+    inherit rowId;
+    sourceRevision = config.system.vpsadminos.revision;
+    sourceDirty = config.system.vpsadminos.revisionDirty;
+    flakeLockSha256 = builtins.hashFile "sha256" ../../../flake.lock;
+  };
   qualification = import ../../lib/livepatch-context.nix {
     planJson = builtins.readFile planPath;
     captureJson = builtins.readFile capturePath;
@@ -51,6 +61,17 @@ let
 in
 lib.mkMerge [
   { _module.args.livepatchQualificationExact = lib.mkDefault false; }
+  (lib.mkIf (prefixRequest != null) {
+    _module.args.livepatchQualificationTestTip =
+      assert livepatchQualificationExact;
+      checkedPrefix;
+    assertions = [
+      {
+        assertion = config.boot.kernelBuildRevision == 1 && config.boot.zfsBuiltin;
+        message = "Livepatch prefix qualification requires build 1 with integrated ZFS";
+      }
+    ];
+  })
   (
     if planPath == "" then
       {

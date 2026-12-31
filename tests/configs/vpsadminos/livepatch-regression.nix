@@ -7,6 +7,20 @@ args@{
 
 let
   livepatchRegressionTest = args.livepatchRegressionTest or null;
+  prefixRequest = args.livepatchPrefixTestVM or null;
+  requestedMachine =
+    prefixRequest != null
+    && config.boot.kernelVersion == "6.12.113"
+    && config.services.live-patches.enable;
+  checkedPrefix = import ./livepatch-prefix.nix {
+    tip = prefixRequest;
+    planJson = builtins.readFile planPath;
+    captureJson = builtins.readFile capturePath;
+    inherit setId;
+    sourceRevision = config.system.vpsadminos.revision;
+    sourceDirty = config.system.vpsadminos.revisionDirty;
+    flakeLockSha256 = builtins.hashFile "sha256" ../../../flake.lock;
+  };
   planPath =
     if livepatchRegressionTest == null then builtins.getEnv "VPSADMINOS_LIVEPATCH_PLAN" else null;
   capturePath =
@@ -57,7 +71,7 @@ let
   configuredModulesAvailable = config.system.build ? livePatchModules;
   configuredModules =
     if configuredModulesAvailable then config.system.build.livePatchModules else { };
-  targetCandidate = kernelMatches && configuredModulesAvailable;
+  targetCandidate = kernelMatches && (requestedMachine || configuredModulesAvailable);
   configuredReleases = builtins.attrNames configuredModules;
   sameSortedStrings =
     left: right: lib.sort builtins.lessThan left == lib.sort builtins.lessThan right;
@@ -105,7 +119,14 @@ let
   memberValidation =
     assert !targetEligible || membersMatch;
     true;
-  configValidation = releaseValidation && configuredTargetValidation && memberValidation;
+  requestedValidation =
+    assert !requestedMachine || configuredModulesAvailable;
+    assert !requestedMachine || targetMatches;
+    assert !requestedMachine || config.boot.kernelBuildRevision == 1;
+    assert !requestedMachine || config.boot.zfsBuiltin;
+    true;
+  configValidation =
+    requestedValidation && releaseValidation && configuredTargetValidation && memberValidation;
   validatedTargetEligible = targetEligible && memberValidation;
   eligibility = import ./livepatch-eligibility.nix { inherit lib; };
   requiresEligibility = qualificationSet.kernelVersion == eligibility.version;
@@ -227,6 +248,7 @@ let
   '';
 in
 assert livepatchRegressionTest != null || planPath != "";
+assert prefixRequest == null || livepatchRegressionTest == null;
 assert livepatchRegressionTest != null || capturePath != "";
 assert setId != "";
 assert plan.schemaVersion == 1;
@@ -240,6 +262,7 @@ assert plannedReleases == capturedReleases;
 assert capturedTargetValidation;
 assert livepatchRegressionTest == null || configValidation;
 lib.mkMerge [
+
   {
     # A deliberate test-level mkForce still wins and makes the evaluated
     # sentinel false, so the metadata partition can report that script as a
@@ -313,5 +336,19 @@ lib.mkMerge [
       loadOnBoot = lib.mkOverride 60 targetEligible;
       loadOnSwitch = lib.mkOverride 60 false;
     };
+  })
+  (lib.mkIf (prefixRequest != null) {
+    # Keep config-dependent eligibility in this lazy value, not on _module.args.
+    _module.args.livepatchQualificationTestTip = if requestedMachine then checkedPrefix else null;
+  })
+  (lib.mkIf requestedMachine {
+    # Keep test-level mkForce precedence for the build and validation.
+    boot.kernelBuildRevision = lib.mkOverride 60 1;
+    assertions = [
+      {
+        assertion = configValidation;
+        message = "Requested livepatch regression prefix does not match the configured target";
+      }
+    ];
   })
 ]
