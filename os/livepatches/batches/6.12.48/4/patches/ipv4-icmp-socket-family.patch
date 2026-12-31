@@ -1,0 +1,312 @@
+From 258b838928bca7d0b0a4aa6c3b340d089bd100fa Mon Sep 17 00:00:00 2001
+From: Juan Agustin Niccolini <juanagusnicco@gmail.com>
+Date: Wed, 16 Dec 2026 03:06:34 -0500
+Subject: [PATCH] [vpsAdminOS] ipv4: ignore ICMP errors for IPv6 sockets (v2)
+
+Apply the stable ICMP socket-family correction to the configured Linux
+6.12.48 build-1 source. IPv4 error lookup can find an IPv6 socket through
+its placeholder IPv4 address or a UDP wildcard bind. Ignoring errors for
+sockets that send IPv6 prevents IPv4 route handling from treating an IPv6
+route as an rtable, and avoids aborting an unrelated IPv6 handshake.
+
+Keep the stable TCP request and address-family guards, UDP family checks,
+route-family check and both MPTCP WRITE_ONCE changes together. Preserve
+native lifetime, locking, request policy, accounting and failure paths.
+The dormant MPTCP changes remain part of the correction even when MPTCP
+is not configured.
+
+For this livepatch target, adding 28 TCP source lines also changes the
+FORTIFY diagnostic line numbers in the unrelated TCP MD5 implementation.
+Fold a layout-only adaptation into the correction: rewrap four block
+comments associated with tcp_v4_err and remove eleven empty separators.
+Keep comment words, attribution and order, and all stable-applied code
+lines, directives and continuations. Preserve native lines 1-476 and the
+complete suffix from line 660 at their original positions. No other
+function is adapted, and no diagnostic or compiler mechanism is changed.
+
+Upstream: 10d1066aa67c856816581a4c474dc57db092078e
+Stable origin: gregkh/linux 5cba3d0c7932668cd32212844f7141672c735b65
+Original correction by Juan Agustin Niccolini. Local layout adaptation
+by the vpsAdminOS source adapter agent. No upstream review of the local
+adaptation is implied.
+
+Development history:
+- v1: The pristine stable correction rejects IPv4 ICMP handling for
+  sockets that send IPv6 and pairs the new reader with MPTCP writers.
+- v2: Fold comment and blank-line balancing into the same correction to
+  preserve the native TCP suffix and diagnostic source locations.
+
+Source comparisons establish unchanged ordered code and comment content,
+unchanged other four patched files and exact native suffix positions.
+This is source-only validation, not compiled-object or runtime proof.
+---
+ net/ipv4/route.c     |  3 +-
+ net/ipv4/tcp_ipv4.c  | 92 ++++++++++++++++++++++----------------------
+ net/ipv4/udp.c       | 15 +++++++-
+ net/mptcp/protocol.h |  2 +-
+ net/mptcp/subflow.c  |  2 +-
+ 5 files changed, 64 insertions(+), 50 deletions(-)
+
+diff --git a/net/ipv4/route.c b/net/ipv4/route.c
+index 261ddb6542a40..559d0fa83b8b7 100644
+--- a/net/ipv4/route.c
++++ b/net/ipv4/route.c
+@@ -1127,7 +1127,8 @@ void ipv4_sk_update_pmtu(struct sk_buff *skb, struct sock *sk, u32 mtu)
+ 
+ 	odst = sk_dst_get(sk);
+ 
+-	if (sock_owned_by_user(sk) || !odst) {
++	if (sock_owned_by_user(sk) || !odst ||
++	    odst->ops->family != AF_INET) {
+ 		__ipv4_sk_update_pmtu(skb, sk, mtu);
+ 		goto out;
+ 	}
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index 824048679e1b8..7ed50eed0040f 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -474,22 +474,32 @@ void tcp_ld_RTO_revert(struct sock *sk, u32 seq)
+ }
+ EXPORT_SYMBOL(tcp_ld_RTO_revert);
+ 
+-/*
+- * This routine is called by the ICMP module when it gets some
+- * sort of error condition.  If err < 0 then the socket should
+- * be closed and the error returned to the user.  If err > 0
+- * it's just the icmp type << 8 | icmp code.  After adjustment
+- * header points to the first 8 bytes of the tcp header.  We need
+- * to find the appropriate port.
+- *
+- * The locking strategy used here is very "optimistic". When
+- * someone else accesses the socket the ICMP is just dropped
+- * and for some paths there is no check at all.
+- * A more general error queue to queue errors for later handling
+- * is probably better.
+- *
++/* This routine is called by the ICMP module when it gets some sort of error condition. If
++ * err < 0 then the socket should be closed and the error returned to the user. If err > 0
++ * it's just the icmp type << 8 | icmp code. After adjustment header points to the first 8
++ * bytes of the tcp header. We need to find the appropriate port. The locking strategy used
++ * here is very "optimistic". When someone else accesses the socket the ICMP is just dropped
++ * and for some paths there is no check at all. A more general error queue to queue errors
++ * for later handling is probably better.
+  */
+ 
++/* Checks the ops, not sk_family, because v4-mapped sockets and requests
++ * made from an IPv4 SYN are AF_INET6 too but send IPv4.
++ */
++static bool tcp_sk_sends_ipv6(const struct sock *sk)
++{
++#if IS_ENABLED(CONFIG_IPV6)
++	if (sk->sk_family != AF_INET6)
++		return false;
++	if (sk->sk_state == TCP_NEW_SYN_RECV)
++		return inet_reqsk(sk)->rsk_ops->family == AF_INET6;
++	return READ_ONCE(inet_csk(sk)->icsk_af_ops)->net_header_len ==
++	       sizeof(struct ipv6hdr);
++#else
++	return false;
++#endif
++}
++
+ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ {
+ 	const struct iphdr *iph = (const struct iphdr *)skb->data;
+@@ -518,6 +528,11 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 	}
+ 	seq = ntohl(th->seq);
+ 	if (sk->sk_state == TCP_NEW_SYN_RECV) {
++		if (unlikely(tcp_sk_sends_ipv6(sk))) {
++			sock_gen_put(sk);
++			__ICMP_INC_STATS(net, ICMP_MIB_INERRORS);
++			return -ENOENT;
++		}
+ 		tcp_req_err(sk, seq, type == ICMP_PARAMETERPROB ||
+ 				     type == ICMP_TIME_EXCEEDED ||
+ 				     (type == ICMP_DEST_UNREACH &&
+@@ -525,17 +540,20 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 				       code == ICMP_HOST_UNREACH)));
+ 		return 0;
+ 	}
+-
+ 	if (tcp_ao_ignore_icmp(sk, AF_INET, type, code)) {
+ 		sock_put(sk);
+ 		return 0;
+ 	}
+-
+ 	bh_lock_sock(sk);
+-	/* If too many ICMPs get dropped on busy
+-	 * servers this needs to be solved differently.
+-	 * We do take care of PMTU discovery (RFC1191) special case :
+-	 * we can receive locally generated ICMP messages while socket is held.
++	if (unlikely(tcp_sk_sends_ipv6(sk))) {
++		bh_unlock_sock(sk);
++		sock_put(sk);
++		__ICMP_INC_STATS(net, ICMP_MIB_INERRORS);
++		return -ENOENT;
++	}
++	/* If too many ICMPs get dropped on busy servers this needs to be solved differently. We
++	 * do take care of PMTU discovery (RFC1191) special case : we can receive locally
++	 * generated ICMP messages while socket is held.
+ 	 */
+ 	if (sock_owned_by_user(sk)) {
+ 		if (!(type == ICMP_DEST_UNREACH && code == ICMP_FRAG_NEEDED))
+@@ -543,7 +561,6 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 	}
+ 	if (sk->sk_state == TCP_CLOSE)
+ 		goto out;
+-
+ 	if (static_branch_unlikely(&ip4_min_ttl)) {
+ 		/* min_ttl can be changed concurrently from do_ip_setsockopt() */
+ 		if (unlikely(iph->ttl < READ_ONCE(inet_sk(sk)->min_ttl))) {
+@@ -551,7 +568,6 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 			goto out;
+ 		}
+ 	}
+-
+ 	tp = tcp_sk(sk);
+ 	/* XXX (TFO) - tp->snd_una should be ISN (tcp_create_openreq_child() */
+ 	fastopen = rcu_dereference(tp->fastopen_rsk);
+@@ -576,7 +592,6 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 	case ICMP_DEST_UNREACH:
+ 		if (code > NR_ICMP_UNREACH)
+ 			goto out;
+-
+ 		if (code == ICMP_FRAG_NEEDED) { /* PMTU discovery (RFC1191) */
+ 			/* We are not interested in TCP_LISTEN and open_requests
+ 			 * (SYN-ACKs send out by Linux are always <576bytes so
+@@ -584,7 +599,6 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 			 */
+ 			if (sk->sk_state == TCP_LISTEN)
+ 				goto out;
+-
+ 			WRITE_ONCE(tp->mtu_info, info);
+ 			if (!sock_owned_by_user(sk)) {
+ 				tcp_v4_mtu_reduced(sk);
+@@ -594,11 +608,8 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 			}
+ 			goto out;
+ 		}
+-
+ 		err = icmp_err_convert[code].errno;
+-		/* check if this ICMP message allows revert of backoff.
+-		 * (see RFC 6069)
+-		 */
++		/* check if this ICMP message allows revert of backoff. (see RFC 6069) */
+ 		if (!fastopen &&
+ 		    (code == ICMP_NET_UNREACH || code == ICMP_HOST_UNREACH))
+ 			tcp_ld_RTO_revert(sk, seq);
+@@ -618,9 +629,7 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 		 */
+ 		if (fastopen && !fastopen->sk)
+ 			break;
+-
+ 		ip_icmp_error(sk, skb, err, th->dest, info, (u8 *)th);
+-
+ 		if (!sock_owned_by_user(sk))
+ 			tcp_done_with_error(sk, err);
+ 		else
+@@ -628,22 +637,14 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 		goto out;
+ 	}
+ 
+-	/* If we've already connected we will keep trying
+-	 * until we time out, or the user gives up.
+-	 *
+-	 * rfc1122 4.2.3.9 allows to consider as hard errors
+-	 * only PROTO_UNREACH and PORT_UNREACH (well, FRAG_FAILED too,
+-	 * but it is obsoleted by pmtu discovery).
+-	 *
+-	 * Note, that in modern internet, where routing is unreliable
+-	 * and in each dark corner broken firewalls sit, sending random
+-	 * errors ordered by their masters even this two messages finally lose
+-	 * their original sense (even Linux sends invalid PORT_UNREACHs)
+-	 *
+-	 * Now we are in compliance with RFCs.
+-	 *							--ANK (980905)
++	/* If we've already connected we will keep trying until we time out, or the user gives up.
++	 * rfc1122 4.2.3.9 allows to consider as hard errors only PROTO_UNREACH and PORT_UNREACH
++	 * (well, FRAG_FAILED too, but it is obsoleted by pmtu discovery). Note, that in modern
++	 * internet, where routing is unreliable and in each dark corner broken firewalls sit,
++	 * sending random errors ordered by their masters even this two messages finally lose their
++	 * original sense (even Linux sends invalid PORT_UNREACHs) Now we are in compliance with
++	 * RFCs. --ANK (980905)
+ 	 */
+-
+ 	if (!sock_owned_by_user(sk) &&
+ 	    inet_test_bit(RECVERR, sk)) {
+ 		WRITE_ONCE(sk->sk_err, err);
+@@ -651,7 +652,6 @@ int tcp_v4_err(struct sk_buff *skb, u32 info)
+ 	} else	{ /* Only an error on timeout */
+ 		WRITE_ONCE(sk->sk_err_soft, err);
+ 	}
+-
+ out:
+ 	bh_unlock_sock(sk);
+ 	sock_put(sk);
+diff --git a/net/ipv4/udp.c b/net/ipv4/udp.c
+index f4e24fc878fab..4536c5dac5e2e 100644
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -694,6 +694,17 @@ static int __udp4_lib_err_encap_no_sk(struct sk_buff *skb, u32 info)
+ 	return -ENOENT;
+ }
+ 
++static bool inet6_sk_no_ipv4_addr(const struct sock *sk)
++{
++#if IS_ENABLED(CONFIG_IPV6)
++	return sk->sk_family == AF_INET6 &&
++	       !ipv6_addr_any(&sk->sk_v6_rcv_saddr) &&
++	       !ipv6_addr_v4mapped(&sk->sk_v6_rcv_saddr);
++#else
++	return false;
++#endif
++}
++
+ /* Try to match ICMP errors to UDP tunnels by looking up a socket without
+  * reversing source and destination port: this will match tunnels that force the
+  * same destination port on both endpoints (e.g. VXLAN, GENEVE). Note that
+@@ -748,7 +759,7 @@ static struct sock *__udp4_lib_err_encap(struct net *net,
+ 		up = udp_sk(sk);
+ 
+ 		lookup = READ_ONCE(up->encap_err_lookup);
+-		if (!lookup || lookup(sk, skb))
++		if (!lookup || inet6_sk_no_ipv4_addr(sk) || lookup(sk, skb))
+ 			sk = NULL;
+ 	}
+ 
+@@ -790,6 +801,8 @@ int __udp4_lib_err(struct sk_buff *skb, u32 info, struct udp_table *udptable)
+ 			       iph->saddr, uh->source, skb->dev->ifindex,
+ 			       inet_sdif(skb), udptable, NULL);
+ 
++	if (sk && unlikely(inet6_sk_no_ipv4_addr(sk)))
++		sk = NULL;
+ 	if (!sk || READ_ONCE(udp_sk(sk)->encap_type)) {
+ 		/* No socket for error: try tunnels before discarding */
+ 		if (static_branch_unlikely(&udp_encap_needed_key)) {
+diff --git a/net/mptcp/protocol.h b/net/mptcp/protocol.h
+index 6f191b1259788..aedc3cabc06ef 100644
+--- a/net/mptcp/protocol.h
++++ b/net/mptcp/protocol.h
+@@ -813,7 +813,7 @@ static inline void mptcp_subflow_tcp_fallback(struct sock *sk,
+ 	sk->sk_write_space = sk_stream_write_space;
+ 	sk->sk_error_report = ctx->tcp_error_report;
+ 
+-	inet_csk(sk)->icsk_af_ops = ctx->icsk_af_ops;
++	WRITE_ONCE(inet_csk(sk)->icsk_af_ops, ctx->icsk_af_ops);
+ }
+ 
+ void __init mptcp_proto_init(void);
+diff --git a/net/mptcp/subflow.c b/net/mptcp/subflow.c
+index a05f201d194c5..77d5e82a1bb0f 100644
+--- a/net/mptcp/subflow.c
++++ b/net/mptcp/subflow.c
+@@ -1548,7 +1548,7 @@ void mptcpv6_handle_mapped(struct sock *sk, bool mapped)
+ 		return;
+ 
+ 	subflow->icsk_af_ops = icsk->icsk_af_ops;
+-	icsk->icsk_af_ops = target;
++	WRITE_ONCE(icsk->icsk_af_ops, target);
+ }
+ #endif
+ 

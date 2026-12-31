@@ -95,6 +95,94 @@ let
       ${guard.beforeLoad}
       printf '%s\n' '${callback}'
     '';
+  # Catalog metadata drives the fixture, never the reader's independent cap.
+  # A new tip must exercise this real admission path and expose a stale cap.
+  releases = map (unit: unit.batch.release) (
+    builtins.filter (unit: unit.batch.kernelVersion == version) (
+      import ../../../os/livepatches/batches { inherit (pkgs) lib; }
+    )
+  );
+  stackInput =
+    planned: captured: tip:
+    baseInput
+    // {
+      planSet = baseInput.planSet // {
+        id = tip;
+        members = map (release: { inherit release; }) planned;
+      };
+      capturedSet.members = pkgs.lib.imap0 (
+        index: release:
+        let
+          producer = "/nix/store/33333333333333333333333333333333-fixture-livepatch-${toString index}";
+          moduleName = "lp_fixture_${toString index}";
+        in
+        {
+          inherit release;
+          identity = (builtins.head baseInput.capturedSet.members).identity // {
+            inherit producer moduleName;
+            module = "${producer}/lib/modules/${version}/extra/${moduleName}.ko";
+          };
+        }
+      ) captured;
+    };
+  stack = stackInput releases releases (pkgs.lib.last releases);
+  dedicatedStack = eligibility.qualificationInput (
+    stack
+    // {
+      row = {
+        rowId = "synthetic-full-stack";
+        platform.id = "intel";
+      };
+    }
+  );
+  describe =
+    input: callback:
+    let
+      guard = guardFor input false;
+    in
+    {
+      script = bootScript guard callback;
+      verify = guard.verify;
+      digest = eligibility.digest input;
+    };
+  five = builtins.genList (index: "${version}.${toString (index + 1)}") 5;
+  gapped = [
+    "${version}.1"
+    "${version}.2"
+    "${version}.4"
+  ];
+  duplicated = [
+    "${version}.1"
+    "${version}.2"
+    "${version}.2"
+    "${version}.4"
+  ];
+  reordered = [
+    "${version}.2"
+    "${version}.1"
+    "${version}.3"
+    "${version}.4"
+  ];
+  stackFixtures = pkgs.writeText "livepatch-eligibility-stack-fixtures.json" (
+    builtins.toJSON {
+      inherit releases;
+      modules =
+        map (member: member.identity.module)
+          (stackInput five five (pkgs.lib.last five)).capturedSet.members;
+      ordinary = describe stack "manager";
+      dedicated = describe dedicatedStack "shell-and-adapter";
+      negatives = map (input: describe input "must-not-run") [
+        (stackInput [ ] [ ] (pkgs.lib.last releases))
+        (stackInput five five (pkgs.lib.last five))
+        (stackInput releases (pkgs.lib.reverseList releases) (pkgs.lib.last releases))
+        (stackInput releases (pkgs.lib.init releases) (pkgs.lib.last releases))
+        (stackInput gapped gapped (pkgs.lib.last gapped))
+        (stackInput duplicated duplicated (pkgs.lib.last duplicated))
+        (stackInput reordered reordered (pkgs.lib.last reordered))
+        (stackInput releases releases "${version}.3")
+      ];
+    }
+  );
   fixtures = pkgs.writeText "livepatch-eligibility-fixtures.py" ''
     import base64
     import gzip
@@ -112,7 +200,8 @@ let
     boot_id = root / "proc/sys/kernel/random/boot_id"
     generation = "/nix/store/22222222222222222222222222222222-fixture-generation"
     module = "${producer}/lib/modules/${version}/extra/lp_fixture.ko"
-    ordinary, dedicated, crash_dump, verify, crash_verify = sys.argv[1:]
+    ordinary, dedicated, crash_dump, verify, crash_verify, stack_file = sys.argv[1:]
+    stack = json.loads(Path(stack_file).read_bytes())
     digest = "${eligibility.digest dedicatedInput}"
     boot_a = "11111111-1111-4111-8111-111111111111"
     boot_b = "22222222-2222-4222-8222-222222222222"
@@ -130,7 +219,7 @@ let
 
     def prepare(is_amd):
         shutil.rmtree(root, ignore_errors=True)
-        for path in ("${kernelImage}", "/sys/kernel/notes", "${nativeModuleTree}/${modulePath}", module):
+        for path in ("${kernelImage}", "/sys/kernel/notes", "${nativeModuleTree}/${modulePath}", module, *stack["modules"]):
             write(root / path[1:], payload)
         (root / "sys/kernel/livepatch").mkdir()
         (root / "sys/module").mkdir()
@@ -165,6 +254,7 @@ let
             assert result.returncode == 93 and len(lines) == 1, result
             assert (data["decision"], data["reason"]) == ("refuse", reason), data
             assert not receipt.is_file()
+        return data
 
     def verified(binding=digest, script=verify):
         return subprocess.run([script, binding], capture_output=True, timeout=8).returncode == 0
@@ -292,6 +382,42 @@ let
     assert not verified()
     write(alias, amd.replace(",0174", ",0173,0174"))
     run(ordinary, None, "call-depth-active")
+
+    # Execute the generated production guard, not a copied stack predicate.
+    full = stack["dedicated"]
+    ordinary_full = stack["ordinary"]
+    tip = stack["releases"][-1]
+    for fixture, is_amd, callback, row, platform in (
+        (full, False, "shell-and-adapter", "synthetic-full-stack", "intel"),
+        (ordinary_full, True, "manager", None, None),
+    ):
+        prepare(is_amd)
+        assert not verified(fixture["digest"], fixture["verify"])
+        data = run(fixture["script"], callback)
+        assert (data["set"], data["row"], data["platform"], data["binding"]) == (
+            tip, row, platform, fixture["digest"]), data
+        assert receipt.stat().st_mode & 0o777 == 0o400
+        assert receipt.parent.stat().st_mode & 0o777 == 0o700
+        assert verified(fixture["digest"], fixture["verify"])
+        assert not verified("0" * 64, fixture["verify"])
+        assert not verified(digest, fixture["verify"])
+
+    prepare(False)
+    run(full["script"], "shell-and-adapter")
+    fourth = root / stack["modules"][3][1:]
+    write(fourth, b"corrupt fourth livepatch")
+    run(full["script"], None, "member-bytes")
+    assert not verified(full["digest"], full["verify"])
+    write(fourth, payload)
+    run(full["script"], "shell-and-adapter")
+    assert verified(full["digest"], full["verify"])
+
+    for fixture in stack["negatives"]:
+        prepare(True)
+        run(ordinary_full["script"], "manager")
+        run(fixture["script"], None, "stack-binding")
+        assert not verified(fixture["digest"], fixture["verify"])
+        assert not verified(ordinary_full["digest"], ordinary_full["verify"])
   '';
 in
 assert rejectedMode baseInput "true";
@@ -303,5 +429,5 @@ assert rejectedMode (baseInput // { platform = "intel"; }) true;
 ''
   ${pkgs.python3}/bin/python3 -I ${fixtures} ${bootScript ordinary "manager"} \
     ${bootScript dedicated "shell-and-adapter"} ${bootScript crashDump "manager"} \
-    ${dedicated.verify} ${crashDump.verify}
+    ${dedicated.verify} ${crashDump.verify} ${stackFixtures}
 ''

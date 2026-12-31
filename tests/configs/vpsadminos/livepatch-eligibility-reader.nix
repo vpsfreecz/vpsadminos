@@ -168,7 +168,7 @@
       members = binding["members"]
       releases = binding["releases"]
       require(version == binding["kernel"] and build == binding["build"] == options["kernelBuild"]
-              and 1 <= len(releases) <= 3 and releases == [member["release"] for member in members]
+              and 1 <= len(releases) <= 4 and releases == [member["release"] for member in members]
               and releases == [f"{version}.{index}" for index in range(1, len(releases) + 1)]
               and binding["set"] == releases[-1], "stack-binding")
       require((binding["row"] is None and binding["platform"] is None)
