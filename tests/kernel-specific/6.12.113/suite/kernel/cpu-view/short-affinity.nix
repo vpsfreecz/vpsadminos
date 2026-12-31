@@ -13,6 +13,7 @@ import ../../../../../make-test.nix (
     releasesBySet = {
       "6.12.113.7" = releasesThrough7;
       "6.12.113.8" = releasesThrough7 ++ [ "6.12.113.8" ];
+      "6.12.113.15" = map (ordinal: "${kernelVersion}.${toString ordinal}") (lib.range 1 15);
     };
     requestedSetId = builtins.getEnv "VPSADMINOS_LIVEPATCH_SET_ID";
     expectedReleases = releasesBySet.${requestedSetId} or null;
