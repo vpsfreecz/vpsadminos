@@ -6,7 +6,7 @@
   ...
 }:
 let
-  ordinals = lib.range 1 3;
+  ordinals = lib.range 1 5;
   producers = map (ordinal: packages.${"livepatch-release-6_12_120_" + toString ordinal}) ordinals;
   producer = packages.livepatch-release-6_12_120_1;
   successor = packages.livepatch-release-6_12_120_2;
@@ -26,6 +26,8 @@ assert
   == map (producer: [ producer.batch.moduleName ]) producers;
 assert
   map (batch: builtins.length batch.variants) manager.batches == [
+    1
+    1
     1
     1
     1

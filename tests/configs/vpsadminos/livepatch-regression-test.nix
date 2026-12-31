@@ -100,10 +100,10 @@ let
       ]
       ++ builtins.tail members
     );
-  # The current full plan/capture is valid, but its .16 tip is not a test prefix.
+  # The current full plan/capture is valid, but its .18 tip is not a test prefix.
   fullPrefixArgs = (prefixArgs 15) // {
-    tip = "6.12.113.16";
-    setId = "6.12.113.16";
+    tip = "6.12.113.18";
+    setId = "6.12.113.18";
     planJson = builtins.toJSON prefixContext.qualification;
     captureJson = builtins.unsafeDiscardStringContext (
       builtins.toJSON (prefixCapture prefixContext.qualification)
@@ -115,7 +115,10 @@ let
     ((prefixArgs 7) // { tip = "6.12.113.6"; })
     ((prefixArgs 6) // { tip = "6.12.113.15"; })
     ((prefixArgs 6) // { tip = "6.12.113.16"; })
+    ((prefixArgs 6) // { tip = "6.12.113.17"; })
+    ((prefixArgs 6) // { tip = "6.12.113.18"; })
     ((prefixArgs 6) // { tip = "6.12.120.3"; })
+    ((prefixArgs 6) // { tip = "6.12.120.5"; })
     ((prefixArgs 6) // { tip = "6.12.113.015"; })
     ((prefixArgs 6) // { tip = ""; })
     ((prefixArgs 6) // { setId = null; })

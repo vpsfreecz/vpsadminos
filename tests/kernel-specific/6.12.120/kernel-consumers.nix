@@ -57,6 +57,20 @@ let
           ;
       };
       predecessor = reference root;
+      fragment = {
+        object = "nf_defrag_ipv6";
+        symbol = "nf_ct_frag6_gather";
+        sympos = 0;
+      };
+      fragmentFunction =
+        semanticFixes:
+        fragment
+        // {
+          semanticFixes = lib.sort builtins.lessThan semanticFixes;
+          oracleIds = [ "conntrack-ipv6-transport-operation-safety" ];
+        };
+      reader = builtins.elemAt batches 3;
+      transport = builtins.elemAt batches 4;
       # Keep the existing .2 successor projection independent of the new tip.
       successor = builtins.elemAt batches 1;
       extendedLineage = lib.imap0 (
@@ -70,20 +84,40 @@ let
       actual = config.system.build.livePatchModules;
       manager = auditJSON config.system.build.livePatchManagerConfig.text;
     in
-    assert releases == map (ordinal: "6.12.120.${toString ordinal}") (lib.range 1 3);
-    assert map (batch: batch.releaseOrdinal) batches == lib.range 1 3;
+    assert releases == map (ordinal: "6.12.120.${toString ordinal}") (lib.range 1 5);
+    assert map (batch: batch.releaseOrdinal) batches == lib.range 1 5;
     assert prefixUnchanged && root.releaseOrdinal == 1;
     assert root.lineage.predecessorBatch == null && root.lineage.ancestors == [ ];
     assert retainedUnchanged;
     assert successor.lineage.predecessorBatch == predecessor;
     assert successor.lineage.ancestors == [ predecessor ];
     assert lib.all (unchanged: unchanged) extendedLineage;
+    assert reader.lineage.predecessorBatch == reference (builtins.elemAt batches 2);
+    # The reader is this target's first gather owner, not a missing function.
+    assert reader.lineage.functions == [ ];
+    assert transport.lineage.predecessorBatch == reference reader;
+    assert transport.lineage.functions == [ (fragment // { predecessorOwner = reference reader; }) ];
+    assert
+      reader.build.expected.functions == [
+        (fragmentFunction [
+          "conntrack-ipv6-fragment-reader"
+        ])
+      ];
+    assert
+      transport.build.expected.functions == [
+        (fragmentFunction [
+          "conntrack-ipv6-fragment-reader"
+          "conntrack-ipv6-fragment-transport"
+        ])
+      ];
     assert builtins.attrNames actual == releases;
     assert lib.all (batch: actual.${batch.release}.batch == batch) batches;
     assert lib.all (entry: entry.compatibility == [ ]) normalized;
     assert map (batch: batch.release) manager.batches == releases;
     assert
       map (batch: builtins.length batch.variants) manager.batches == [
+        1
+        1
         1
         1
         1

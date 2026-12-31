@@ -255,7 +255,7 @@ let
     # One retained .1 variant follows all canonical modules in store paths.
     &&
       lib.splitString "\n" view.paths == (map (release: toString (normalModule release)) releases)
-      ++ lib.drop 16 (lib.splitString "\n" normalView.paths);
+      ++ lib.drop 18 (lib.splitString "\n" normalView.paths);
   failsProjection = os: !(builtins.tryEval (builtins.deepSeq (targetView os) true)).success;
   checkTestPrefix =
     n:
@@ -474,7 +474,7 @@ assert (builtins.head planOne.sets).targetRequirements.kernelBuildRevision == 1;
 assert
   builtins.attrNames testPrefixes == lib.sort builtins.lessThan (map testPrefixName testOrdinals);
 assert builtins.all checkTestPrefix testOrdinals;
-assert normalView.assertions && builtins.length (builtins.attrNames normalView.modules) == 16;
+assert normalView.assertions && builtins.length (builtins.attrNames normalView.modules) == 18;
 assert builtins.all checkProjection testOrdinals;
 assert
   targetView (targetSystem {
@@ -494,6 +494,23 @@ assert failsProjection (targetSystem {
     }
   ];
 });
+assert builtins.all
+  (
+    ordinal:
+    failsProjection (targetSystem {
+      specialArgs.livepatchPrefixTestVM = "6.12.113.${toString ordinal}";
+      modules = [
+        {
+          osctl.test-shell.enable = true;
+          _module.args.livepatchQualificationTestTip = "6.12.113.${toString ordinal}";
+        }
+      ];
+    })
+  )
+  [
+    17
+    18
+  ];
 assert failsProjection (
   projectedTarget 6 { modules = [ { osctl.test-shell.enable = lib.mkForce false; } ]; }
 );

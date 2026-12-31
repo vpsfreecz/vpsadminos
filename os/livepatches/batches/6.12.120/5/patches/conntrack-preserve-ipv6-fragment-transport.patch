@@ -1,0 +1,150 @@
+From 4bceec43ad417794c210b5652f590c0f9f726d0a Mon Sep 17 00:00:00 2001
+From: Jakub Skokan <jakub.skokan@havefun.cz>
+Date: Thu, 31 Dec 2026 00:32:22 +0100
+Subject: [PATCH] [vpsAdminOS] netfilter: preserve conntrack IPv6 fragment
+ transport metadata
+
+Complete the two-stage livepatch adaptation for CVE-2026-157642. The
+published correction avoids replacing incoming transport metadata with a
+fragment-header marker when IPv6 extension headers precede fragmentation.
+
+Use the complete published gather writer: find the fragment header from
+data plus its offset, remove transport save/overwrite/restore, and retain
+the -EPROTO-to-success behavior. Mark the head as metadata-preserving only
+at the existing locked, successful offset-zero insertion, together with
+FIRST_IN. A rejected fragment, duplicate or tail cannot publish that bit.
+
+Carry the same dual-format reader as the prior bridge. Ignore only bit 5
+in the full-length test, read the header before pulled data, and account
+checksums using the explicit unfragmentable length. Tagged heads get the
+published conditional transport adjustment; legacy heads retain the reset
+because their incoming offset was already overwritten.
+
+The bridge must be fully converged before this writer runs. Reverse and
+remove this writer completely before removing the bridge; never force or
+skip a stage. Both stages can process either format during cancellation
+or stalls. The correction protects newly accepted heads after convergence,
+not earlier legacy queues. Residual tagged queues reaching the old reader
+on full reversal wait or expire normally, with possible finite residual
+loss and resource pressure. No quiescence or runtime safety claim is made.
+
+The selected correction is stable/linux
+d2335c72c2e8504fcfc9aa0081c1ac77c74103fa (first in 6.12.123), from
+upstream e048a66805d89abb1694a6cdb3353a0ec2322792. Pablo Neira Ayuso
+authored the correction, heavily based on Ryosuke Iwahashi's patch;
+Sasha Levin carried the stable backport. The dual-format protocol is a
+vpsAdminOS adaptation, not part of that published correction.
+
+This is a full projection on the native 6.12.120 source, not a delta to
+another livepatch. Its independent int prev_nhoff widening is already
+native and remains unchanged.
+
+diff --git a/net/ipv6/netfilter/nf_conntrack_reasm.c b/net/ipv6/netfilter/nf_conntrack_reasm.c
+index 6f17cabf82e45af44440607d052efd419c08eac8..577b81558f5795a3bbe977618e8ff56af4d8cdc8 100644
+--- a/net/ipv6/netfilter/nf_conntrack_reasm.c
++++ b/net/ipv6/netfilter/nf_conntrack_reasm.c
+@@ -31,6 +31,9 @@
+ #include <net/netfilter/ipv6/nf_defrag_ipv6.h>
+ #include <net/netns/generic.h>
+ 
++/* Accepted first fragment preserves incoming transport metadata. */
++#define NF_CT_FRAG6_TRANSPORT_PRESERVED BIT(5)
++
+ static const char nf_frags_cache_name[] = "nf-frags";
+ 
+ static unsigned int nf_frag_pernet_id __read_mostly;
+@@ -281,10 +284,12 @@ static int nf_ct_frag6_queue(struct frag_queue *fq, struct sk_buff *skb,
+ 	 */
+ 	if (offset == 0) {
+ 		fq->nhoffset = nhoff;
+-		fq->q.flags |= INET_FRAG_FIRST_IN;
++		fq->q.flags |= INET_FRAG_FIRST_IN |
++			       NF_CT_FRAG6_TRANSPORT_PRESERVED;
+ 	}
+ 
+-	if (fq->q.flags == (INET_FRAG_FIRST_IN | INET_FRAG_LAST_IN) &&
++	if ((fq->q.flags & ~NF_CT_FRAG6_TRANSPORT_PRESERVED) ==
++	    (INET_FRAG_FIRST_IN | INET_FRAG_LAST_IN) &&
+ 	    fq->q.meat == fq->q.len) {
+ 		unsigned long orefdst = skb->_skb_refdst;
+ 
+@@ -320,8 +325,9 @@ static int nf_ct_frag6_reasm(struct frag_queue *fq, struct sk_buff *skb,
+ 			     struct sk_buff *prev_tail, struct net_device *dev,
+ 			     int *refs)
+ {
++	int payload_len, unfrag_len;
++	struct frag_hdr *fhdr;
+ 	void *reasm_data;
+-	int payload_len;
+ 	u8 ecn;
+ 
+ 	inet_frag_kill(&fq->q, refs);
+@@ -348,14 +354,25 @@ static int nf_ct_frag6_reasm(struct frag_queue *fq, struct sk_buff *skb,
+ 
+ 	/* We have to remove fragment header from datagram and to relocate
+ 	 * header in order to calculate ICV correctly. */
+-	skb_network_header(skb)[fq->nhoffset] = skb_transport_header(skb)[0];
++	fhdr = (struct frag_hdr *)skb->data - 1;
++	skb_network_header(skb)[fq->nhoffset] = fhdr->nexthdr;
+ 	memmove(skb->head + sizeof(struct frag_hdr), skb->head,
+ 		(skb->data - skb->head) - sizeof(struct frag_hdr));
+ 	if (skb_mac_header_was_set(skb))
+ 		skb->mac_header += sizeof(struct frag_hdr);
+ 	skb->network_header += sizeof(struct frag_hdr);
+ 
+-	skb_reset_transport_header(skb);
++	if (fq->q.flags & NF_CT_FRAG6_TRANSPORT_PRESERVED) {
++		/* Adjust transport_header if it points to the memmove'd area. */
++		if (skb_transport_header_was_set(skb) &&
++		    skb_transport_header(skb) < skb->data)
++			skb->transport_header += sizeof(struct frag_hdr);
++	} else {
++		/* Legacy heads no longer retain the incoming transport offset. */
++		skb_reset_transport_header(skb);
++	}
++
++	unfrag_len = -skb_network_offset(skb);
+ 
+ 	inet_frag_reasm_finish(&fq->q, skb, reasm_data, false);
+ 
+@@ -368,8 +385,7 @@ static int nf_ct_frag6_reasm(struct frag_queue *fq, struct sk_buff *skb,
+ 
+ 	/* Yes, and fold redundant checksum back. 8) */
+ 	if (skb->ip_summed == CHECKSUM_COMPLETE)
+-		skb->csum = csum_partial(skb_network_header(skb),
+-					 skb_network_header_len(skb),
++		skb->csum = csum_partial(skb_network_header(skb), unfrag_len,
+ 					 skb->csum);
+ 
+ 	fq->q.rb_fragments = RB_ROOT;
+@@ -448,7 +464,6 @@ find_prev_fhdr(struct sk_buff *skb, u8 *prevhdrp, int *prevhoff, int *fhoff)
+ 
+ int nf_ct_frag6_gather(struct net *net, struct sk_buff *skb, u32 user)
+ {
+-	u16 savethdr = skb->transport_header;
+ 	u8 nexthdr = NEXTHDR_FRAGMENT;
+ 	int fhoff, nhoff, ret;
+ 	struct frag_hdr *fhdr;
+@@ -477,9 +492,8 @@ int nf_ct_frag6_gather(struct net *net, struct sk_buff *skb, u32 user)
+ 	if (!pskb_may_pull(skb, fhoff + sizeof(*fhdr)))
+ 		return -ENOMEM;
+ 
+-	skb_set_transport_header(skb, fhoff);
+ 	hdr = ipv6_hdr(skb);
+-	fhdr = (struct frag_hdr *)skb_transport_header(skb);
++	fhdr = (struct frag_hdr *)(skb->data + fhoff);
+ 
+ 	rcu_read_lock();
+ 	fq = fq_find(net, fhdr->identification, user, hdr,
+@@ -493,10 +507,8 @@ int nf_ct_frag6_gather(struct net *net, struct sk_buff *skb, u32 user)
+ 	spin_lock_bh(&fq->q.lock);
+ 
+ 	ret = nf_ct_frag6_queue(fq, skb, fhdr, nhoff, &refs);
+-	if (ret == -EPROTO) {
+-		skb->transport_header = savethdr;
++	if (ret == -EPROTO)
+ 		ret = 0;
+-	}
+ 
+ 	spin_unlock_bh(&fq->q.lock);
+ 	rcu_read_unlock();

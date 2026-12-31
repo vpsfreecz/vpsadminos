@@ -109,6 +109,7 @@ set_id=$(jq -er '.setId' <<<"$row")
 case "$set_id" in
   6.12.120.1) expected_releases='["6.12.120.1"]' ;;
   6.12.120.2) expected_releases='["6.12.120.1","6.12.120.2"]' ;;
+  6.12.120.5) expected_releases='["6.12.120.1","6.12.120.2","6.12.120.3","6.12.120.4","6.12.120.5"]' ;;
   *) fail "unsupported affinity fixture set: $set_id" ;;
 esac
 

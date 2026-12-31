@@ -204,6 +204,7 @@ let
       expected_releases = {
         '6.12.120.1' => ['6.12.120.1'],
         '6.12.120.2' => ['6.12.120.1', '6.12.120.2'],
+        '6.12.120.5' => ['6.12.120.1', '6.12.120.2', '6.12.120.3', '6.12.120.4', '6.12.120.5'],
       }.fetch(set_id) { raise "unsupported affinity fixture set #{set_id}" }
       planned_members = plan_set.fetch('members')
       captured_members = captured_set.fetch('members')

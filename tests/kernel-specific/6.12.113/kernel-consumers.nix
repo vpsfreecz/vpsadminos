@@ -35,7 +35,7 @@ let
       retainedReleases = prefixReleases ++ [ "6.12.113.8" ];
       retainedCatalog = builtins.filter (unit: builtins.elem unit.batch.release retainedReleases) catalog;
       expectedReleases =
-        retainedReleases ++ map (ordinal: "6.12.113.${toString ordinal}") (lib.range 9 16);
+        retainedReleases ++ map (ordinal: "6.12.113.${toString ordinal}") (lib.range 9 18);
       normalize =
         catalog:
         livepatchLib.normalizeCatalog {
@@ -64,6 +64,21 @@ let
           ;
       };
       next = (lib.last retained).batch;
+      fragment = {
+        object = "nf_defrag_ipv6";
+        symbol = "nf_ct_frag6_gather";
+        sympos = 0;
+      };
+      fragmentFunction =
+        semanticFixes:
+        fragment
+        // {
+          semanticFixes = lib.sort builtins.lessThan semanticFixes;
+          oracleIds = [ "conntrack-ipv6-fragment-operation-safety" ];
+        };
+      fragmentOwner = (builtins.elemAt normalized 5).batch;
+      reader = (builtins.elemAt normalized 16).batch;
+      transport = (builtins.elemAt normalized 17).batch;
       ancestors = map (entry: reference entry.batch) prefix;
       prefixUnchanged = lib.take (builtins.length prefixReleases) normalized == prefix;
       retainedUnchanged = lib.take (builtins.length retainedReleases) normalized == retained;
@@ -89,12 +104,32 @@ let
       );
     in
     assert releases == expectedReleases;
-    assert map (entry: entry.batch.releaseOrdinal) normalized == lib.range 1 16;
+    assert map (entry: entry.batch.releaseOrdinal) normalized == lib.range 1 18;
     assert prefixUnchanged;
     assert retainedUnchanged;
     assert next.lineage.predecessorBatch == lib.last ancestors;
     assert next.lineage.ancestors == ancestors;
     assert lib.all (unchanged: unchanged) extendedLineage;
+    assert reader.lineage.predecessorBatch == reference ((builtins.elemAt normalized 15).batch);
+    assert
+      reader.lineage.functions == [ (fragment // { predecessorOwner = reference fragmentOwner; }) ];
+    assert transport.lineage.predecessorBatch == reference reader;
+    assert transport.lineage.functions == [ (fragment // { predecessorOwner = reference reader; }) ];
+    assert
+      reader.build.expected.functions == [
+        (fragmentFunction [
+          "conntrack-ipv6-nexthdr-offset"
+          "conntrack-ipv6-fragment-reader"
+        ])
+      ];
+    assert
+      transport.build.expected.functions == [
+        (fragmentFunction [
+          "conntrack-ipv6-nexthdr-offset"
+          "conntrack-ipv6-fragment-reader"
+          "conntrack-ipv6-fragment-transport"
+        ])
+      ];
     assert builtins.attrNames actual == lib.sort builtins.lessThan expectedReleases;
     assert lib.all (entry: actual.${entry.batch.release}.batch == entry.batch) normalized;
     assert map (entry: entry.release) managerConfig.batches == releases;
@@ -114,7 +149,7 @@ let
     assert
       if config.boot.zfsBuiltin then
         lib.all (entry: entry.canonical.targetId == configured.kernelTarget.id) published.variants
-        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 15 1
+        && map (entry: builtins.length entry.variants) managerConfig.batches == [ 2 ] ++ lib.replicate 17 1
         && builtins.elem (builtins.head published.variants).artifact.moduleName (
           map (variant: variant.name) (builtins.head managerConfig.batches).variants
         )

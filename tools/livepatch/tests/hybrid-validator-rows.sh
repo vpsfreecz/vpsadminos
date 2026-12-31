@@ -22,6 +22,7 @@ nfsd_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/vali
 mount_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/coredump-parked-task-lifetime.sh
 network_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/bridge-multicast-port-group-teardown.sh
 tcp_validator=$source_root/os/livepatches/batches/6.12.113/3/qualification/validators/tcp-reqsk-migration-timer-lifetime.sh
+capability_validator=$source_root/os/livepatches/batches/6.12.113/10/qualification/validators/file-capability-empty-write-validation.sh
 sequence_validator=$source_root/os/livepatches/batches/6.12.113/5/qualification/validators/nfsd-sequence-reply-bounds.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/livepatch-hybrid-validator.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
@@ -29,11 +30,11 @@ sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 jq -e '
   (.sets[0].members | length) as $members
-  | ($members == 4 or $members == 5)
-  and .counts.matrixRows == (if $members == 4 then 23 else 24 end)
-  and ([.rows[] | select(.scope == "fix")] | length) == (if $members == 4 then 15 else 16 end)
+  | ($members == 4 or $members == 5 or $members == 18)
+  and .counts.matrixRows == (if $members == 4 then 23 elif $members == 5 then 24 else 36 end)
+  and ([.rows[] | select(.scope == "fix")] | length) == (if $members == 4 then 15 elif $members == 5 then 16 else 28 end)
   and ([.rows[] | select(.scope == "fix" and .platformId == "amd")] | length)
-    == (if $members == 4 then 15 else 16 end)
+    == (if $members == 4 then 15 elif $members == 5 then 16 else 28 end)
   and ([.rows[] | select(.oracleIds == ["nfsd-sequence-operation-safety"])] | length)
     == (if $members == 4 then 0 else 1 end)
   and ([.rows[] | select(.scope == "fix" and .platformId == "intel")] | length) == 0
@@ -687,7 +688,15 @@ network	$network_validator	bridge-multicast-operation-safety	$work/network-marke
 tcp	$tcp_validator	tcp-reqsk-migration-timer-operation-safety	$work/tcp-marker.json	.identities[0].moduleName = "wrong-member"
 EOF
 
-if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 5 ]]; then
+if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 18 ]]; then
+  write_core_marker file-capability-operation-safety file-capability-empty-write-validation \
+    network 'valid file-capability roundtrips and retained metadata under the initial mapping' \
+    "$work/capability-marker.json" "$plan" "$work/capture.json"
+  run_validator capability-direct "$capability_validator" file-capability-operation-safety \
+    "$work/capability-marker.json" "$plan" "$work/large-capture.json"
+fi
+
+if [[ $(jq -r '.sets[0].members | length' "$plan") -ge 5 ]]; then
   [[ -f "$sequence_oracle" && ! -L "$sequence_oracle" ]]
   write_marker nfsd-sequence-operation-safety sequence "$work/sequence-marker.json"
   run_validator sequence-positive "$sequence_validator" nfsd-sequence-operation-safety \
