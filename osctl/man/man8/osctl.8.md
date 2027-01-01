@@ -1894,12 +1894,12 @@ transfer and start again.
   Block until container *ctid* enters one of the given states.
 
 `ct top` [*options*]
-  top-like TUI application showing running containers and their CPU, memory,
-  ZFS objsets and network usage. `ct top` can function in two modes: *realtime*
-  and *cumulative*. *realtime* mode shows CPU usage in percent and other
-  resources as usage per second, except memory and the number of processes.
-  *cumulative* mode shows all resource usage accumulated from the time `ct top`
-  was started.
+  Top-like TUI application showing running containers and their CPU, memory,
+  process counts, load, ZFS objset and network usage. *realtime* mode shows CPU
+  usage in percent and counter changes per second. Memory and process counts
+  are current values. *cumulative* mode counts from the first usable reading of
+  the current run. A counter reset or changed source resets that counter's
+  cumulative total. The `[host]` row is node usage minus container usage.
 
   Key bindings:
 
@@ -1910,71 +1910,29 @@ transfer and start again.
   `r`, `R`                  | Reverse sort order
   *up*, *down*              | Select containers
   *space*                   | Highlight selected container
-  *enter*, `t`              | Open top and filter container processes
-  `h`                       | Open htop and filter container processes
+  *enter*, `t`              | Open top for the selected container
+  `h`                       | Open htop for the selected container
   `PageDown`                | Scroll down
   `PageUp`                  | Scroll up
   `Home`                    | Scroll to the top
   `End`                     | Scroll to the bottom
   `m`                       | Toggle between `realtime` and `cumulative` mode.
-  `p`                       | Pause/unpause resource tracking.
+  `p`                       | Pause/resume displayed measurements.
   `/`                       | Filter containers by ID. Confirm search by enter, cancel by escape.
   `?`                       | Show help message.
 
-  With the global option `-j` or `--json`, Top writes one JSON record per
-  sample to standard output instead of opening the TUI. Send `SIGUSR1` to
-  request an additional sample.
+  Enter, `t` and `h` use the host's top or htop with the selected container's
+  process view. Quit the tool to return to the same monitor. These inspection
+  keys work during daemon disconnection or pending pool rediscovery only when
+  the displayed row, current sample and local state identify the same running
+  instance. A paused or stale row cannot target a replacement run. If identity
+  is unknown, the run changed or setup fails, inspection is refused without
+  showing host processes. This does not enable other daemon-dependent commands.
 
-  Each record uses `top_schema: 2`. Before switching to schema 2, stop readers
-  that expect schema 1, including local scripts. Update those readers for
-  schema 2 before restarting them.
-
-  `epoch` identifies the sampler process and `sequence` increases with each
-  acquisition. `collectors` reports whether `netif`, `zfs` and `iostat` are
-  enabled. The last row in `containers` is `[host]`. It participates in the
-  load ranking but has no container run identity.
-
-  `sample_started_monotonic_ns` and `sample_completed_monotonic_ns` enclose
-  acquisition and projection. `measurement_window_started_monotonic_ns` starts
-  at the preceding coherent same-run raw sweep, and
-  `measurement_window_completed_monotonic_ns` is the current completion.
-  These timestamps bracket the CPU reads; they do not give the time of each
-  read. Serialization, redraw and mode changes do
-  not acquire data or refresh these timestamps or the sequence. Consumers
-  choose their freshness and CPU-window limits.
-
-  A coherent initial or new-run sample seeds the next delta and is incomplete
-  until a compatible baseline exists. Missing or inconsistent required input
-  can invalidate the full sample without discarding verified readings for
-  other containers. `complete` is `false` for an incomplete sample, and
-  `invalid_reason` gives the reason. The full measurement window start is
-  null, but individual rows can still have usable readings and CPU windows.
-
-  Disabled optional collectors do not invalidate coherent core data. Disabled or
-  unavailable optional JSON values are null; they are not zero usage. The TUI
-  omits columns, sorts and totals for disabled collectors, and hides ARC panels
-  when ZFS collection is disabled. A dash means a reading is unavailable.
-  A `~` prefix in a total marks a measured subtotal that excludes missing
-  contributors, not an estimate of the full total.
-
-  Unavailable measurements are null; the `errors` object gives reasons by
-  field. A row with `run_verified: false` has no verified process identity or
-  attributed measurements. Container rows always include `group_path`. It can
-  be `null` only when `run_verified` is `false`. `inventory_complete` indicates
-  whether Top verified the running container list. `state_counts` is null when
-  the inventory is unavailable.
-  `cpu_baseline_sequence` and `cpu_window_started_monotonic_ns` identify a
-  row's CPU baseline when CPU usage is available. They refer to the previous
-  acquisition, whose start is `previous_sample_started_monotonic_ns`. Limit
-  states distinguish `limited`, `unlimited`, and `unknown`.
-
-  In JSON mode, failure to subscribe to osctld events prevents the stream
-  from starting. Losing coverage after subscribing ends the stream. Both
-  cases report an error on standard error and exit with status 1. Top does
-  not send a final JSON record for the error.
-  Readers that need to continue must relaunch the command after EOF and start
-  with the new stream's epoch and baseline. Ordinary partial samples still
-  appear in the stream.
+  A `-` means a reading is unavailable, not zero. A `~` prefix on a total marks
+  a measured subtotal with missing contributors, not an estimate of full usage.
+  Disabled collectors omit their TUI columns, sorts and totals; disabling ZFS
+  also hides ARC panels.
 
   The interactive view reconnects automatically and retains the last known
   containers while osctld is unavailable or their pools are not active yet.
@@ -1982,23 +1940,42 @@ transfer and start again.
   verified running instance and unchanged local sources. A connection loss
   alone does not reset rate windows or cumulative totals. Missing readings,
   changed sources and reset counters affect only dependent measurements;
-  rates require two compatible readings. Unavailable readings show `-`.
-  Retained containers are marked with `?` and cannot be entered until
-  rediscovered. Retained state counts (`Containers:~`) and host-minus-container
-  readings (`~`) are approximate; an unverifiable retained running instance
-  counts as unknown, not stopped. Independent node totals remain available.
+  rates require two compatible readings.
+  Container IDs keep their usual form. Retained state counts (`Containers:~`)
+  and host-minus-container readings (`~`) are approximate; an unverifiable
+  retained running instance counts as unknown, not stopped. Independent node
+  totals remain available.
   The last-line footer shows disconnection, the delay before reconnecting, and
   when a connected daemon is still refreshing its container inventory. It also
   shows pending pools or unconfirmed containers, even while the display is paused
   or uses a slow refresh rate. The normal footer returns once the container
-  inventory is confirmed. Retained markers clear on rediscovery.
+  inventory is confirmed.
   Node load averages remain visible and keep updating unless the display is
   paused.
   If daemon or pool readiness is unknown, verify pool imports and relaunch
   `osctl ct top`.
 
+  With the global option `-j` or `--json`, for example `osctl -j ct top --rate 5`,
+  the command writes one JSON record per sample to standard output instead of
+  opening the TUI. Send `SIGUSR1` to request an additional sample. Records use
+  `top_schema: 2`; stop and update schema-1 readers before switching. Missing
+  measurements are null, with reasons in `errors`, and incomplete samples have
+  `complete: false`. Disabled optional collectors do not invalidate coherent
+  core data. Consumers must choose their freshness and CPU-window limits.
+
+  Failure to subscribe to osctld events prevents the JSON stream from starting.
+  Losing coverage after subscribing ends it. Both cases report an error on
+  standard error and exit with status 1, without a final JSON error record.
+  Handle EOF and relaunch if more samples are needed; use the new epoch and
+  baseline. Ordinary partial samples do not close the stream. JSON does not
+  reconnect like the interactive view.
+
+  See *Using osctl ct top* in the online reference at
+  <https://vpsadminos.org/reference/osctl/ct-top/> for display details and the
+  JSON schema, field meanings and timing contract.
+
     `-r`, `--rate` *n*
-      Refresh rate in seconds, defaults to 1 second.
+      Refresh rate in seconds; must be positive and finite. Defaults to 1 second.
 
     `--no-processes`
       Disable tracking of process states, which needs to walk through all
