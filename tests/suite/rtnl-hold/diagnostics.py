@@ -1,4 +1,4 @@
-"""Exercise the installed services and a 30-second window in a disposable guest."""
+"""Exercise the installed services and a renewed 30-second window in a disposable guest."""
 import json
 import os
 from pathlib import Path
@@ -132,7 +132,7 @@ def check_shared_holds(summary, witnessed, waiter_count):
     assert report['window']['rows'][0]['id'] == 'after', holders
     # Require the full set in one real slow request. The first long hold
     # in this queue should be sensitive to removing a single acquisition.
-    shared, = [p for p in report['slow_probes'] if p['probe'] > summary['probe']]
+    shared = next(p for p in report['slow_probes'] if p['probe'] > summary['probe'])
     evidence = {r['cgroup_id']: r for r in shared['rows'] if 'evidence' in r}
     assert set(evidence) == {holders[k]['cgroup_id'] for k in [*witnessed, 'after']}, shared
     assert evidence[holders['after']['cgroup_id']]['evidence'] == 'sensitive_to_one_hold'
@@ -143,8 +143,31 @@ def check_shared_holds(summary, witnessed, waiter_count):
         assert elapsed > SECOND and row['min_total_ns'] >= SECOND, (row, elapsed)
 
 
+def trigger_renewal(start, first, second):
+    # Align to a healthy completion. Queue both holders before the next
+    # dispatch, so each request waits for the tail of one and all of the
+    # other. Repeat after the queue drains, across the renewal threshold.
+    time.sleep(max(0, (start + 20 * SECOND - time.monotonic_ns()) / SECOND))
+    while True:
+        frame = json.loads(WATCHDOG.read_text())
+        now = time.monotonic_ns()
+        assert now < start + 22 * SECOND, frame
+        if frame['state'] == 'healthy' and now - frame['completed_monotonic_ns'] < SECOND // 3:
+            break
+        time.sleep(0.02)
+
+    for _ in range(2):
+        leader = task(first, 'lock 2200')
+        wait_slot(leader, True)
+        follower = task(second, 'lock 1400')
+        wait_slot(follower, False)
+        join(leader)
+        join(follower)
+
+
 def check():
     before = leaf('diagnostic', 'before')
+    other = leaf('diagnostic', 'other')
     after = leaf('diagnostic', 'after', 'group.nested')
     waiting = leaf('diagnostic', 'waiting')
     shared = {name: leaf('diagnostic', name) for name in ('alpha', 'beta', 'gamma')}
@@ -174,6 +197,16 @@ def check():
     for process in readers:
         process.start()
     witnessed, waiter_count, bounds = shared_holds(after, shared, waiting, started['capture_id'])
+    trigger_renewal(initial['start_ns'], after, other)
+    next_period = initial['start_ns'] + 60 * SECOND
+    while time.monotonic_ns() < initial['start_ns'] + 35 * SECOND:
+        seen = [r for r in events() if r.get('capture_id') == started['capture_id']]
+        if any(r.get('deadline_ns') == next_period for r in seen) and any(
+                {c['id'] for c in r.get('candidates', [])} == {'after', 'other'} for r in seen):
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(('missing renewal or joint assessment', seen[-3:]))
     # Simulate the collector being descheduled across the end of the
     # measurement and past the old 35-second supervisor and alarm limits.
     cpu_seconds = oomd_cpu(parent) - cpu_start
@@ -181,7 +214,7 @@ def check():
     try:
         signal.pidfd_send_signal(fd, signal.SIGSTOP)
         try:
-            time.sleep(max(0, attached + 38 - time.monotonic()))
+            time.sleep(max(0, attached + 68 - time.monotonic()))
             # The BPF deadline must exclude this extra acquisition even
             # while the userspace collector cannot disarm the probes.
             join(task(waiting, 'lock 0'))
@@ -194,7 +227,7 @@ def check():
     assert summary['result'] == 'observed' and summary['overwritten'] == 0, summary
     # Both the holder and the blocked watchdog entered the lock before attachment.
     assert summary['unmatched'] == summary['unmatched_reasons']['missing_start'] >= 2, summary
-    assert summary['end_ns'] - summary['start_ns'] == 30_000_000_000
+    assert summary['end_ns'] - summary['start_ns'] == 60_000_000_000
     assert set(summary['recursion_misses']) == {'locked', 'killable', 'tried', 'releasing'}
     assert all(isinstance(n, int) and n >= 0 for n in summary['recursion_misses'].values())
     assert 'missing_start' in summary['error_offsets_ns']
@@ -211,11 +244,12 @@ def check():
     samples = [r for r in rows if r.get('type') == 'rtnl_capture_sample']
     live = summary['live']
     assert live['status'] == 'reported' and live['interval_ms'] == 250, live
-    assert live['skipped'] > 0 and live['sent'] + live['skipped'] == 119, live
+    assert live['skipped'] > 0 and live['sent'] + live['skipped'] == 239, live
     assert live['received'] == live['sent'] == len(samples) and live['log_drops'] == 0, live
     assert all(r['capture_id'] == summary['capture_id'] and r['sampled_ns'] < summary['end_ns']
                and r['event_sequence'] < summary['event_sequence'] for r in samples)
-    owners = [r['active'] for r in samples if r['active'] and r['active'].get('pool') == 'diagnostic']
+    owners = [r['active'] for r in samples if r['active'] and r['active'].get('pool') == 'diagnostic'
+              and r['sampled_ns'] < summary['start_ns'] + 20 * SECOND]
     # Bound each turn independently by fixture observation and process exit.
     # Check every long-holding thread, including both turns of each group.
     assert {r['tid'] for r in owners if r['id'] != 'waiting'} == set(bounds), owners
@@ -228,6 +262,14 @@ def check():
     repeated = [r for r in owners if r['id'] == 'after']
     assert len({r['acquisition_id'] for r in repeated}) == 1 and len(repeated) > 1, repeated
     assert repeated[-1]['age_ns'] > repeated[0]['age_ns']
+    releases = [h for s in samples if s.get('paired') for h in s['paired']['holds']
+                if h['acquisition_id'] == repeated[0]['acquisition_id']]
+    assert len(releases) == 1 and releases[0]['id'] == 'after', releases
+    assert releases[0]['ended_ns'] >= repeated[0]['started_ns'] + 2 * SECOND, releases
+    assert any(s.get('paired') and s['paired']['errors']['missing_start'] >= 1 for s in samples)
+    assessments = [r for r in rows if r.get('type') == 'rtnl_capture_assessment']
+    assert assessments and all(r['mode'] == 'permissive' and r['would_freeze'] == r['candidates'][0]['cgroup_id']
+                               and r['sampled_ns'] >= summary['start_ns'] + 20 * SECOND for r in assessments), assessments
     # Fill the inventory after the service measurement. No caller scan is needed.
     extra = OSCTL / 'pool.extra/group.default/user.test'
     extra.mkdir(parents=True)

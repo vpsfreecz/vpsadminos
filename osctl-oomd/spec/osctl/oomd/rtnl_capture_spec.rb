@@ -122,6 +122,57 @@ RSpec.describe OsCtl::Oomd::RtnlCapture do
       sender&.close
     end
 
+    it 'checks paired releases and rejects replay, backwards counters, overlapping holds and future times' do
+      errors = (described_class::UNMATCHED_REASONS + ['overwritten']).to_h { |key| [key, 0] }
+      item = sample['active'].except('pid', 'tid', 'age_ns').merge('ended_ns' => 100_000_000)
+      pairs = { 'count' => 1, 'min_ns' => 50_000_000, 'errors' => errors, 'holds' => [item] }
+      live = {}
+      parse = ->(data) { capture.send(:paired_holds, sample.merge('paired' => data), live, nil) }
+      expect(parse.call(pairs)).to eq(pairs)
+      expect { parse.call(pairs) }.to raise_error('invalid paired evidence')
+      [item, item.merge('acquisition_id' => 4), item.merge('acquisition_id' => 4, 'started_ns' => 120_000_000, 'ended_ns' => 260_000_000)].each do |bad|
+        expect { parse.call(pairs.merge('count' => 2, 'holds' => [bad])) }.to raise_error('inconsistent release')
+      end
+      expect(parse.call(pairs.merge('count' => 3, 'holds' => [], 'errors' => errors.merge('overwritten' => 2)))['count']).to eq(3)
+      expect { parse.call(pairs.merge('count' => 3, 'holds' => [])) }.to raise_error('invalid paired evidence')
+    end
+
+    it 'extends twice on the same socket, validates the actual deadline and keeps the original cooldown' do
+      data = report.merge('end_ns' => 3_000_000_001, 'live' => { 'interval_ms' => 250, 'sent' => 2, 'skipped' => 9, 'dropped' => 0 })
+      helper(<<~RUBY)
+        require 'socket'
+        require 'json'
+        socket = Socket.for_fd(Integer(ENV.fetch('RTNL_HOLD_FD')))
+        abort unless ENV.fetch('RTNL_HOLD_PERIODS') == '3'
+        warn 'Collecting RTNL holds for 1 s'
+        msg = JSON.parse(#{JSON.generate(sample).inspect})
+        [1, 2].each do |period|
+          msg['deadline_ns'] = period * 1_000_000_000 + 1
+          socket.send(JSON.generate(msg), 0)
+          abort unless socket.recv(8).unpack1('Q>') == msg['deadline_ns']
+          msg['tick'] += 4
+          %w[scheduled_ns sampled_ns].each { |k| msg[k] += 1_000_000_000 }
+          msg['active']['age_ns'] += 1_000_000_000
+        end
+        puts #{JSON.generate(data).inspect}
+      RUBY
+      clock = 0
+      allow(capture).to receive(:now) { clock }
+      seen = []
+      publish = lambda do |record|
+        clock += 1_000_000_000
+        seen << record['tick']
+      end
+      result = Timeout.timeout(5) do
+        capture.run(trigger, on_sample: publish, extend_if: ->(_, _) { true }) { clock = 260_000_000 }
+      end
+      expect(seen).to eq([1, 5])
+      expect(result).to include('extensions' => 2, 'live' => include(status: 'reported', received: 2))
+      expect { capture.send(:summarize, data, 2) }.to raise_error('bad capture duration')
+      expect { capture.send(:summarize, data.merge('end_ns' => 2_500_000_001), 3) }.to raise_error('bad capture duration')
+      expect(JSON.parse(File.read(lock))['started_ns']).to eq(0)
+    end
+
     it 'still accepts an older helper and a failed optional socket' do
       helper("puts #{JSON.generate(report).inspect}")
       expect(capture.run(trigger, on_sample: ->(_) {})['live']).to include(status: 'unsupported')

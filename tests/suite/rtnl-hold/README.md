@@ -59,7 +59,9 @@ unlock and all alternating holders appear. The service test also fills
 the collector inventory to 1,024 roots and repeats the 346-caller,
 430 requests/s profile with those additional idle roots.
 
-The test suspends the collector until eight
-seconds past the end of that window. A further acquisition by a waiter
+Two later requests each wait for the same pair of holders. The test
+checks that oomd reports both candidates and extends the capture to
+60 seconds. It suspends the collector until eight seconds past that
+deadline. A further acquisition by a waiter
 must leave the count at twelve. Check the structured result, continued
 sampling and absence of action records in the service log.

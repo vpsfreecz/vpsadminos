@@ -79,8 +79,10 @@ These defaults apply under `osctl.oomd.settings.rtnl_diagnostics`.
 | `enable` | `false` | Run automatic captures |
 | `consecutive_slow_probes` | `3` | Number of successive slow completions |
 | `pending_seconds` | `5` | Minimum observed pending age |
-| `capture_seconds` | `30` | Capture length, from 1 to 300 seconds |
-| `live_interval_ms` | `250` | Sample the open acquisition every `250` or `500` ms during capture. Set to `null` for the final report alone. |
+| `capture_seconds` | `30` | Initial capture length, from 1 to 300 seconds |
+| `max_extensions` | `2` | Allow zero, one or two extra periods of the same length |
+| `mode` | `permissive` | Log potential responses as well as measurements. Set to `diagnostics` for measurements alone. |
+| `live_interval_ms` | `250` | Sample holds and pairing counters every `250` or `500` ms during capture. Set to `null` for the final report alone. |
 | `max_holders` | `null` | Log all containers with completed holds, or set a limit from 1 to 1024 per capture |
 | `cooldown_seconds` | `300` | Minimum interval between attempts, including failures |
 
@@ -92,9 +94,19 @@ capture duration by more than five seconds. The boot-local lock at
 `/run/osctl-oomd-rtnl-hold.lock` preserves the last attempt across oomd
 restarts. Leave this file in place, even if an old child appears stuck.
 
+With live samples, oomd can extend the running capture without detaching
+the probes. During the last five seconds of each period (or the whole
+period if shorter), it looks for a fresh watchdog frame from the same
+boot and epoch. A slow probe that finished during that time or an
+acknowledged request still pending beyond the latency cutoff qualifies.
+A busy node can therefore produce one 30, 60 or 90 second capture with
+the default settings. The inventory, capture ID and original cooldown
+stay the same. Extensions must fit within 300 seconds and leave more
+than five seconds before the configured cooldown expires.
+
 The worker allows 30 seconds for startup. Once the collector confirms
-attachment, it has the configured capture duration plus 30 seconds to
-send its report. The extra time lets a busy host finish reporting without
+attachment, it has the requested duration, including any extension
+requests, plus 30 seconds to send its report. The extra time lets a busy host finish reporting without
 extending the measurement. Oomd queues the validated report immediately
 and allows another 30 seconds for cleanup.
 
@@ -172,7 +184,10 @@ per second during each capture by default. The first tick is scheduled for
 250 ms after `start_ns`. A 30-second capture has 119 ticks before the cutoff.
 Set `osctl.oomd.settings.rtnl_diagnostics.live_interval_ms` to `500` for
 two observations per second or to `null` to keep only the final report.
-The watchdog trigger, cooldown and final report keep their usual timing.
+Without live samples the capture ends after one period. The start record
+gives the initial duration and mode. Live samples report the current
+`deadline_ns` when the collector supports extensions. Use `end_ns - start_ns` in the final report for
+the actual duration. A request can arrive too late to extend the window.
 
 Match `rtnl_capture_sample` records to the start and result by
 `process_epoch` and `capture_id`. Read `observation` first.
@@ -199,6 +214,17 @@ clock to separate sampling delay from delivery delay. Check
 object describes the latest validated frame from the same epoch within
 one second of receipt. It can describe a different probe.
 
+With a compatible collector, `paired.holds` lists newly matched releases
+of at least 50 ms after clock correction. Each entry gives the owner,
+`acquisition_id`, `started_ns` and `ended_ns`. A release can appear even
+if the entire hold fell between ticks. `paired.errors` gives cumulative
+pairing counters, including overwrites. An overwritten open acquisition
+does not contribute a matched release. Compare the increase in
+`paired.count` with the number of entries to detect missing releases.
+The final report includes shorter holds and releases after the last tick.
+Older collectors supply only the original measurements and cannot extend
+a capture.
+
 Live observations are best effort. The final result's `live.status` is
 `reported` with a supported collector, `unsupported` with an older one,
 `unavailable` if the socket could not be opened, or `invalid` for
@@ -210,6 +236,31 @@ counts before interpreting gaps.
   stale or malformed data) and `log_drops` when the evidence queue cannot
   accept a sample. Pending datagrams can be lost when the final report
   arrives. A local enqueue does not guarantee delivery to a remote logger.
+
+### Read permissive assessments
+
+In `permissive` mode, look for `rtnl_capture_assessment` records. Oomd logs
+a nonempty ranking when the qualifying set or its order changes. Match
+`capture_id`, `process_epoch` and `tick` to the corresponding live sample.
+`would_freeze` gives the leading cgroup ID. Each entry in `candidates`
+identifies the pool, container and cgroup and gives its `overlap_ns`.
+Both modes only log diagnostics. They cannot freeze, restart or stop a
+container and send no incident reports.
+
+Oomd checks the last ten seconds of continuous evidence when a watchdog
+request exceeds the latency cutoff or has just completed slowly. It
+counts only matched holds and moves each start forward by one clock tick
+to allow for rounding. A candidate needs
+at least one second of overlap and 30% of the total slow request time
+(`slow_ns`), including time spent on host and unknown work. Two distinct
+acquisitions must each overlap a different slow request by at least 100 ms.
+The most recent such overlap must be within three seconds of the latest
+slow request observation. Another container may already hold RTNL.
+
+A gap in samples, matched releases or watchdog coverage breaks the
+comparison. Check the pairing counters and the [limits of the probes](rtnl-watchdog.md#locate-holds-and-gaps-within-a-capture)
+before drawing conclusions. A potential response records a correlation.
+It cannot prove that pausing that container would relieve contention.
 
 ### Compare holders during slow requests
 

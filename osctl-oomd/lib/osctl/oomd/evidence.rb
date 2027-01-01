@@ -99,11 +99,11 @@ module OsCtl::Oomd
 
     # At most two progress records, including a partially written head.
     # Neither uses a controller reservation or a capture batch slot.
-    def rtnl_sample(fields)
+    def rtnl_sample(fields, type = 'rtnl_capture_sample')
       @mutex.synchronize do
         return false if @stopping || @rtnl_samples >= 2
 
-        line = JSON.generate(fields.merge(type: 'rtnl_capture_sample', evidence_schema: 1,
+        line = JSON.generate(fields.merge(type:, evidence_schema: 1,
                                           process_epoch: @epoch, event_sequence: @sequence + 1)) << "\n"
         return false if line.bytesize > LINE_BYTES
 

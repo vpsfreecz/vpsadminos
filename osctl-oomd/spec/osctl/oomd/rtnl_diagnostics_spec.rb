@@ -49,7 +49,9 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
     [0, -1, 1025, 1.5, 'all'].each do |limit|
       expect { described_class.settings('max_holders' => limit) }.to raise_error(ArgumentError)
     end
-    { 'enable' => 1, 'capture_seconds' => 301, 'cooldown_seconds' => 35, 'pending_seconds' => 0,
+    expect(settings).to include('mode' => 'permissive', 'max_extensions' => 2)
+    expect(described_class.settings('mode' => 'diagnostics', 'max_extensions' => 0)['mode']).to eq('diagnostics')
+    { 'mode' => 'enforcing', 'max_extensions' => 3, 'enable' => 1, 'capture_seconds' => 301, 'cooldown_seconds' => 35, 'pending_seconds' => 0,
       'consecutive_slow_probes' => 0, 'program' => 'rtnl-hold' }.each do |key, value|
       expect { described_class.settings(settings.merge(key => value)) }.to raise_error(ArgumentError)
     end
@@ -143,6 +145,62 @@ RSpec.describe OsCtl::Oomd::RtnlDiagnostics do
     scheduler.observe(completed(5, 404))
     expect(event).to include('probe' => 5)
     expect(event).to include('result' => 'empty')
+  end
+
+  it 'renews only for recent slow requests with fresh evidence on the original boot and epoch' do
+    trigger = { epoch: 'observer', boot_id: 'boot' }
+    deadline = 70_000_000_000
+    check = ->(at) { scheduler.send(:extend_capture?, trigger, { 'received_ns' => at * 1_000_000_000 }, deadline) }
+    scheduler.observe(completed(3, 64).merge('boot_id' => 'boot'))
+    expect(check.call(65)).to be_falsey
+    scheduler.observe(completed(4, 66).merge('boot_id' => 'boot'))
+    expect(check.call(66)).to be(true)
+    expect(check.call(68)).to be_falsey
+    current = pending(5, 65, 67).merge('boot_id' => 'boot')
+    current['latency_run']['cutoff_ns'] = 1_000_000_000
+    scheduler.observe(current)
+    expect(check.call(67)).to be(true)
+    scheduler.observe(current.merge('epoch' => 'different'))
+    expect(check.call(67)).to be_falsey
+    scheduler.observe(current.merge('boot_id' => 'different'))
+    expect(check.call(67)).to be_falsey
+    scheduler.observe(nil)
+    expect(check.call(67)).to be_falsey
+  end
+
+  %w[diagnostics permissive].each do |mode|
+    it "emits only the requested #{mode} evidence after a handoff" do
+      settings['mode'] = mode
+      acknowledgements = Queue.new
+      allow(capture).to receive(:run) do |_, on_sample:, **, &started|
+        started.call
+        [1, 2].each do |tick|
+          frame = completed(3 + tick, 40 + (3 * tick), count: 0).merge('boot_id' => 'boot')
+          at = frame['observed_monotonic_ns']
+          frame['latency_run'].merge!('coverage_started_ns' => 1, 'cutoff_ns' => 1_000_000_000)
+          scheduler.observe(frame.merge('started_monotonic_ns' => at - 2_000_000_000, 'completed_monotonic_ns' => at))
+          row = { 'kind' => 'container', 'pool' => 'tank', 'id' => 'ct1', 'cgroup_id' => 42,
+                  'acquisition_id' => tick * 4, 'started_ns' => at - 1_500_000_000, 'ended_ns' => at - 100_000_000 }
+          on_sample.call('tick' => tick, 'start_ns' => 40_000_000_000, 'sampled_ns' => at, 'received_ns' => at,
+                         'active' => nil, 'paired' => { 'count' => tick, 'holds' => [row] }, 'rounding_ns' => 0)
+          # Allow the evidence writer to drain the two bounded progress slots.
+          acknowledgements.pop if tick == 1
+        end
+        { 'result' => 'observed', 'holders' => [] }
+      end
+      scheduler.observe(completed(3, 40).merge('boot_id' => 'boot'))
+      id = event.fetch('capture_id')
+      expect(event['type']).to eq('rtnl_capture_sample')
+      acknowledgements << true
+      expect(event['type']).to eq('rtnl_capture_sample')
+      if mode == 'permissive'
+        expect(event).to include('type' => 'rtnl_capture_assessment', 'mode' => mode, 'would_freeze' => 42, 'capture_id' => id,
+                                 'evaluated_probe' => 5, 'candidates' => [include('pool' => 'tank', 'id' => 'ct1')])
+      end
+      expect(event['type']).to eq('rtnl_capture_result')
+    ensure
+      acknowledgements << true
+    end
   end
 
   it 'logs the result once even if the child exits successfully after publishing' do

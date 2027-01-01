@@ -1,4 +1,5 @@
 require 'osctl/oomd/rtnl_capture'
+require 'osctl/oomd/rtnl_assessment'
 
 module OsCtl::Oomd
   # The controller supplies validated watchdog frames, never action permits.
@@ -9,6 +10,8 @@ module OsCtl::Oomd
       'consecutive_slow_probes' => 3,
       'pending_seconds' => 5,
       'capture_seconds' => 30,
+      'max_extensions' => 2,
+      'mode' => 'permissive',
       'max_holders' => nil,
       'live_interval_ms' => 250,
       'cooldown_seconds' => 300
@@ -20,6 +23,11 @@ module OsCtl::Oomd
 
       cfg = DEFAULTS.merge(value || {})
       raise ArgumentError, 'rtnl_diagnostics.enable must be boolean' unless [true, false].include?(cfg['enable'])
+
+      raise ArgumentError, 'invalid rtnl_diagnostics.mode' unless %w[diagnostics permissive].include?(cfg['mode'])
+      unless cfg['max_extensions'].is_a?(Integer) && cfg['max_extensions'].between?(0, 2)
+        raise ArgumentError, 'rtnl_diagnostics.max_extensions must be 0, 1 or 2'
+      end
 
       interval = cfg['live_interval_ms']
       unless interval.nil? || (interval.is_a?(Integer) && [250, 500].include?(interval))
@@ -50,6 +58,7 @@ module OsCtl::Oomd
     end
 
     def initialize(cfg, evidence, capture: RtnlCapture.new(cfg))
+      @mode = cfg.fetch('mode', 'diagnostics')
       @count = cfg.fetch('consecutive_slow_probes')
       @pending = cfg.fetch('pending_seconds') * SECOND
       @seconds = cfg.fetch('capture_seconds')
@@ -129,9 +138,11 @@ module OsCtl::Oomd
         end
       end
       begin
-        sample = ->(record) { log_sample(id, trigger, record) }
-        result = @capture.run(trigger, on_result: publish, on_error: failure, on_sample: sample) do
-          @evidence.diagnostic('rtnl_capture_started', trigger.merge(capture_id: id, capture_seconds: @seconds))
+        assessment = RtnlAssessment.new if @mode == 'permissive'
+        sample = ->(record) { log_sample(id, trigger, record, assessment) }
+        extend_if = ->(record, deadline) { extend_capture?(trigger, record, deadline) }
+        result = @capture.run(trigger, on_result: publish, on_error: failure, on_sample: sample, extend_if:) do
+          @evidence.diagnostic('rtnl_capture_started', trigger.merge(capture_id: id, capture_seconds: @seconds, mode: @mode))
         end
       rescue StandardError => e
         # Errors opening or claiming the lock precede child supervision.
@@ -149,13 +160,38 @@ module OsCtl::Oomd
       nil
     end
 
-    def log_sample(id, trigger, record)
+    def current_frame(trigger, record)
       frame = @latest
-      if frame && frame['epoch'] == trigger[:epoch] && frame['boot_id'] == trigger[:boot_id] &&
-         (record['received_ns'] - frame['observed_monotonic_ns']).between?(0, SECOND)
-        watchdog = frame.slice('state', 'probe_sequence', 'observed_monotonic_ns')
+      return unless frame && frame['epoch'] == trigger[:epoch] && frame['boot_id'] == trigger[:boot_id] &&
+                    (record['received_ns'] - frame['observed_monotonic_ns']).between?(0, SECOND)
+
+      frame
+    end
+
+    def extend_capture?(trigger, record, deadline)
+      frame = current_frame(trigger, record)
+      return false unless frame
+
+      run = frame.fetch('latency_run')
+      since = deadline - ([5, @seconds].min * SECOND)
+      return true if run['last_completed_ns'] && run['last_completed_ns'] > since
+
+      start = frame['started_monotonic_ns']
+      observed = frame['observed_monotonic_ns']
+      start && !frame['completed_monotonic_ns'] && observed > since &&
+        observed - [start, run['coverage_started_ns']].max > run['cutoff_ns']
+    end
+
+    def log_sample(id, trigger, record, assessment)
+      frame = current_frame(trigger, record)
+      watchdog = frame&.slice('state', 'probe_sequence', 'observed_monotonic_ns')
+      context = trigger.slice(:boot_id, :epoch, :probe).merge(capture_id: id)
+      logged = @evidence.rtnl_sample(record.merge(context, watchdog:))
+      delivered = assessment&.observe(record, frame) do |decision|
+        @evidence.rtnl_sample(decision.merge(context, tick: record['tick'], sampled_ns: record['sampled_ns']),
+                              'rtnl_capture_assessment')
       end
-      @evidence.rtnl_sample(record.merge(trigger.slice(:boot_id, :epoch, :probe), capture_id: id, watchdog:))
+      logged && delivered != false
     end
 
     def log_result(id, trigger, result)

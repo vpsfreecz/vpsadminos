@@ -20,13 +20,15 @@ module OsCtl::Oomd
       @seconds = settings.fetch('capture_seconds')
       @max_holders = settings['max_holders']
       @interval = settings['live_interval_ms'] * 1_000_000 if settings['live_interval_ms']
-      @cooldown = settings.fetch('cooldown_seconds') * SECOND
+      cooldown = settings.fetch('cooldown_seconds')
+      @cooldown = cooldown * SECOND
+      @periods = [settings.fetch('max_extensions', 0) + 1, 300 / @seconds, (cooldown - 6) / @seconds].min
       @stopping = false
     end
 
     attr_writer :stopping
 
-    def run(trigger, on_result: nil, on_error: nil, on_sample: nil, &on_ready)
+    def run(trigger, on_result: nil, on_error: nil, on_sample: nil, extend_if: nil, &on_ready)
       File.open(@path, File::RDWR | File::CREAT | File::NOFOLLOW | File::NONBLOCK, 0o600) do |lock|
         stat = lock.stat
         raise 'unsafe capture lock' unless stat.file? && stat.uid == Process.euid && stat.mode.nobits?(0o077)
@@ -37,7 +39,7 @@ module OsCtl::Oomd
         return { result: 'suppressed', next_ns: } if next_ns
         return { result: 'shutdown' } if @stopping
 
-        collect(lock, on_result, on_error, on_sample, &on_ready)
+        collect(lock, on_result, on_error, on_sample, extend_if, &on_ready)
       end
     end
 
@@ -67,20 +69,21 @@ module OsCtl::Oomd
       nil
     end
 
-    def collect(lock, on_result, on_error, on_sample)
+    def collect(lock, on_result, on_error, on_sample, extend_if)
       phase = 'startup'
       deadline = now + (GRACE_SECONDS * SECOND)
       reader, writer = IO.pipe
       errors, stderr = IO.pipe
       options = { in: lock, out: writer, err: stderr, close_others: true }
-      env = { 'RTNL_HOLD_FD' => nil, 'RTNL_HOLD_INTERVAL_MS' => nil }
+      env = { 'RTNL_HOLD_FD' => nil, 'RTNL_HOLD_INTERVAL_MS' => nil, 'RTNL_HOLD_PERIODS' => nil }
       if @interval && on_sample
         samples, sender = sample_socket
         if sender
           options[sender.fileno] = sender
           env['RTNL_HOLD_FD'] = sender.fileno.to_s
           env['RTNL_HOLD_INTERVAL_MS'] = (@interval / 1_000_000).to_s
-          live = { received: 0, rejected: 0, log_drops: 0, tick: 0, spawned_ns: now }
+          env['RTNL_HOLD_PERIODS'] = @periods.to_s if extend_if
+          live = { seconds: @seconds, received: 0, rejected: 0, log_drops: 0, tick: 0, spawned_ns: now }
         end
       end
       pid = Process.spawn(env, @program, @seconds.to_s, options)
@@ -119,7 +122,7 @@ module OsCtl::Oomd
         remaining = deadline - now
         # Progress is optional. Only poll it between readiness and the
         # report deadline, and never wait for socket EOF or drain a backlog.
-        poll = samples && phase == 'report' && remaining > 0 && live[:received] < expected_ticks
+        poll = samples && phase == 'report' && remaining > 0 && live[:received] < expected_ticks(live[:seconds])
         ready = IO.select(poll ? streams + [samples] : streams, nil, nil, remaining > 0 ? 0.1 : 0)
         unless ready
           raise "capture #{phase} timeout" if now >= deadline
@@ -128,7 +131,9 @@ module OsCtl::Oomd
         end
 
         if poll && ready.first == [samples]
-          read_sample(samples, live, on_sample)
+          previous = live[:seconds]
+          read_sample(samples, live, on_sample, extend_if)
+          deadline += (live[:seconds] - previous) * SECOND
           next
         end
 
@@ -167,7 +172,7 @@ module OsCtl::Oomd
         next if readiness && streams.include?(errors)
 
         data = JSON.parse(output)
-        result = summarize(data)
+        result = summarize(data, live ? live[:seconds] : @seconds)
         result['live'] = live_summary(data, live) if @interval && on_sample
         phase = 'cleanup'
         deadline = now + (GRACE_SECONDS * SECOND)
@@ -191,9 +196,9 @@ module OsCtl::Oomd
       nil
     end
 
-    def expected_ticks = ((@seconds * SECOND) - 1) / @interval
+    def expected_ticks(seconds) = ((seconds * SECOND) - 1) / @interval
 
-    def read_sample(socket, live, publish)
+    def read_sample(socket, live, publish, extend_if = nil)
       raw = socket.recv_nonblock(2049, exception: false)
       return if raw == :wait_readable
 
@@ -211,21 +216,73 @@ module OsCtl::Oomd
       tick = times['tick']
       at = times['sampled_ns']
       due = start + (tick * @interval)
-      unless tick.between?(live[:tick] + 1, expected_ticks) && start >= live[:spawned_ns] &&
+      seconds = live.fetch(:seconds, @seconds)
+      limit = start + (seconds * SECOND)
+      unless tick.between?(live[:tick] + 1, expected_ticks(seconds)) && start >= live[:spawned_ns] &&
              (!live[:start] || live[:start] == [start, times['rounding_ns']]) &&
              times['scheduled_ns'] == due && at.between?(due, due + @interval - 1) &&
-             received.between?(at, at + SECOND - 1) && received < start + (@seconds * SECOND)
+             received.between?(at, at + SECOND - 1) && received < limit
         raise 'invalid or late sample'
       end
 
+      if msg.has_key?('deadline_ns')
+        deadline = msg['deadline_ns']
+        unless counter?(deadline) && deadline.between?(at + 1, limit) && (deadline - start) % (@seconds * SECOND) == 0
+          raise 'invalid collector deadline'
+        end
+
+        times['deadline_ns'] = deadline
+      end
+
       active = sample_owner(msg)
+      paired = paired_holds(msg, live, active) if msg['paired']
       live[:start] ||= [start, times['rounding_ns']]
       live[:tick] = tick
       record = times.merge('observation' => msg['observation'], 'active' => active, 'received_ns' => received)
+      record['paired'] = paired if paired
+      # Request only this deadline. A missed request leaves the original
+      # report valid, even if the worker has reserved more time for it.
+      if msg['deadline_ns'].eql?(limit) && seconds < @periods * @seconds &&
+         at >= limit - ([5, @seconds].min * SECOND) && extend_if&.call(record, limit) &&
+         socket.sendmsg_nonblock([limit].pack('Q>'), 0, nil, exception: false) == 8
+        live[:seconds] += @seconds
+      end
       live[:log_drops] += 1 unless publish.call(record)
     rescue StandardError
       # Invalid optional data or a failed callback must not lose the report.
       live[:rejected] += 1
+    end
+
+    def paired_holds(msg, live, active)
+      data = msg.fetch('paired')
+      count, minimum, rows, errors = data.values_at('count', 'min_ns', 'holds', 'errors')
+      unless counter?(count) && minimum.eql?(50_000_000) && rows.is_a?(Array) && rows.size <= 16 &&
+             count >= live.fetch(:count, 0) + rows.size && errors.is_a?(Hash) &&
+             errors.keys.sort == (UNMATCHED_REASONS + ['overwritten']).sort &&
+             errors.all? { |key, n| counter?(n) && n >= live.dig(:errors, key).to_i }
+        raise 'invalid paired evidence'
+      end
+
+      last_id = live.fetch(:last_id, 0)
+      last_end = live.fetch(:last_end, msg['start_ns'])
+      holds = rows.map do |row|
+        item = owner(row, %w[acquisition_id started_ns ended_ns])
+        id, start, finish = item.values_at('acquisition_id', 'started_ns', 'ended_ns')
+        unless id.even? && id > last_id && start + msg['rounding_ns'] >= last_end &&
+               finish - start >= minimum + msg['rounding_ns'] && finish <= msg['sampled_ns']
+          raise 'inconsistent release'
+        end
+
+        last_id = id
+        last_end = finish
+        item
+      end
+      if active && (active['acquisition_id'] <= last_id || active['started_ns'] + msg['rounding_ns'] < last_end)
+        raise 'inconsistent handoff'
+      end
+
+      live.merge!(count:, errors:, last_id:, last_end:)
+      { 'count' => count, 'min_ns' => minimum, 'holds' => holds, 'errors' => errors }
     end
 
     def sample_owner(msg)
@@ -256,7 +313,7 @@ module OsCtl::Oomd
 
       if stats.is_a?(Hash) && stats['interval_ms'] == @interval / 1_000_000 &&
          %w[sent skipped dropped].all? { |key| counter?(stats[key]) } &&
-         stats['sent'] + stats['skipped'] + stats['dropped'] == expected_ticks &&
+         stats['sent'] + stats['skipped'] + stats['dropped'] == expected_ticks((data['end_ns'] - data['start_ns']) / SECOND) &&
          stats['sent'] >= live[:received] &&
          (!live[:start] || live[:start] == data.values_at('start_ns', 'rounding_ns'))
         summary.merge(stats.slice('interval_ms', 'sent', 'skipped', 'dropped')).merge(status: 'reported')
@@ -279,10 +336,14 @@ module OsCtl::Oomd
       nil
     end
 
-    def summarize(data)
+    def summarize(data, allowed = @seconds)
       result = data.slice('start_ns', 'end_ns', 'rounding_ns', 'roots', 'unmatched', 'overwritten')
       raise 'bad capture fields' unless result.size == 6 && result.values.all? { |n| counter?(n) }
-      raise 'bad capture duration' unless result['end_ns'] - result['start_ns'] == @seconds * SECOND
+
+      duration = result['end_ns'] - result['start_ns']
+      raise 'bad capture duration' unless duration.between?(@seconds * SECOND, allowed * SECOND) && (duration % (@seconds * SECOND)) == 0
+
+      result['extensions'] = (duration / (@seconds * SECOND)) - 1 if allowed > @seconds
 
       if data.has_key?('unmatched_reasons')
         reasons = data['unmatched_reasons']
@@ -294,7 +355,7 @@ module OsCtl::Oomd
         result['unmatched_reasons'] = reasons
       end
 
-      offsets = -result['rounding_ns']...(@seconds * SECOND)
+      offsets = -result['rounding_ns']...duration
       probe_diagnostics(data, result, offsets)
       rows = data.fetch('completed')
       raise 'bad capture rows' unless rows.is_a?(Array) && rows.size <= result['roots'] + 2 && result['roots'] <= MAX_ROOTS

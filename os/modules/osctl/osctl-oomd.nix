@@ -97,7 +97,20 @@ in
               capture_seconds = mkOption {
                 type = types.ints.between 1 300;
                 default = 30;
-                description = "Duration of an automatic RTNL hold capture.";
+                description = "Initial duration of an automatic RTNL hold capture.";
+              };
+              max_extensions = mkOption {
+                type = types.ints.between 0 2;
+                default = 2;
+                description = "Extra equal capture periods allowed when live samples still show slow watchdog probes.";
+              };
+              mode = mkOption {
+                type = types.enum [
+                  "diagnostics"
+                  "permissive"
+                ];
+                default = "permissive";
+                description = "In permissive mode, also log likely RTNL contributors. Both modes are diagnostic only.";
               };
               live_interval_ms = mkOption {
                 type = types.nullOr (
