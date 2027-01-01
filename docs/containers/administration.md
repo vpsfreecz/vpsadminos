@@ -240,62 +240,30 @@ osctl ct ps myct01
 ```
 
 ## Container resource monitor
-`osctl ct top` is a top-like TUI application that monitors real-time resource
-usage. Instead of processes it monitors containers.
+`osctl ct top` is an interactive resource monitor. Like *top*, it shows real-time
+usage, but compares containers rather than individual processes.
 
 ![osctl ct top](../img/osctl-ct-top.png)
 
-It can work in two modes: real-time and cumulative. Real-time mode shows resource
-consumption since the last update, i.e. 1 second by default. Since measurements
-can take several seconds on systems under heavy load, delay from the current time
-is shown in square brackets. Cumulative usage counts from the first usable
-reading of the current run. If a counter resets or its source changes, the
-cumulative total for that counter starts over. Press `m` to switch modes.
+Start the monitor with:
 
-One missing reading does not hide other containers or their measurements. A
-`-` means the reading is unavailable, for example while a newly started
-container is waiting for a second CPU reading. In the totals, `~` marks a
-measured value with missing contributors or an unconfirmed container roster.
-It does not estimate missing usage.
+```sh
+osctl ct top
+```
 
-If the connection to osctld is lost, the interactive view keeps the last known
-containers and reconnects automatically. The last-line footer shows when the
-daemon connection is lost, the delay before reconnecting, and when the connection
-is restored but the container inventory is still refreshing. It also shows pools
-waiting to become active, even while the display is paused. The normal footer
-returns once the container inventory is confirmed.
-Node load averages remain visible and keep updating unless the display is paused.
-Local CPU, memory, process, load, network and ZFS readings continue when the
-running instance and the relevant local sources can still be verified. Losing
-the connection alone does not reset rate windows or cumulative totals. A missing
-reading, changed source or reset counter affects only the dependent measurements;
-rates need two compatible readings and unavailable measurements show `-`.
+Press `m` to switch between real-time and cumulative usage. Use left and right
+arrows to choose a sort column, `r` to reverse the order, and up and down arrows
+to select a container. Space highlights the selection; `/` filters by ID.
+Enter or `t` opens *top* for the selected container, and `h` opens *htop*, when
+its running instance can be verified locally. Press `?` for all controls or `q`
+to quit.
 
-Retained containers are marked with `?` and cannot be entered until osctld has
-rediscovered them. Retained state counts (`Containers:~`) and host-minus-container
-readings (`~`) are approximate because the roster is not yet confirmed. A retained
-running instance that cannot be verified counts as unknown, not stopped. The
-independently measured node totals remain available. Containers from missing or
-inactive pools are not removed just because osctld has restarted. Once the
-containers are rediscovered, the retained markers disappear.
+The interactive view retains known containers and reconnects if osctld restarts.
+Its footer reports connection and inventory status; locally verifiable readings
+and container inspection can continue while the daemon is unavailable.
 
-If the status says that readiness is unknown, the daemon may be too old to
-report it. Verify that the expected pools have imported, then relaunch
-`osctl ct top`.
-
-When `osctl -j ct top` loses event coverage, it closes the JSON stream and
-exits with status 1 instead of continuing to send degraded samples. If you
-read this stream from a script or service, handle EOF and relaunch the command
-if you need more samples. Treat the new epoch as a new stream. A temporary
-missing reading does not close the stream.
-
-Left and right arrows can be used to change the sort column, `r` to reverse
-sort order. Up and down arrows move selection cursor up and down, spacebar will
-highlight the selected container for easier spotting. Enter/return key will open
-*top* focused on the selected container, `h` will open *htop*. Page Up/Down will
-scroll through the list of containers, paging position is shown in the bottom
-right corner. Containers can be filtered by ID using `/` key. Press `?` to show
-all key bindings.
+See [Using osctl ct top](../reference/osctl/ct-top.md) for display values,
+inspection limits, reconnect behavior and JSON output.
 
 ## Log file
 You don't need to remember the path to a container's log file, because *osctl*

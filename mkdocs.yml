@@ -64,6 +64,9 @@ nav:
     - cgroups: 'osctld/cgroups.md'
     - Interfaces: 'osctld/interfaces.md'
     - Development: 'osctld/development.md'
+- Reference:
+    - osctl:
+        - Container resource monitor: 'reference/osctl/ct-top.md'
 - Specifications:
     - Container image: 'specifications/container-image.md'
     - Image repository: 'specifications/image-repository.md'
