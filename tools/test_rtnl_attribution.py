@@ -32,7 +32,7 @@ def holder(identity, holds, short=0):
 
 
 def evidence(rows, probes=((5, 12), (13, 16), (39, 41))):
-    base = dict(process_epoch='oomd', capture_id='one', diagnostic_drops=0, pages=2)
+    base = dict(process_epoch='osguard', capture_id='one', diagnostic_drops=0, pages=2)
     head = dict(base, type='rtnl_capture_result', result='observed', page=1, event_sequence=11,
                 epoch='helper', boot_id='boot', probe=1, roots=len(rows), holder_count=len(rows),
                 omitted=0, start_ns=10 * SECOND, end_ns=40 * SECOND, rounding_ns=5 * MS,
@@ -96,7 +96,7 @@ class Attribution(unittest.TestCase):
 
     def test_live_samples_never_contribute_to_completed_totals(self):
         events = evidence([holder(1, [(50, 450)])])
-        sample = dict(type='rtnl_capture_sample', process_epoch='oomd', capture_id='one',
+        sample = dict(type='rtnl_capture_sample', process_epoch='osguard', capture_id='one',
                       observation='open', active=dict(id='1', age_ns=300 * MS))
         self.assertEqual(analyze([sample, *events]), analyze(events))
 

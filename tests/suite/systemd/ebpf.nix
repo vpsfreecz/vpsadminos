@@ -6516,7 +6516,7 @@ import ../../make-test.nix (
       def self.dump_systemd_ebpf_startup_debug
         machine.execute(<<~SH, timeout: 180)
           echo '--- runit service status ---'
-          for service in restrict-proc-sysfs osctld osctl-oomd set-clock network-online; do
+          for service in restrict-proc-sysfs osctld osguard set-clock network-online; do
             sv status "$service" || true
           done
           echo '--- restrict-proc-sysfs state ---'

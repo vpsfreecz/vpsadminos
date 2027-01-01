@@ -1,6 +1,6 @@
 require 'json'
 require 'tmpdir'
-require 'osctl/oomd'
+require 'osguard'
 
 $stdout.sync = true
 Thread.abort_on_exception = true
@@ -21,7 +21,7 @@ if ARGV.first == 'dispatch'
   if ARGV[2] == 'disconnect-a'
     # Fault only the real client's established transport after the real
     # daemon guard accepts A. Keep the production executor and protocol parser.
-    OsCtl::Oomd::ActionWorkers::ActionClient.prepend(Module.new do
+    OsGuard::ActionWorkers::ActionClient.prepend(Module.new do
       def cmd_response(command, **options, &progress)
         super do |message|
           progress.call(message)
@@ -36,7 +36,7 @@ if ARGV.first == 'dispatch'
   end
   # A thin fixture around public production objects. The actual installed
   # sampler, state reader, action workers and guarded daemon path perform work.
-  controller = OsCtl::Oomd::Controller.new(**controller_options(ARGV.fetch(1)))
+  controller = OsGuard::Controller.new(**controller_options(ARGV.fetch(1)))
   OsCtl::Lib::Logger.setup(:stdout)
   stopping = false
   %w[TERM INT].each { |sig| Signal.trap(sig) { stopping = true } }
@@ -97,7 +97,7 @@ Dir.mktmpdir('watchdog-policy-', ARGV[1] || '/run') do |directory|
   state_sequence = 0
   sample_sequence = 1
   dispatches = Queue.new
-  workers = OsCtl::Oomd::ActionWorkers.new(
+  workers = OsGuard::ActionWorkers.new(
     size: 2, dry_run: false, executor: lambda { |permit|
       dispatches << permit
       true
@@ -109,7 +109,7 @@ Dir.mktmpdir('watchdog-policy-', ARGV[1] || '/run') do |directory|
   def baseline.median_with(_load) = median
   def baseline.median = 100
   def baseline.count = 1
-  controller = OsCtl::Oomd::Controller.new(
+  controller = OsGuard::Controller.new(
     **controller_options(path), cpu_percent: 90, memory_percent: 95, load_top: 2,
                                 load_multiplier: 2, host_load: baseline, workers: workers
   )

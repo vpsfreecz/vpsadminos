@@ -29,7 +29,7 @@ on stdout (FD 1), which it never writes to. The fixture checks these descriptor
 types and identities on the actual helper executable from the same package.
 
 The normal node exporter runs only its textfile collector on guest loopback.
-With oomd integration off, the test scrapes watchdog pending age, distress and
+With osguard integration off, the test scrapes watchdog pending age, distress and
 freshness during the held request. After release and a later fast response,
 the completed-response histogram and overdue counter must retain the stall.
 The guest runs no Prometheus server, and the watchdog opens no listener.

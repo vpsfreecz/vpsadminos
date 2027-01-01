@@ -39,7 +39,7 @@ end
 variants = {}
 {
   'gem-change' => ['osctld/lib/osctld.rb', "# source-isolation gem control\n", ['osctld']],
-  'shared-change' => ['.ruby-version', "\n", %w[osctld osctl-oomd]]
+  'shared-change' => ['.ruby-version', "\n", %w[osctld osguard]]
 }.each do |name, (file, change, restart)|
   directory = File.join(target, name)
   FileUtils.cp_r(baseline, directory)

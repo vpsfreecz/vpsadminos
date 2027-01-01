@@ -8,7 +8,7 @@ import ../make-test.nix (
   {
     name = "rtnl-watchdog";
     schedulingCost = 5;
-    description = "RTNL request responsiveness and guarded oomd actions";
+    description = "RTNL request responsiveness and guarded osguard actions";
     tags = [ "ci" ];
 
     machine = import ../machines/vpsadminos/with-tank.nix {
@@ -23,9 +23,9 @@ import ../make-test.nix (
         let
           kernel = config.boot.kernelPackage;
           fixture = import ./rtnl-watchdog/fixture.nix { inherit kernel pkgs; };
-          policyRuby = pkgs.osctl-oomd.basicEnv.ruby;
+          policyRuby = pkgs.osguard.basicEnv.ruby;
           policyTest = pkgs.writeShellScriptBin "rtnl-watchdog-policy-test" ''
-            export GEM_HOME=${pkgs.osctl-oomd.basicEnv}/${policyRuby.gemPath}
+            export GEM_HOME=${pkgs.osguard.basicEnv}/${policyRuby.gemPath}
             export GEM_PATH="$GEM_HOME"
             exec ${policyRuby}/bin/ruby /etc/rtnl-watchdog-test/policy.rb "$@"
           '';
@@ -36,7 +36,7 @@ import ../make-test.nix (
           boot.enableUnifiedCgroupHierarchy = lib.mkForce true;
           boot.extraModulePackages = [ fixture ];
           services.rtnl-watchdog.enable = true;
-          osctl.oomd.enable = false;
+          osguard.enable = false;
           services.prometheus.exporters.node = {
             enable = true;
             listenAddress = "127.0.0.1";
@@ -48,7 +48,7 @@ import ../make-test.nix (
           };
           environment.systemPackages = [
             config.services.rtnl-watchdog.package
-            pkgs.osctl-oomd
+            pkgs.osguard
             pkgs.python3
             pkgs.util-linux
             pkgs.kmod

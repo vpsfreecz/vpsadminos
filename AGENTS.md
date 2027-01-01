@@ -32,7 +32,7 @@
 - `.editorconfig`: 2-space indent for Ruby/Nix/C/XML, tabs-size-4 for Go, LF endings, UTF-8.
 - Ruby targets 3.4; run `bundle exec rubocop` where enabled; favor explicit predicates and concise methods (`Style/NumericPredicate` enforced).
 - Format Nix with `nixfmt`/`nixpkgs-fmt`; keep attribute names snake_case and package derivations under `os/packages`.
-- Tests/scripts: snake_case filenames; gem/module names match their directories (`osctl-oomd`, `libosctl`, etc.).
+- Tests/scripts: snake_case filenames; gem/module names match their directories (`osguard`, `libosctl`, etc.).
 
 ## Kernel Version Updates
 

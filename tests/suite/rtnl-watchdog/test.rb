@@ -1,7 +1,7 @@
 require 'json'
 require 'securerandom'
 
-describe 'active RTNL watchdog and guarded oomd integration', order: :defined do
+describe 'active RTNL watchdog and guarded osguard integration', order: :defined do
   before(:context) do
     machine.start
     machine.wait_for_osctl_pool('tank')
@@ -10,7 +10,7 @@ describe 'active RTNL watchdog and guarded oomd integration', order: :defined do
     assert_stable_kernel_livepatch(machine, expected_release)
     machine.succeeds('test "$(cat /run/osctl/cgroup.version)" = 2')
     machine.succeeds('sv stop rtnl-watchdog')
-    machine.succeeds('test ! -d /service/osctl-oomd')
+    machine.succeeds('test ! -d /service/osguard')
     machine.succeeds('modprobe rtnl_fixture')
     machine.succeeds('rtnl-watchdog --help')
     machine.succeeds('rtnl-watchdog --version')

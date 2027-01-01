@@ -11,7 +11,7 @@ suites=(
   "osctl-exporter:osctl-exporter"
   "osctl-exportfs:osctl-exportfs"
   "osctl-image:osctl-image"
-  "osctl-oomd:osctl-oomd"
+  "osguard:osguard"
   "osctl-repo:osctl-repo"
   "osctld:osctld"
   "osup:osup"
@@ -122,7 +122,7 @@ run_suite() {
         ensure_osctld_native
         ensure_ruby_lxc_native
         ;;
-      converter|osctl|osctl-exporter|osctl-exportfs|osctl-image|osctl-oomd|osctl-repo|osup|osvm|svctl)
+      converter|osctl|osctl-exporter|osctl-exportfs|osctl-image|osguard|osctl-repo|osup|osvm|svctl)
         ensure_libosctl_native
         ;;
     esac

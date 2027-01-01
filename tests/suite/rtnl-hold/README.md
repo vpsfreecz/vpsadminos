@@ -36,7 +36,7 @@ A `rate` of zero selects the unpaced burst. The measurements include VM
 scheduling noise and exclude most other host work. They do not predict
 an individual production node's overhead.
 
-The automatic capture example starts the installed oomd service with both
+The automatic capture example starts the installed osguard service with both
 action gates disabled. Only the diagnostic pending threshold is shortened
 to two seconds so the watchdog can trigger capture within the fixture's
 nine-second safety limit. The first holder and the blocked watchdog both

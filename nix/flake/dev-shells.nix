@@ -258,8 +258,8 @@
         ];
       };
 
-      osctl-oomd = mkRubyBundlerShell {
-        name = "osctl-oomd";
+      osguard = mkRubyBundlerShell {
+        name = "osguard";
         packages = with pkgs; [
           libffi
           git

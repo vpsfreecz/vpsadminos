@@ -1,9 +1,9 @@
 # RTNL responsiveness watchdog
 
 `rtnl-watchdog` measures responsiveness of a small request through the
-global RTNL path. It runs independently of oomd and does not identify a lock
+global RTNL path. It runs independently of osguard and does not identify a lock
 holder, select containers or take container actions. See the
-[oomd reference](oomd.md) for the optional consumer policy and guarded actions.
+[osguard reference](osguard.md) for the optional consumer policy and guarded actions.
 
 The service is disabled by default. Enable its standalone diagnostics with:
 
@@ -89,7 +89,7 @@ States are `starting`, `pending`, `distressed`, `healthy` and `error`.
 request; the acknowledgement does not prove the syscall has reached RTNL.
 `healthy` requires the matched expected response. Namespace/protocol/helper
 errors remain unknown. Consumers validate root ownership/mode, framing,
-boot/epoch/ordered sequence and monotonic freshness. Oomd requires two ordered
+boot/epoch/ordered sequence and monotonic freshness. OsGuard requires two ordered
 fresh frames to bind a new epoch and expires evidence after one second. Old,
 future or missing state cannot authorize its watchdog override.
 
@@ -118,11 +118,11 @@ An already announced pending probe can regain coverage after queued messages
 are processed, but its consumer age starts at the later of its original start
 and the new coverage boundary. This does not cancel or replace the helper.
 
-Oomd validates the summary version, configured cutoff, supported cadence and
+OsGuard validates the summary version, configured cutoff, supported cadence and
 freshness. Its control path requires `intervalMs <= 1000` and `tickMs <= 250`.
 A missing or mismatched summary disables RTNL activation while independently
 valid load protection remains available. Older consumers ignore the added
-fields. See the [oomd reference](oomd.md) for activation durations and rollout
+fields. See the [osguard reference](osguard.md) for activation durations and rollout
 compatibility.
 
 ## Ordered probe evidence
@@ -157,7 +157,7 @@ For row `i` counting from zero, the probe number is `first_probe + i`.
 The dispatch event sequence is `first_event_sequence + 3 * i`. The start
 and completion use the next two numbers. The batch shares the boot ID,
 process and helper epochs, PIDs and coverage start across all rows.
-[The attribution tool](oomd.md#compare-holders-during-slow-requests)
+[The attribution tool](osguard.md#compare-holders-during-slow-requests)
 reads both formats. Keep fast probes when extracting a time range. A fast
 response ends a run of slow probes, which a latency histogram alone cannot
 show.
@@ -167,7 +167,7 @@ The state file also has an additive `log_evidence` object with `version: 1` and
 pipeline state only. `ready` does not prove that a record was written, retained
 or received centrally. Missing, unsupported or malformed markers leave ordered
 log support unverified. The existing latency summary alone does not establish
-support. Oomd reports this diagnostic independently of RTNL policy enable;
+support. OsGuard reports this diagnostic independently of RTNL policy enable;
 marker absence does not invalidate otherwise valid existing control evidence.
 Older consumers ignore the added object.
 
@@ -201,7 +201,7 @@ further gaps. The service has no durable spool or central acknowledgement.
 
 Compare alternate RTNL latency/sustain thresholds only where the retained stream
 has complete sequence and coverage. Missing records, pauses and observer gaps
-leave that interval unknown. See [oomd decision evidence](oomd.md#continuous-decision-evidence)
+leave that interval unknown. See [osguard decision evidence](osguard.md#continuous-decision-evidence)
 for the independently sampled host signals and candidate VPSes.
 
 ## Prometheus output
@@ -268,12 +268,12 @@ Clean observer shutdown removes only its own state/metrics after the writer
 exits. A crash or stalled writer can leave stale output; consumers must enforce
 freshness. Do not delete the lifetime lock or force a second probe during
 recovery. Disabling the service changes no persistent schema or container
-lifecycle, and oomd consumer policy remains separately controlled.
+lifecycle, and osguard consumer policy remains separately controlled.
 
 ## Find which containers hold RTNL
 
 Run the separate `rtnl-hold` tool on the host or configure
-[automatic capture in oomd](oomd.md#capture-rtnl-holds-automatically). A container with many blocked tasks may simply be waiting for
+[automatic capture in osguard](osguard.md#capture-rtnl-holds-automatically). A container with many blocked tasks may simply be waiting for
 another task to release RTNL.
 
 Build the tool with `nix build .#rtnl-hold` or include `pkgs.rtnl-hold` in
@@ -289,9 +289,9 @@ stops counting at the kernel deadline and writes one JSON line before
 detaching. The report is complete as soon as the line ends, even if the
 kernel takes time to release the probes. Discard any partial line if the
 command stops early. Installing the tool starts no service and leaves
-the watchdog and oomd settings unchanged.
+the watchdog and osguard settings unchanged.
 
-For [live observations in oomd](oomd.md#see-an-open-acquisition-during-capture),
+For [live observations in osguard](osguard.md#see-an-open-acquisition-during-capture),
 the supervisor can pass a connected Unix datagram socket in
 `RTNL_HOLD_FD` and a sampling interval of `250` or `500` in
 `RTNL_HOLD_INTERVAL_MS`. The collector sends a version 1 JSON datagram

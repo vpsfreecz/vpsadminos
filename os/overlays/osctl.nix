@@ -41,7 +41,7 @@ let
         osctl-exporter.version = vpsadminosVersion;
         osctl-exportfs.version = vpsadminosVersion;
         osctl-image.version = vpsadminosVersion;
-        osctl-oomd.version = vpsadminosVersion;
+        osguard.version = vpsadminosVersion;
         osctl-repo.version = vpsadminosVersion;
         osctld = {
           version = vpsadminosVersion;
@@ -125,7 +125,7 @@ in
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };
-  osctl-oomd = callLocalPackage "osctl-oomd" {
+  osguard = callLocalPackage "osguard" {
     ruby = self.ruby_vpsadminos;
     gemConfig = vpsadminosRubyGemConfig;
   };

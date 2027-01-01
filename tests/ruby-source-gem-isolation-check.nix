@@ -16,7 +16,7 @@ let
     "osctl-exporter"
     "osctl-exportfs"
     "osctl-image"
-    "osctl-oomd"
+    "osguard"
     "osctl-repo"
     "osup"
     "osvm"
@@ -57,14 +57,14 @@ let
         {
           system.stateVersion = "26.05";
           boot.zfs.pools = { };
-          osctl.oomd.enable = true;
+          osguard.enable = true;
         }
       ]
       ++ modules;
     };
   serviceNames = [
     "osctld"
-    "osctl-oomd"
+    "osguard"
   ];
   identity = package: {
     drv = builtins.unsafeDiscardStringContext package.drvPath;

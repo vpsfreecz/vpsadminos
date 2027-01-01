@@ -557,7 +557,7 @@ def overhead():
                 'cpu_seconds_delta': total / ticks, 'one_core_fraction': total / ticks / elapsed,
                 'tick_seconds': 1 / ticks, 'zero_observed_delta_ticks': total == 0,
                 'scope': 'Observer/helper utime+stime, including kernel time charged to them; '
-                         'excludes exporter/oomd/sampler/daemon and other system work.',
+                         'excludes exporter/osguard/sampler/daemon and other system work.',
                 'final_state': frame}
     finally:
         watchdog.stop()

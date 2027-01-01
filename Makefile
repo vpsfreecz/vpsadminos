@@ -57,7 +57,7 @@ kernel-zfs-dev-test:
 kernel-zfs-dev-test-watch:
 	./tools/vpsadminos-kernel-zfs-dev-run run-watch $(DEV_TEST)
 
-gems: osctl-repo osctl osctld osup osctl-image osctl-exporter osctl-exportfs osctl-oomd svctl test-runner osvm osctl-env-exec
+gems: osctl-repo osctl osctld osup osctl-image osctl-exporter osctl-exportfs osguard svctl test-runner osvm osctl-env-exec
 	nixfmt os/packages/*/gemset.nix
 
 commit-gems:
@@ -96,8 +96,8 @@ osctl-exporter:
 osctl-exportfs:
 	./tools/update_gem.rb os/packages osctl-exportfs
 
-osctl-oomd:
-	./tools/update_gem.rb os/packages osctl-oomd
+osguard:
+	./tools/update_gem.rb os/packages osguard
 
 osup:
 	./tools/update_gem.rb os/packages osup
@@ -156,7 +156,7 @@ version:
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osctl-exportfs/lib/osctl/exportfs/version.rb
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osctl-repo/lib/osctl/repo/version.rb
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osctl-image/lib/osctl/image/version.rb
-	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osctl-oomd/lib/osctl/oomd/version.rb
+	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osguard/lib/osguard/version.rb
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" osup/lib/osup/version.rb
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" svctl/lib/svctl/version.rb
 	@sed -ri "s/ VERSION = '[^']+'/ VERSION = '$(GEM_VERSION)'/" test-runner/lib/test-runner/version.rb
@@ -183,7 +183,7 @@ version:
 migration:
 	$(MAKE) -C osup migration
 
-.PHONY: build converter doc doc_serve qemu gems libosctl osctl osctld osctl-repo osctl-exporter osctl-oomd osup svctl test-runner osvm osctl-env-exec
+.PHONY: build converter doc doc_serve qemu gems libosctl osctl osctld osctl-repo osctl-exporter osguard osup svctl test-runner osvm osctl-env-exec
 .PHONY: commit-gems build-commit-gems amend-gems build-amend-gems
 .PHONY: build-qemu-script qemu-script
 .PHONY: kernel-dev-build kernel-dev-env zfs-dev-build zfs-dev-env kernel-zfs-dev-build

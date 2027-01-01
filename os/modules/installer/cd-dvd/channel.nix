@@ -48,7 +48,7 @@ let
     osctl-exporter = rubySource ../../../../osctl-exporter;
     osctl-exportfs = rubySource ../../../../osctl-exportfs;
     osctl-image = rubySource ../../../../osctl-image;
-    osctl-oomd = rubySource ../../../../osctl-oomd;
+    osguard = rubySource ../../../../osguard;
     osctl-repo = rubySource ../../../../osctl-repo;
     osctld = rubySource ../../../../osctld;
     osctlEnvExec = rubySource ../../../../tools/osctl-env-exec;
@@ -83,7 +83,7 @@ let
     cp --reflink=never -prd ${rubySources.osctl-exporter} $out/vpsadminos/osctl-exporter
     cp --reflink=never -prd ${rubySources.osctl-exportfs} $out/vpsadminos/osctl-exportfs
     cp --reflink=never -prd ${rubySources.osctl-image} $out/vpsadminos/osctl-image
-    cp --reflink=never -prd ${rubySources.osctl-oomd} $out/vpsadminos/osctl-oomd
+    cp --reflink=never -prd ${rubySources.osguard} $out/vpsadminos/osguard
     cp --reflink=never -prd ${rubySources.osctl-repo} $out/vpsadminos/osctl-repo
     cp --reflink=never -prd ${rubySources.osctld} $out/vpsadminos/osctld
     mkdir -p $out/vpsadminos/tools

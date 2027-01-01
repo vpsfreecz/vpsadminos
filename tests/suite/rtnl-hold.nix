@@ -23,7 +23,7 @@ import ../make-test.nix (
             boot.kernelVersion = lib.mkForce stableKernelVersion;
             boot.enableUnifiedCgroupHierarchy = lib.mkForce unified;
             boot.extraModulePackages = [ (import ./rtnl-watchdog/fixture.nix { inherit kernel pkgs; }) ];
-            osctl.oomd = {
+            osguard = {
               enable = true;
               settings = {
                 load_enable = false;
@@ -69,7 +69,7 @@ import ../make-test.nix (
             machine.wait_until_online
             expect(machine.succeeds('cat /run/osctl/cgroup.version')[1].strip).to eq('${version}')
             assert_stable_kernel_livepatch(machine, machine.succeeds('cat /etc/rtnl-hold-kernel-release')[1].strip)
-            machine.succeeds('sv stop osctl-oomd')
+            machine.succeeds('sv stop osguard')
             machine.succeeds('modprobe rtnl_fixture')
           end
 

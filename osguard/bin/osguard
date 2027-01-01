@@ -1,0 +1,4 @@
+#!/usr/bin/env ruby
+require 'osguard/cli'
+
+OsGuard::Cli.run

@@ -13,11 +13,11 @@ from ownership import FORK, OSCTL, join, leaf, release, task, wait_slot
 sys.path.insert(0, '/etc/rtnl-analysis')
 from rtnl_attribution import SECOND, reports
 
-LOG = Path('/var/log/osctl-oomd/current')
+LOG = Path('/var/log/osguard/current')
 WATCHDOG = Path('/run/rtnl-watchdog.json')
 
 
-def oomd_cpu(pid):
+def osguard_cpu(pid):
     fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
 
@@ -149,7 +149,7 @@ def check():
     waiting = leaf('diagnostic', 'waiting')
     shared = {name: leaf('diagnostic', name) for name in ('alpha', 'beta', 'gamma')}
     previous = {r.get('process_epoch') for r in events()}
-    subprocess.run(['sv', 'start', 'osctl-oomd'], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['sv', 'start', 'osguard'], check=True, stdout=subprocess.DEVNULL)
     wait_event('sample_begin', 60, previous)
     # Force the watchdog to block on an acquisition that precedes attachment.
     first = task(before, 'lock 9000')
@@ -162,7 +162,7 @@ def check():
         assert started['preexisting_holder_unknown'], started
         pid = int(subprocess.check_output(['pgrep', '-x', 'rtnl-hold']))
         parent = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[1])
-        cpu_start = oomd_cpu(parent)
+        cpu_start = osguard_cpu(parent)
         initial = wait_event('rtnl_capture_sample', 3, previous)
         assert initial['observation'] == 'unobserved' and initial['active'] is None, initial
         assert first.is_alive(), 'initial lock expired before capture'
@@ -176,7 +176,7 @@ def check():
     witnessed, waiter_count, bounds = shared_holds(after, shared, waiting, started['capture_id'])
     # Simulate the collector being descheduled across the end of the
     # measurement and past the old 35-second supervisor and alarm limits.
-    cpu_seconds = oomd_cpu(parent) - cpu_start
+    cpu_seconds = osguard_cpu(parent) - cpu_start
     fd = os.pidfd_open(pid)
     try:
         signal.pidfd_send_signal(fd, signal.SIGSTOP)
@@ -236,7 +236,7 @@ def check():
     full = profile(346, 4, 430)
     assert all(r['roots'] == 1024 for r in full if r['enabled']), full
     print(json.dumps(dict(summary=summary, full=full, reads=sum(counts), read_cpu_ns=sum(cpu) / sum(counts),
-                          oomd_cpu_s=cpu_seconds, first_sample_ns=initial['received_ns'] - summary['start_ns'],
+                          osguard_cpu_s=cpu_seconds, first_sample_ns=initial['received_ns'] - summary['start_ns'],
                           max_delay_ns=max(r['received_ns'] - r['scheduled_ns'] for r in samples),
                           sample_bytes=sum(len(json.dumps(r, separators=(',', ':'))) + 1 for r in samples))))
 
