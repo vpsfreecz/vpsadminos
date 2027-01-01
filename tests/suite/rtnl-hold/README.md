@@ -7,6 +7,8 @@ these guests. They create synthetic cgroups, move tasks and hold global RTNL.
 The container case checks a real BusyBox container in each hierarchy.
 The ownership case checks the four acquisition paths, failed attempts, a
 blocked caller, migration during a hold, incomplete windows and reattachment.
+It extends a running capture across one acquisition and verifies that the
+live release and final report count the same hold once.
 The load case uses one process per simulated container, two root depths
 and two processes repeatedly reading `/proc/self/stat` on a four-CPU guest.
 Each read exercises an unrelated kernel mutex. `read_cpu_ns` measures mean

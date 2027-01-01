@@ -295,10 +295,21 @@ For [live observations in oomd](oomd.md#see-an-open-acquisition-during-capture),
 the supervisor can pass a connected Unix datagram socket in
 `RTNL_HOLD_FD` and a sampling interval of `250` or `500` in
 `RTNL_HOLD_INTERVAL_MS`. The collector sends a version 1 JSON datagram
-of at most 2,048 bytes per tick on this separate socket. It reads only
-the open acquisition, skips missed ticks and drops a message if the
-socket would block. The ordinary command needs neither variable. Its
-stdout still contains one final JSON line.
+of at most 2,048 bytes per tick on this separate socket. It reads the
+open acquisition, pairing counters and recent matched releases under
+the same sequence check. A ring holds the last 16 releases of at least
+50 ms after clock correction. If the records exceed the datagram limit,
+the newest entries take priority. The collector skips missed ticks
+and drops a message if the socket would block.
+
+By default the duration is fixed. With `RTNL_HOLD_PERIODS` set to 2 or 3,
+the supervisor can request another equal period by sending the current
+`deadline_ns` back as an unsigned 64-bit big-endian datagram. The
+collector must receive the request before that deadline. The maximum
+total must fit within 300 seconds. A renewal preserves open acquisitions
+and the final report divides the actual duration into six equal slices.
+The ordinary command needs no environment variables. Its stdout still
+contains one final JSON line.
 
 Check `active` first. If the collector saw an acquisition without a release
 at the end of the window, this object gives the task's host PID and TID,

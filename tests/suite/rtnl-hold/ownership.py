@@ -26,19 +26,20 @@ def move(path):
     (path / 'cgroup.procs').write_text(str(os.getpid()))
 
 
-def capture(seconds, interval=None):
+def capture(seconds, interval=None, periods=1):
     options = {}
     receiver = None
     if interval:
         receiver, sender = socket.socketpair(type=socket.SOCK_DGRAM)
         options = dict(pass_fds=(sender.fileno(),),
                        env=dict(os.environ, RTNL_HOLD_FD=str(sender.fileno()),
-                                RTNL_HOLD_INTERVAL_MS=str(interval)))
+                                RTNL_HOLD_INTERVAL_MS=str(interval), RTNL_HOLD_PERIODS=str(periods)))
     tool = subprocess.Popen(['rtnl-hold', str(seconds)], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, **options)
     if interval:
         sender.close()
     tool.samples = receiver
+    tool.records = []
     line = tool.stderr.readline()
     assert line.startswith('Collecting RTNL'), (line, tool.stderr.read())
     return tool
@@ -55,7 +56,8 @@ def finish(tool):
             sock.settimeout(1)
             live = result['live']
             assert live['dropped'] == 0 and live['sent'] > 0, live
-            tool.records = [json.loads(sock.recv(2048)) for _ in range(live['sent'])]
+            while len(tool.records) < live['sent']:
+                tool.records.append(json.loads(sock.recv(2048)))
             ticks = [record['tick'] for record in tool.records]
             assert ticks == sorted(set(ticks)), ticks
             for record in tool.records:
@@ -145,6 +147,35 @@ def check():
         assert end - start == row['max_ns'], row
         assert len(row['slices']) == 6 and sum(s[0] for s in row['slices']) == row['count'], row
         assert sum(s[1] for s in row['slices']) == row['min_total_ns'], row
+
+    # Renew the same capture while the original holder is still active.
+    tool = capture(2, 250, periods=2)
+    holder = task(a, 'lock 9000')
+    try:
+        wait_slot(holder, True)
+        tool.samples.settimeout(3)
+        deadline = None
+        while True:
+            sample = json.loads(tool.samples.recv(2048))
+            tool.records.append(sample)
+            if sample['active'] and sample['active']['tid'] == holder.pid:
+                if deadline is None:
+                    deadline = sample['deadline_ns']
+                    acquisition = sample['active']['acquisition_id']
+                    tool.samples.send(deadline.to_bytes(8, 'big'))
+                elif sample['sampled_ns'] > deadline + 50_000_000:
+                    assert sample['active']['acquisition_id'] == acquisition
+                    break
+    finally:
+        release()
+    join(holder)
+    extended = finish(tool)
+    assert extended['end_ns'] - extended['start_ns'] == 4_000_000_000, extended
+    pair, = [h for r in tool.records if r['paired'] for h in r['paired']['holds']
+             if h['acquisition_id'] == acquisition]
+    assert pair['started_ns'] < deadline < pair['ended_ns'] and pair['pool'] == 'first', pair
+    charged, = [r for r in extended['completed'] if r.get('pool') == 'first']
+    assert charged['count'] == 1 and sum(s[0] for s in charged['slices']) == 1, charged
 
     tool = capture(2, 500)
     holder = task(b, 'lock 9000')

@@ -27,6 +27,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SECOND: u64 = 1_000_000_000;
 const FIRST_ROOT: usize = 2;
+const SLICES: usize = 6;
 
 // The trampoline can skip the program before it checks the mutex.
 // These counters therefore include unrelated mutexes on the host.
@@ -63,6 +64,7 @@ fn report(
     start: u64,
     end: u64,
     rounding: u64,
+    windows: usize,
 ) -> Result<Value> {
     // Rounding can put timestamps just before the userspace start.
     let offset = |time: u64| time as i64 - start as i64;
@@ -79,20 +81,17 @@ fn report(
         item["max_ns"] = row.max_ns.into();
         item["max_offsets_ns"] =
             json!([offset(row.max_end_ns - row.max_ns), offset(row.max_end_ns)]);
-        item["slices"] = row
-            .slices
-            .iter()
-            .map(|s| {
-                if s.min_total_ns == 0 {
-                    json!([s.count, 0, null, null])
-                } else {
-                    json!([
-                        s.count,
-                        s.min_total_ns,
-                        offset(s.first_start_ns),
-                        offset(s.last_end_ns)
-                    ])
-                }
+        // A renewal never shifts earlier boundaries in BPF. Merge adjacent
+        // buckets here to keep six equal slices over the actual duration.
+        item["slices"] = row.slices[..SLICES * windows]
+            .chunks_exact(windows)
+            .map(|band| {
+                let count: u64 = band.iter().map(|s| s.count).sum();
+                let minimum: u64 = band.iter().map(|s| s.min_total_ns).sum();
+                let mut timed = band.iter().filter(|s| s.min_total_ns != 0);
+                let first = timed.clone().next().map(|s| offset(s.first_start_ns));
+                let last = timed.next_back().map(|s| offset(s.last_end_ns));
+                json!([count, minimum, first, last])
             })
             .collect();
         completed.push(item);
@@ -151,6 +150,7 @@ fn disarm(deadline: &AtomicU64, sequence: &AtomicU64) -> Result<()> {
 }
 
 fn measure(seconds: u32) -> Result<()> {
+    let mut progress = live::Progress::from_env();
     let inv = Inventory::host()?;
     let rounding = inventory::rounding()?;
     let mut object = MaybeUninit::uninit();
@@ -165,6 +165,9 @@ fn measure(seconds: u32) -> Result<()> {
     config.osctl = inv.osctl;
     config.rounding_ns = rounding;
     config.duration_ns = u64::from(seconds) * SECOND;
+    if progress.is_some() {
+        config.live_min_ns = live::MIN_NS;
+    }
     for (index, depth) in inv.depths.iter().enumerate() {
         config.depths[index] = *depth;
     }
@@ -182,9 +185,8 @@ fn measure(seconds: u32) -> Result<()> {
     // The map stays alive until the skeleton is dropped.
     let deadline = unsafe { AtomicU64::from_ptr(&raw mut data.deadline) };
     let sequence = unsafe { AtomicU64::from_ptr(&raw mut data.sequence) };
-    // SAFETY: the owner words have the same alignment and map lifetime.
-    let reader = unsafe { live::Reader::new(sequence, &raw mut data.result.active) };
-    let mut progress = live::Progress::from_env();
+    // SAFETY: the live fields have the same alignment and map lifetime.
+    let reader = unsafe { live::Reader::new(sequence, &raw mut data.result) };
     skel.attach()?;
     let links = &skel.links;
     if links.locked.is_none()
@@ -202,7 +204,9 @@ fn measure(seconds: u32) -> Result<()> {
     ];
     let before = probes.map(|(_, fd)| recursion_misses(fd));
     let start = live::now()?;
-    let end = start + u64::from(seconds) * SECOND;
+    data.capture_start = start;
+    let duration = u64::from(seconds) * SECOND;
+    let mut end = start + duration;
     // Arm before publishing readiness, even if the stderr pipe is full.
     // SAFETY: this standalone process owns its alarm.
     unsafe {
@@ -211,7 +215,7 @@ fn measure(seconds: u32) -> Result<()> {
     deadline.store(end, Ordering::SeqCst);
     eprintln!("Collecting RTNL holds for {seconds} s");
     if let Some(stream) = &mut progress {
-        stream.sample(&reader, &inv, start, end, rounding);
+        end = stream.sample(&reader, &inv, start, duration, rounding, deadline)?;
     }
     let sleep = live::sleep_until(end);
     disarm(deadline, sequence)?;
@@ -225,7 +229,8 @@ fn measure(seconds: u32) -> Result<()> {
     }
     // Link release can block in the kernel under load. Commit the complete
     // line to the supervisor before closing any link, even when stdout is a pipe.
-    let mut value = report(&inv, &data.result, start, end, rounding)?;
+    let windows = ((end - start) / duration) as usize;
+    let mut value = report(&inv, &data.result, start, end, rounding, windows)?;
     value["recursion_misses"] = misses;
     if let Some(stream) = progress {
         value["live"] = stream.summary(end - start);
@@ -297,7 +302,7 @@ mod tests {
         data.missing_start.last_ns = 107;
         data.overwritten.first_ns = 102;
         data.overwritten.last_ns = 103;
-        let result = report(&Inventory::default(), &data, 100, 110, 5).unwrap();
+        let result = report(&Inventory::default(), &data, 100, 110, 5, 1).unwrap();
         assert_eq!(result["unmatched"], 60);
         assert_eq!(result["overwritten"], 4);
         assert_eq!(result["error_offsets_ns"]["missing_start"], json!([-2, 7]));
@@ -306,6 +311,25 @@ mod tests {
             result["unmatched_reasons"],
             json!({"missing_start":54,"owner_mismatch":1,"invalid_timestamp":2,"invalid_slot":3})
         );
+    }
+
+    #[test]
+    fn renewed_capture_folds_all_periods_into_six_equal_slices() {
+        let mut data = types::capture::default();
+        let row = &mut data.rows[0];
+        row.count = 3;
+        for i in [0, 2, 17] {
+            let slice = &mut row.slices[i];
+            slice.count = 1;
+            slice.min_total_ns = 4;
+            slice.first_start_ns = 100 + 10 * i as u64;
+            slice.last_end_ns = slice.first_start_ns + 9;
+        }
+        let result = report(&Inventory::default(), &data, 100, 280, 5, 3).unwrap();
+        let slices = &result["completed"][0]["slices"];
+        assert_eq!(slices.as_array().unwrap().len(), 6);
+        assert_eq!(slices[0], json!([2, 8, 0, 29]));
+        assert_eq!(slices[5], json!([1, 4, 170, 179]));
     }
 
     #[test]
@@ -327,7 +351,7 @@ mod tests {
         data.rows[1].slices[0].count = 1;
         data.active.started_ns = 101;
         data.active.pid_tgid = 5 << 32 | 7;
-        let result = report(&inv, &data, 100, 110, 5).unwrap();
+        let result = report(&inv, &data, 100, 110, 5, 1).unwrap();
         assert_eq!(
             result["completed"],
             json!([{"kind":"unmapped","count":1,"zero_count":1,"min_total_ns":0,"total_ns":0,"max_ns":0,
@@ -339,6 +363,6 @@ mod tests {
             json!({"kind":"host","pid":5,"tid":7,"age_ns":9})
         );
         data.active.slot = 3;
-        assert!(report(&inv, &data, 100, 110, 5).is_err());
+        assert!(report(&inv, &data, 100, 110, 5, 1).is_err());
     }
 }

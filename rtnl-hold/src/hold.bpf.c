@@ -15,6 +15,7 @@ struct {
 
 const volatile struct inventory inventory = {};
 volatile __u64 deadline;
+__u64 capture_start;
 __u64 sequence;
 struct capture result;
 
@@ -36,7 +37,7 @@ static __always_inline __u32 current_slot(void)
 }
 
 // All writers run inside the same global mutex, even across CPU migration.
-static __always_inline void record(struct anomaly *event, __u64 now)
+static __always_inline void record(volatile struct anomaly *event, __u64 now)
 {
   if (!event->count++)
     event->first_ns = now;
@@ -54,7 +55,7 @@ static __always_inline void acquired(__u64 now)
   active->slot = current_slot();
 }
 
-static __always_inline void released(__u64 now, __u64 end)
+static __always_inline void released(__u64 now)
 {
   struct owner held = result.active;
   ((volatile struct owner *)&result.active)->started_ns = 0;
@@ -89,9 +90,9 @@ static __always_inline void released(__u64 now, __u64 end)
   // Count a crossing hold only on release. The first rounded timestamp
   // can precede the userspace start by up to one clock quantum.
   __u64 duration = inventory.duration_ns;
-  __u64 start = end - duration;
+  __u64 start = capture_start;
   __u64 index = now > start ? (now - start) * SLICES / duration : 0;
-  if (index >= SLICES)
+  if (index >= WINDOWS * SLICES)
     return;
   struct completion_slice *slice = &row->slices[index];
   slice->count++;
@@ -104,6 +105,21 @@ static __always_inline void released(__u64 now, __u64 end)
     slice->last_end_ns = now;
     slice->min_total_ns += elapsed - rounding;
     row->min_total_ns += elapsed - rounding;
+
+    // Only copy significant paired holds for the bounded live reader.
+    // A matched release is the next probe after the acquisition. This
+    // writer's odd sequence follows the even ID sampled while held.
+    __u64 minimum = inventory.live_min_ns;
+    if (minimum && elapsed - rounding >= minimum) {
+      volatile struct capture *live = &result;
+      __u64 n = live->paired_count;
+      volatile struct completion *item = &live->recent[n % RECENT];
+      item->acquisition_id = sequence - 1;
+      item->slot = held.slot;
+      item->started_ns = held.started_ns;
+      item->ended_ns = now;
+      live->paired_count = n + 1;
+    }
   }
 }
 
@@ -120,11 +136,15 @@ static __always_inline int observe(void *lock, int entering)
   __sync_fetch_and_add(&sequence, 1);
   __u64 end = deadline;
   __u64 now = bpf_ktime_get_ns();
+  // A preempted probe can straddle a renewal. Only recheck an armed
+  // deadline, so a call from before attachment cannot enter the capture.
+  if (end && now >= end)
+    end = deadline;
   if (now < end) {
     if (entering)
       acquired(now);
     else
-      released(now, end);
+      released(now);
   }
   __sync_fetch_and_add(&sequence, 1);
   return 0;
