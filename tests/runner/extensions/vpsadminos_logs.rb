@@ -29,10 +29,10 @@ module VpsadminosFailureLogs
   end
 
   # This is deliberately separate from the broad post-failure collector.
-  def livepatch_snapshot(machine, identity, operation, python:, deadline:, nmi_backtrace: false)
+  def livepatch_snapshot(machine, identity, operation, python:, deadline:, dmesg_start: nil, nmi_backtrace: false)
     raise 'reserved diagnostics shell is missing' unless machine.shells.include?(:diagnostics)
 
-    command = livepatch_snapshot_script(identity, operation, python:, nmi_backtrace:)
+    command = livepatch_snapshot_script(identity, operation, python:, dmesg_start:, nmi_backtrace:)
     now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     return { status: 'late/missed', partial: true } if now >= deadline - 10
 
@@ -45,13 +45,18 @@ module VpsadminosFailureLogs
       partial: status != 0 || output.include?('partial=True') }
   end
 
-  def livepatch_snapshot_script(identity, operation, python:, nmi_backtrace: false)
+  def livepatch_snapshot_script(identity, operation, python:, dmesg_start: nil, nmi_backtrace: false)
     name = identity.fetch('moduleName')
     raise 'invalid selected module name' unless /\A[a-zA-Z0-9_]+\z/.match?(name)
     raise 'invalid mutation operation' unless %w[insmod disable rmmod].include?(operation)
     raise 'diagnostic Python must be absolute' unless python.start_with?('/')
+    # The one-based tail start must fit a signed 64-bit line count.
+    unless dmesg_start.nil? || (dmesg_start.is_a?(Integer) && dmesg_start.between?(0, (2**63) - 2))
+      raise ArgumentError, 'invalid dmesg start line count'
+    end
 
     argv = [python, '-', name, identity.fetch('module'), operation]
+    argv << dmesg_start.to_s unless dmesg_start.nil?
     argv << 'nmi' if nmi_backtrace
     argv = argv.map { |arg| Shellwords.escape(arg) }.join(' ')
     "timeout -k 1 8 #{argv} <<'LIVEPATCH_SNAPSHOT'\n#{livepatch_snapshot_python}LIVEPATCH_SNAPSHOT\n"
@@ -68,7 +73,9 @@ module VpsadminosFailureLogs
       import time
 
       module, module_path, operation = sys.argv[1:4]
-      nmi_requested = sys.argv[4:] == ['nmi'] and operation == 'insmod'
+      optional = sys.argv[4:]
+      dmesg_start = int(optional.pop(0)) if optional and optional[0] != 'nmi' else None
+      nmi_requested = optional == ['nmi'] and operation == 'insmod'
       nmi_started = time.monotonic()
       nmi_attempted = False
       dmesg_collected = False
@@ -295,7 +302,11 @@ module VpsadminosFailureLogs
       def collect_dmesg():
           global dmesg_collected
           if not dmesg_collected:
-              emit('dmesg tail', tool_tail('dmesg 2>&1', 65536, tail=True).decode('utf-8', 'backslashreplace'))
+              # Match the qualification interval before applying the byte cap.
+              # Only stdout is line-filtered; diagnostic stderr remains visible.
+              command = 'dmesg 2>&1' if dmesg_start is None else (
+                  '{ dmesg | tail -n +%d; } 2>&1' % (dmesg_start + 1))
+              emit('dmesg tail', tool_tail(command, 65536, tail=True).decode('utf-8', 'backslashreplace'))
               dmesg_collected = True
               if nmi_attempted:
                   emit('NMI backtrace frame coverage', 'unverified: coalesced, missing or truncated frames possible')

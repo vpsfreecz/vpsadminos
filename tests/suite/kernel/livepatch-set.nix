@@ -398,6 +398,7 @@ else
                       diagnostic[:snapshot] = VpsadminosFailureLogs.livepatch_snapshot(
                         machine, member.fetch('identity'), operation,
                         python: "${pkgs.python3}/bin/python3",
+                        dmesg_start: @dmesg_start,
                         deadline: started + 45, nmi_backtrace: nmi_backtrace,
                       )
                     end

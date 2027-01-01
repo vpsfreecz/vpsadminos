@@ -347,6 +347,7 @@ RSpec.describe VpsadminosFailureLogs do
 
         def initialize
           @clock = 0.0
+          @dmesg_start = 17
           @mutation_observations = 0
           @messages = []
         end
@@ -419,6 +420,7 @@ RSpec.describe VpsadminosFailureLogs do
         expect(operation).to match(/\A(insmod|disable|rmmod)\z/)
         expect(options[:deadline]).to eq(context.clock + 15)
         expect(options[:python]).to eq('${pkgs.python3}/bin/python3')
+        expect(options[:dmesg_start]).to eq(17)
         { status: 0, output: 'snapshot' }
       end
       allow(machine).to receive(:succeeds).with('exact mutation', timeout: 180) do
@@ -537,6 +539,7 @@ RSpec.describe VpsadminosFailureLogs do
         }
         allow(described_class).to receive(:livepatch_snapshot) do |*_, **kwargs|
           options << kwargs.fetch(:nmi_backtrace)
+          expect(kwargs.fetch(:dmesg_start)).to eq(17)
           expect(context.instance_variable_get(:@mutation_nmi_attempted)).to be(true) if kwargs.fetch(:nmi_backtrace)
           ready << true
           { status: 0, output: 'NMI skipped or partial' }
@@ -556,11 +559,37 @@ RSpec.describe VpsadminosFailureLogs do
         execute: [124, 'x' * ((256 * 1024) + 3)]
       )
       allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC).and_return(30)
-      result = described_class.livepatch_snapshot(machine, identity, 'insmod', python: '/pinned/python3', deadline: 45)
+      result = described_class.livepatch_snapshot(machine, identity, 'insmod', python: '/pinned/python3', deadline: 45,
+                                                                               dmesg_start: 17)
       expect(result).to include(status: 124, partial: true, truncated: true)
       expect(result.fetch(:output).bytesize).to eq(256 * 1024)
-      expect(machine).to have_received(:execute).with(a_string_starting_with('timeout -k 1 8 /pinned/python3 - lp_selected'),
+      expect(machine).to have_received(:execute).with(a_string_starting_with('timeout -k 1 8 /pinned/python3 - lp_selected /nix/store/exact/module.ko insmod 17 '),
                                                       timeout: 15, deadline: 45, shell: :diagnostics)
+    end
+
+    it 'keeps omitted and nil baseline argv unchanged and separates the optional count from NMI' do
+      script = described_class.livepatch_snapshot_script(identity, 'insmod', python: '/pinned/python3')
+      expect(script.lines.first).to eq("timeout -k 1 8 /pinned/python3 - lp_selected /nix/store/exact/module.ko insmod <<'LIVEPATCH_SNAPSHOT'\n")
+      expect(described_class.livepatch_snapshot_script(identity, 'insmod', python: '/pinned/python3', dmesg_start: nil))
+        .to eq(script)
+      expect(described_class.livepatch_snapshot_script(identity, 'insmod', python: '/pinned/python3', nmi_backtrace: true).lines.first)
+        .to eq(script.lines.first.sub('insmod ', 'insmod nmi '))
+      [0, 17, (2**63) - 2].each do |count|
+        expect(described_class.livepatch_snapshot_script(identity, 'insmod', python: '/pinned/python3',
+                                                                             dmesg_start: count, nmi_backtrace: true).lines.first)
+          .to eq(script.lines.first.sub('insmod ', "insmod #{count} nmi "))
+      end
+    end
+
+    it 'rejects malformed, negative and unrepresentable counts before any guest execution' do
+      allow(machine).to receive(:shells).and_return(OsVm::ShellCollection.new(machine, diagnostics: instance_double(OsVm::Shell)))
+      [-1, 1.0, '1', '1; false', true, false, {}, (2**63) - 1].each do |count|
+        expect do
+          described_class.livepatch_snapshot(machine, identity, 'insmod', python: '/pinned/python3', deadline: 45,
+                                                                          dmesg_start: count)
+        end.to raise_error(ArgumentError, /dmesg start line count/)
+      end
+      expect(machine).not_to have_received(:execute)
     end
 
     it 'never falls back to the primary shell or starts a late snapshot' do
@@ -598,7 +627,7 @@ RSpec.describe VpsadminosFailureLogs do
           fields = [state, '1', str(pgid or pid)] + ['0'] * 16 + [str(start)]
           return ('%s (task) %s\n' % (pid, ' '.join(fields))).encode()
 
-      def fixture(*, reused=False, missing=False, exited=False, duplicates=False, symlink=False, many=False, alarm=False, arm_failure=False, nmi=False, nmi_case="eligible"):
+      def fixture(*, reused=False, missing=False, exited=False, duplicates=False, symlink=False, many=False, alarm=False, arm_failure=False, nmi=False, nmi_case="eligible", dmesg_start=None):
           ns = {}
           records = {name: dict(pid=100 + i, pgid=100 + i, startTime=100) for i, name in enumerate(dimensions)}
           if duplicates:
@@ -727,7 +756,8 @@ RSpec.describe VpsadminosFailureLogs do
                       value = value.rstrip(b'\n')
               else:
                   events.append('dmesg')
-                  assert command == 'dmesg 2>&1 | tail -c 65536'
+                  expected = 'dmesg 2>&1' if dmesg_start is None else '{ dmesg | tail -n +%d; } 2>&1' % (dmesg_start + 1)
+                  assert command == expected + ' | tail -c 65536', command
                   value = b'dmesg fixture\n' + b'd' * (65536 - 14)
               return SimpleNamespace(returncode=1 if command.startswith('ps -eLo ') and nmi_case == 'partial-table' else 0, stdout=value)
           clock_calls = []
@@ -743,7 +773,10 @@ RSpec.describe VpsadminosFailureLogs do
               timers.append(value)
               if arm_failure and value == 1:
                   raise ns['TaskTimeout']('synthetic alarm during arm')
-          with patch.object(sys, 'argv', ['snapshot', 'lp_selected', module_path, 'insmod'] + (['nmi'] if nmi else [])), \
+          argv = ['snapshot', 'lp_selected', module_path, 'insmod']
+          argv += [str(dmesg_start)] if dmesg_start is not None else []
+          argv += ['nmi'] if nmi else []
+          with patch.object(sys, 'argv', argv), \
                patch.object(sys, 'stdout', SimpleNamespace(buffer=output)), \
                patch.object(os, 'open', fake_open), patch.object(os, 'close', fake_close), patch.object(os, 'write', fake_write), \
                patch.object(os, 'read', fake_read), patch.object(os, 'fstat', lambda fd: SimpleNamespace(st_mode=stat.S_IFREG)), \
@@ -757,8 +790,9 @@ RSpec.describe VpsadminosFailureLogs do
           assert timers == [value for _ in ns['seen'] for value in (1, 0)], timers
           assert all(handlers[i] == 'original-handler' for i in range(1, len(handlers), 2))
           assert all(fd in closed for fd in descriptors)
+          assert ns['dmesg_start'] == dmesg_start and ns['nmi_requested'] == nmi
+          assert events.count('dmesg') == 1
           if nmi:
-              assert events.count('dmesg') == 1
               if writes:
                   assert events.index('write-sysrq') < events.index('dmesg')
               assert result.index(b'dmesg tail:') < result.index(b'owner.json:')
@@ -805,6 +839,9 @@ RSpec.describe VpsadminosFailureLogs do
       ns['operation'] = 'disable'
       assert ns['matches_mutation']([b'/bin/sh', b'-c', b'echo 0 > /sys/kernel/livepatch/lp_selected/enabled']) is True
       assert ns['matches_mutation']([b'/bin/sh', b'-c', b'echo 0 > /other']) is False
+      for count in (None, 0, 2):
+          fixture(dmesg_start=count)
+          fixture(dmesg_start=count, nmi=True)
       for case in ('eligible', 'open-error', 'write-error', 'short-write', 'completed'):
           text, ns, opened = fixture(nmi=True, nmi_case=case)
           assert ns['fixture_writes'] == ([] if case == 'open-error' else [b'l'])
@@ -828,6 +865,69 @@ RSpec.describe VpsadminosFailureLogs do
     stdout, stderr, status = Open3.capture3('python3', '-c', program, stdin_data: described_class.livepatch_snapshot_python)
     expect(status).to be_success, stderr
     expect(stdout).to include('fake-guest identity/cap/no-follow/timer matrix passed')
+  end
+
+  it 'line-selects real synthetic dmesg stdout before the byte cap without filtering stderr or later faults' do
+    program = <<~'PYTHON'
+      import io
+      import subprocess
+      import sys
+      from types import SimpleNamespace
+      from unittest.mock import patch
+
+      # Execute the real helper definitions, without the guest proc/sysrq main.
+      source = sys.stdin.read().split('# MUTATION_SNAPSHOT_MAIN_BEGIN', 1)[0]
+      real_run = subprocess.run
+
+      def collect(data, count=None, stderr=''):
+          output = io.BytesIO()
+          commands = []
+          ns = {}
+          argv = ['snapshot', 'lp_selected', '/exact/module.ko', 'insmod']
+          if count is not None:
+              argv.append(str(count))
+          def fake_guest_run(argv, **kwargs):
+              assert argv[:2] == ['sh', '-c']
+              commands.append(argv[2])
+              # Only replace dmesg's data source; execute the generated pipeline.
+              command = 'fixture_stderr=$1; dmesg() { cat; printf "%s" "$fixture_stderr" >&2; }; ' + argv[2]
+              return real_run(['sh', '-c', command, 'fake-guest', stderr], input=data, **kwargs)
+          with patch.object(sys, 'argv', argv), patch.object(sys, 'stdout', SimpleNamespace(buffer=output)), \
+               patch.object(subprocess, 'run', fake_guest_run):
+              exec(compile(source, '<actual-snapshot-helpers>', 'exec'), ns)
+              ns['collect_dmesg']()
+              ns['collect_dmesg']()
+          assert len(commands) == 1 and len(output.getvalue()) <= 256 * 1024
+          return output.getvalue(), commands[0]
+
+      warning = b'WARNING: same boundary warning\n'
+      failure = b'livepatch: later transition failure\n'
+      data = b'boot context\n' + warning + warning + failure
+      output, command = collect(data, 2)
+      assert command == '{ dmesg | tail -n +3; } 2>&1 | tail -c 65536', command
+      assert output.count(warning) == 1 and failure in output and b'boot context' not in output
+      for count in (None, 0):
+          output, command = collect(data, count)
+          assert data in output and output.count(warning) == 2
+          if count is None:
+              assert command == 'dmesg 2>&1 | tail -c 65536', command
+      output, _ = collect(b'old line\n', 100, 'diagnostic stderr remains visible\n')
+      assert b'old line' not in output and b'diagnostic stderr remains visible\n' in output
+      output, _ = collect(data, (2**63) - 2)
+      assert warning not in output and failure not in output
+      # More than 64 KiB, with early long lines: byte-tail-then-line-select
+      # would remove the short retained tail rather than preserve it exactly.
+      excluded = [b'old ' + b'x' * 1024 + b'\n'] * 80
+      retained = b'keep ' + b'y' * 66000 + b'\n' + warning + failure
+      output, _ = collect(b''.join(excluded) + retained, len(excluded))
+      assert b'old ' not in output and retained[-65536:] in output
+      assert output.count(warning) == 1 and failure in output
+      assert b'possibly truncated' in output
+      print('actual dmesg pipeline boundary/default/stderr/byte-cap cases passed')
+    PYTHON
+    stdout, stderr, status = Open3.capture3('python3', '-c', program, stdin_data: described_class.livepatch_snapshot_python)
+    expect(status).to be_success, stderr
+    expect(stdout).to include('actual dmesg pipeline boundary/default/stderr/byte-cap cases passed')
   end
 
   describe 'late failure-only livepatch diagnostics' do
