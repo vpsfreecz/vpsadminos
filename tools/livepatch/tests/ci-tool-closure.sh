@@ -160,7 +160,6 @@ os/packages/ruby/**
 os/packages/zfs/**
 osvm/**
 test-runner.sh
-test-runner/**
 tests/all-tests.nix
 tests/make-template.nix
 tests/make-test.nix
@@ -709,6 +708,15 @@ expect_no_match skill-router qualification_paths skills/manage-livepatch/SKILL.m
 expect_no_match unrelated-service qualification_paths osctld/lib/osctld/daemon.rb
 expect_no_match unrelated-package qualification_paths os/packages/bridge/default.nix
 expect_no_match unrelated-test qualification_paths tests/suite/kernel/scheduler.nix
+
+for path in test-runner/spec/example_spec.rb test-runner/bin/test-runner \
+  test-runner/lib/test-runner/executor.rb test-runner/nix/default.nix; do
+  expect_no_match "runner-directory-$path" qualification_paths "$path"
+  for shared_path in test-runner.sh tests/all-tests.nix \
+    .github/workflows/livepatch-qualification.yml os/modules/config/kernel.nix; do
+    expect_match "runner-mixed-$path-$shared_path" qualification_paths "$path" "$shared_path"
+  done
+done
 
 expect_match docs-new-page docs_paths docs/os/livepatches/new-target.md
 expect_match docs-router docs_paths skills/manage-livepatch/SKILL.md

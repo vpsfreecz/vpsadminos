@@ -31,7 +31,6 @@ on:
       - os/packages/zfs/**
       - osvm/**
       - test-runner.sh
-      - test-runner/**
       - tests/all-tests.nix
       - tests/make-template.nix
       - tests/make-test.nix

@@ -285,7 +285,7 @@ if [[ -n "$changed_paths" ]]; then
         os/modules/nixos-modules.nix|os/modules/os-modules.nix|os/modules/services/livepatches/*|\
         os/modules/system/boot/qemu.nix|os/overlays/*|os/packages/kpatch-build/*|os/packages/linux/*|\
         os/packages/livepatch-module/*|os/packages/ruby-source-gem-config.nix|os/packages/ruby/*|\
-        os/packages/zfs/*|osvm/*|test-runner.sh|test-runner/*|tests/all-tests.nix|tests/make-template.nix|\
+        os/packages/zfs/*|osvm/*|test-runner.sh|tests/all-tests.nix|tests/make-template.nix|\
         tests/make-test.nix|tests/test-configs/ci.nix|tests/test-configs/livepatch-regression.nix|\
         tests/configs/vpsadminos/base.nix|tests/configs/vpsadminos/livepatch*.nix|tests/machines/vpsadminos/*|\
         tests/suite/kernel/livepatch*.nix|tests/suite/kernel/livepatch*/*|\

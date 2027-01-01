@@ -446,6 +446,37 @@ for path in os/packages/linux/default.nix os/packages/zfs/new-dependency.nix \
   commit_fixture
   run_workflow "$name-mixed" "$initial" 2 1
 done
+
+# The runner directory is excluded, without masking selectors or shared inputs.
+for path in test-runner/spec/example_spec.rb test-runner/bin/test-runner \
+  test-runner/lib/test-runner/executor.rb test-runner/nix/default.nix; do
+  start_case
+  mkdir -p "$(dirname "$path")"
+  printf changed >"$path"
+  commit_fixture
+  name=${path//\//-}
+  run_workflow "$name-only" "$initial" 0 0
+  change_selector stableKernelVersion 6.12.120
+  printf fixture >os/packages/linux/catalog/6.12.120.nix
+  commit_fixture
+  run_workflow "$name-selector" "$initial" 0 0
+  printf changed >>os/packages/linux/catalog/6.12.113.nix
+  commit_fixture
+  run_workflow "$name-target" "$initial" 1 1
+done
+for path in test-runner.sh tests/all-tests.nix \
+  .github/workflows/livepatch-qualification.yml os/modules/config/kernel.nix; do
+  start_case
+  mkdir -p test-runner/spec "$(dirname "$path")"
+  printf changed >test-runner/spec/example_spec.rb
+  printf changed >"$path"
+  commit_fixture
+  name=runner-mixed-${path//\//-}
+  run_workflow "$name" "$initial" 2 0
+  printf changed >>os/packages/linux/catalog/6.12.113.nix
+  commit_fixture
+  run_workflow "$name-target" "$initial" 2 1
+done
 # Only the isolated guest implementation is exempt; shared files stay shared.
 start_case
 printf changed >>nix/flake/containers.nix
