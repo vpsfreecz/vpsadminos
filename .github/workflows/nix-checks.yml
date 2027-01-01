@@ -76,7 +76,10 @@ jobs:
 
   persistent-activation:
     name: NixOS persistent activation
-    runs-on: ubuntu-latest
+    # Keep public PRs and other untrusted events off the shared NixOS runners.
+    # Repeated hosted runner losses justify this route, not an OOM attribution.
+    runs-on: ${{ github.repository == 'vpsfreecz/vpsadminos' && github.repository_id == '109335108' && github.event_name == 'push' && github.ref_type == 'branch' && !github.event.deleted && github.event.sender.type == 'User' && 'self-hosted' || 'ubuntu-latest' }}
+    timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -84,6 +87,7 @@ jobs:
           persist-credentials: false
 
       - uses: cachix/install-nix-action@v32.1.1
+        if: runner.environment == 'github-hosted'
         with:
           extra_nix_config: |
             extra-substituters = https://cache.vpsadminos.org
@@ -92,7 +96,45 @@ jobs:
             connect-timeout = 15
 
       - name: Check NixOS persistent activation
-        run: nix build .#checks.x86_64-linux.nixos-container-persistence --no-link
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          nix --version
+          uname -sm
+          sha256sum flake.lock
+          printf 'runner_environment=%s\n' "$RUNNER_ENVIRONMENT"
+
+          resource_context() {
+            date -u +%FT%TZ
+            awk '/^MemAvailable:/ { print "host_MemAvailable_kB=" $2 }' /proc/meminfo
+            df -Pk /nix/store
+            local cgroup
+            cgroup=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+            if [[ -n "$cgroup" ]]; then
+              for metric in memory.max memory.current memory.events; do
+                if [[ -r "/sys/fs/cgroup$cgroup/$metric" ]]; then
+                  printf 'job_cgroup_%s=' "$metric"
+                  cat "/sys/fs/cgroup$cgroup/$metric"
+                fi
+              done
+            fi
+          }
+
+          resource_context || true
+          time_bin=$(type -P time || true)
+          TIMEFORMAT='Nix client elapsed=%3Rs user=%3Us system=%3Ss'
+          set +e
+          if [[ -n "$time_bin" ]] && "$time_bin" --version 2>/dev/null | grep -q 'GNU Time'; then
+            "$time_bin" -f 'Nix client elapsed=%es max_rss_kB=%M exit=%x' \
+              nix build .#checks.x86_64-linux.nixos-container-persistence --no-link
+          else
+            time nix build .#checks.x86_64-linux.nixos-container-persistence --no-link
+          fi
+          status=$?
+          set -e
+          resource_context || true
+          printf 'Nix check exit=%s\n' "$status"
+          exit "$status"
 
   image-and-package-checks:
     name: Image and package checks

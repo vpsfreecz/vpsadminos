@@ -298,6 +298,33 @@ env -u VPSADMINOS_CONFIG ./test-runner.sh test --fresh --prebuild --jobs 1 \
   system/switch-to-configuration
 ```
 
+### NixOS container persistence
+
+The focused persistence check evaluates the activation assertions for
+25.11, 26.05 and unstable, then tests the generated mount scripts with shell
+fixtures. It does not boot a VM or build a kernel:
+
+```sh
+nix build .#checks.x86_64-linux.nixos-container-persistence --no-link
+```
+
+In `nix-checks.yml`, this job uses the existing general self-hosted NixOS pool
+only for non-deletion branch pushes by `User`-type senders in the canonical
+repository (matched by name and numeric ID). This trusts the repository's writer
+and review boundary; the sender type alone does not prove a human. All PRs,
+forks, tags, Bot-type pushes and manual dispatches remain on GitHub-hosted Ubuntu.
+Only the latter runs the Nix installer; self-hosted jobs use the existing Nix
+and cache configuration. The other Nix check jobs remain on Ubuntu.
+
+The job reports elapsed time and, when GNU time is already available, peak Nix
+client RSS, plus available host memory, store space and readable cgroup memory
+limits/events before and after the command. These are diagnostic context, not
+complete daemon or machine resource accounting; missing counters are not zero.
+Failures retain the actual Nix exit status.
+A substituted result is not fresh fixture execution, and a lost runner without
+a normal exit and cleanup is not a passing check. The job has a 60-minute limit;
+queueing does not prove runner capacity or current eligibility.
+
 ### Explicit ZFS full suite
 
 OpenZFS full-suite execution is available as an explicit `test-runner` tag and is
