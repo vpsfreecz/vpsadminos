@@ -756,6 +756,18 @@ in
         end
 
         it "honors retry modes and recovers hard I/O beyond observed soft failure" do
+          if version.start_with?('4.')
+            # A mounted client does not imply that NFSv4 startup grace is over.
+            # Preserve trailing newlines with a sentinel for the exact Y-line check.
+            machine.wait_until_succeeds(
+              "${utilLinux}/bin/nsenter " \
+                "-t $(cat /run/osctl/exportfs/servers/server1/pid) -m -n " \
+                "sh -c 'state=$(cat /proc/fs/nfsd/v4_end_grace && printf .) || exit; " \
+                'printf "server1 v4_end_grace=%s" "''${state%.}"; ' \
+                "test \"$state\" = \"$(printf \"Y\\n.\")\"'",
+            )
+          end
+
           check_nfs_retry_recovery(version, '${retryWriteProgram}/bin/retry-write')
         end
 
