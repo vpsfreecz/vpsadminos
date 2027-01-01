@@ -239,7 +239,7 @@ module OsCtl::Cli::Top
         ],
         row_fmt: ['%-14s'],
         row_values: proc do |ct|
-          [format_ctid(ct[:id], unconfirmed: ct[:unconfirmed])]
+          [format_ctid(ct[:id])]
         end
       )
 
@@ -1058,13 +1058,11 @@ module OsCtl::Cli::Top
 
     def open_container_program(ct)
       sys = OsCtl::Lib::Sys.new
-      unless sys.fork_in_pid_namespace_supported?
-        raise 'container top requires Ruby PID namespace entry support'
-      end
+      return nil unless sys.fork_in_pid_namespace_supported?
 
       begin
         ns = File.open("/proc/#{ct[:init_pid]}/ns/pid", 'r', &:dup)
-      rescue Errno::ENOENT, Errno::EACCES, Errno::ESRCH
+      rescue SystemCallError, IOError
         return nil
       end
       # Pin the namespace before rechecking the process identity, rather
@@ -1080,12 +1078,16 @@ module OsCtl::Cli::Top
             Curses.close_screen
             Process.exec(*yield)
           end
+        rescue StandardError
+          exit(1)
         ensure
           ns.close unless ns.closed?
         end
         _waited, status = Process.wait2(child)
         exit(status.exitstatus || 1)
       end
+    rescue SystemCallError, IOError
+      nil
     ensure
       ns.close if ns && !ns.closed?
     end
@@ -1176,11 +1178,8 @@ module OsCtl::Cli::Top
       model_thread.mode == :realtime
     end
 
-    def format_ctid(ctid, unconfirmed: false)
-      # Keep the marker inside the existing fourteen-cell ID column.
-      limit = unconfirmed ? 11 : 12
-      label = ctid.length > limit ? "#{ctid[0, limit]}.." : ctid
-      unconfirmed ? "?#{label}" : label
+    def format_ctid(ctid)
+      ctid.length > 12 ? "#{ctid[0, 12]}.." : ctid
     end
 
     def format_loadavgs(lavgs)

@@ -1,6 +1,16 @@
 import ../../make-test.nix (
   { pkgs }:
   let
+    # The normal t key launches this finite host-tool wrapper. It performs no
+    # namespace or mount setup: that must be done by ct top itself.
+    topInspection = pkgs.writeShellScriptBin "top" ''
+      set -eu
+      base="$CT_TOP_INSPECTION_BASE"
+      readlink /proc/self/ns/pid > "$base.inspection-ns"
+      ${pkgs.procps}/bin/top -b -n 1 -c -w 512 > "$base.inspection-output.tmp"
+      mv "$base.inspection-output.tmp" "$base.inspection-output"
+      echo 0 > "$base.inspection-status"
+    '';
     topTerminal = pkgs.writeText "ct-top-terminal.rb" ''
       require 'io/console'
       require 'json'
@@ -95,10 +105,15 @@ import ../../make-test.nix (
 
       base = ARGV.fetch(0)
       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      redraw_key = "\e[5~"
       command = 'stty cols 75 rows 12; exec osctl ct top --rate 10 --no-processes --no-zfs --no-netif'
       status = nil
       dimensions = [12, 75]
-      PTY.spawn({ 'TERM' => 'xterm' }, 'sh', '-c', command) do |reader, writer, pid|
+      environment = {
+        'TERM' => 'xterm', 'PATH' => "${topInspection}/bin:#{ENV.fetch('PATH')}",
+        'CT_TOP_INSPECTION_BASE' => base
+      }
+      PTY.spawn(environment, 'sh', '-c', command) do |reader, writer, pid|
         File.write("#{base}.pid", pid.to_s)
         previous = nil
         pending = nil
@@ -163,11 +178,11 @@ import ../../make-test.nix (
                     writer.winsize = dimensions
                     Process.kill('WINCH', pid)
                   else
-                    writer.write(key)
+                    writer.write(key == 'down' ? "\eOB" : key) unless key == 'redraw'
                   end
-                  # FIFO: p is consumed before r forces a full redraw. r also
-                  # flips sorting, so assertions match IDs, never row order.
-                  writer.write('r') unless key == 'r'
+                  # Page Up clears this fixture's first/only page without changing
+                  # sort or selection. FIFO consumes the action before the redraw.
+                  writer.write(redraw_key)
                   redraw_at = clock.call + 0.5
                 end
               end
@@ -175,7 +190,7 @@ import ../../make-test.nix (
 
               if pending && !quit_at && clock.call >= redraw_at
                 # Bounded by the caller's phase deadline; never replay p.
-                writer.write('r')
+                writer.write(redraw_key)
                 redraw_at = clock.call + 0.5
               end
             end
@@ -208,7 +223,12 @@ import ../../make-test.nix (
 
     machine = (import ../../machines/vpsadminos/tank.nix pkgs) // {
       modules = [
-        { system.extraDependencies = [ topTerminal ]; }
+        {
+          system.extraDependencies = [
+            topTerminal
+            topInspection
+          ];
+        }
       ];
       shells = [
         "client"
@@ -575,7 +595,7 @@ import ../../make-test.nix (
         end
       end
 
-      def self.wait_tui_screen(job, name:, key: 'r', &predicate)
+      def self.wait_tui_screen(job, name:, key: 'redraw', &predicate)
         tui_input(job, key)
         wait_for_block(name: "ct top terminal: #{name}", timeout: 30) do
           if shell_job_finished?(job)
@@ -594,16 +614,24 @@ import ../../make-test.nix (
           rows = frame.fetch('rows')
           footer = rows.last
           fail 'ct top footer page is not on the last line' unless footer.match?(/\[\d+-\d+\/\d+\]$/)
-          notice = /osctld:|connecting\.\.\.|disconnected;|reconnect|connected;|pool(?:s)? pending|CT unconfirmed|readiness unknown/
-          fail 'ct top status escaped the last-line footer' if rows[0...-1].any? { |row| row.match?(notice) }
+          fail 'ct top status escaped the last-line footer' if rows[0...-1].any? { |row| tui_notice?(row) }
           fail 'ct top static unconfirmed legend remains' if screen.include?('? unconfirmed')
           # All three node loads must remain visible, including at 75x12.
           loads = /load(?:avg| average)\s+\d+\.\d+,\s*\d+\.\d+,\s*\d+\.\d+/
           next screen if screen.match?(loads) && predicate.call(screen)
 
-          tui_input(job, 'r')
+          tui_input(job, 'redraw')
           false
         end
+      end
+
+      def self.tui_ct_row?(screen, label)
+        screen.lines.any? { |row| row[0, 15] == format('%-14s ', label) }
+      end
+
+      def self.tui_notice?(screen)
+        notice = /osctld:|connecting\.\.\.|disconnected;|reconnect|connected;|pool(?:s)? pending|CT unconfirmed|readiness unknown/
+        screen.match?(notice)
       end
 
       def self.kill_osctld
@@ -716,17 +744,31 @@ import ../../make-test.nix (
 
       describe 'interactive ct top' do
         ctid = "#{get_container_id}-top"
+        other_ctid = "other-#{get_container_id}"
         label = ctid.length > 12 ? "#{ctid[0..11]}.." : ctid
-        unconfirmed_label = "?#{ctid.length > 11 ? "#{ctid[0, 11]}.." : ctid}"
 
         before(:context) do
-          cleanup_ct(ctid)
-          machine.all_succeed(
-            "osctl ct new --distribution alpine #{ctid}",
-            "osctl ct unset start-menu #{ctid}",
-            "osctl ct start #{ctid}"
-          )
-          wait_ct_running(ctid)
+          [ctid, other_ctid].each do |id|
+            cleanup_ct(id)
+            machine.all_succeed(
+              "osctl ct new --distribution alpine #{id}",
+              "osctl ct unset start-menu #{id}",
+              "osctl ct start #{id}"
+            )
+            wait_ct_running(id)
+          end
+          [[ctid, 'ct-top-selected'], [other_ctid, 'ct-top-other']].each do |id, marker|
+            command = "sh -c 'while :; do sleep 60; done' #{marker} >/dev/null 2>&1 & " \
+                      'echo $! > /run/ct-top-marker.pid'
+            machine.succeeds("osctl ct exec #{id} sh -c #{Shellwords.escape(command)}")
+            verify = %q{pid=$(cat /run/ct-top-marker.pid); kill -0 "$pid"; tr '\000' ' ' < /proc/$pid/cmdline}
+            machine.succeeds("osctl ct exec #{id} sh -c #{Shellwords.escape(verify)} | grep -F #{marker}")
+          end
+          machine.succeeds("install -d #{JOB_DIR}; " \
+                           "timeout 240 sh -c 'while :; do sleep 60; done' ct-top-host >/dev/null 2>&1 & " \
+                           "echo $! > #{JOB_DIR}/ct-top-host.pid")
+          machine.succeeds("kill -0 $(cat #{JOB_DIR}/ct-top-host.pid); " \
+                           "tr '\\000' ' ' < /proc/$(cat #{JOB_DIR}/ct-top-host.pid)/cmdline | grep -F ct-top-host")
         end
 
         after(:context) do
@@ -734,25 +776,56 @@ import ../../make-test.nix (
           machine.succeeds('sv -w 60 start osctld')
           machine.execute('osctl pool import tank')
           wait_osctld_ready
-          cleanup_ct(ctid)
+          [ctid, other_ctid].each { |id| cleanup_ct(id) }
+          machine.execute("test ! -f #{JOB_DIR}/ct-top-host.pid || kill $(cat #{JOB_DIR}/ct-top-host.pid)")
         end
 
         it 'retains one terminal through graceful/abrupt restart and delayed pool reimport' do
           init_pid = machine.osctl_json("ct show #{ctid}").fetch('init_pid')
+          _, selected_namespace = machine.succeeds("readlink /proc/#{init_pid}/ns/pid")
+          other_init = machine.osctl_json("ct show #{other_ctid}").fetch('init_pid')
+          _, other_namespace = machine.succeeds("readlink /proc/#{other_init}/ns/pid")
+          _, host_namespace = machine.succeeds('readlink /proc/1/ns/pid')
+          expect(selected_namespace.strip).not_to eq(other_namespace.strip)
+          expect(selected_namespace.strip).not_to eq(host_namespace.strip)
           with_top_terminal do |job|
             wait_tui_screen(job, name: 'initial confirmed compact frame') do |screen|
-              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
+              tui_ct_row?(screen, label) && !tui_notice?(screen)
             end
+            selected = nil
+            3.times do
+              selected = wait_tui_screen(job, name: 'select container before outage', key: 'down') do |screen|
+                screen.lines.last.include?('Selected container:')
+              end
+              break if selected.lines.last.include?("tank:#{ctid}")
+            end
+            expect(selected.lines.last).to include("tank:#{ctid}")
             _, top_pid = machine.succeeds("cat #{job[:base]}.pid")
 
             machine.succeeds('sv -w 60 stop osctld')
-            wait_tui_screen(job, name: 'graceful stop retains unconfirmed row') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('reconnect')
+            wait_tui_screen(job, name: 'graceful stop retains bare row') do |screen|
+              tui_ct_row?(screen, label) && screen.include?('reconnect')
             end
             # Hold displayed data while connection status continues refreshing.
             wait_tui_screen(job, name: 'paused offline frame', key: 'p') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('reconnect')
+              tui_ct_row?(screen, label) && screen.include?('reconnect')
             end
+            # Inspect the paused retained run while the daemon is truly down.
+            # The real top sees only the selected CT, not the host or other CT.
+            machine.succeeds("test ! -S #{OSCTLD_SOCKET}")
+            %w[ct-top-selected ct-top-other ct-top-host].each do |marker|
+              machine.succeeds("ps -eo args= | grep -Fx 'sh -c while :; do sleep 60; done #{marker}'")
+            end
+            wait_tui_screen(job, name: 'return from real local top during outage', key: 't') do |screen|
+              tui_ct_row?(screen, label) && screen.include?('reconnect')
+            end
+            machine.succeeds("test $(cat #{job[:base]}.inspection-status) = 0")
+            _, inspection_namespace = machine.succeeds("cat #{job[:base]}.inspection-ns")
+            expect(inspection_namespace.strip).to eq(selected_namespace.strip)
+            _, inspection = machine.succeeds("cat #{job[:base]}.inspection-output")
+            expect(inspection).to include('ct-top-selected')
+            expect(inspection).not_to include('ct-top-host', 'ct-top-other')
+            machine.succeeds("test ! -S #{OSCTLD_SOCKET}; test $(cat #{job[:base]}.pid) = #{top_pid.strip}; kill -0 #{top_pid.strip}")
             machine.succeeds('zfs set org.vpsadminos.osctl:active=no tank')
             machine.succeeds('sv -w 60 start osctld')
             wait_for_block(name: 'daemon ready without imported pools', timeout: 60) do
@@ -774,41 +847,41 @@ import ../../make-test.nix (
             end
             expect(machine.osctl_json('pool ls')).to eq([])
             wait_tui_screen(job, name: 'paused status advances to pool pending') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('1 pool pending')
+              tui_ct_row?(screen, label) && screen.include?('1 pool pending')
             end
             machine.succeeds("kill -0 #{init_pid}")
             # Longer than --rate: an initialized daemon without the owning pool
             # must not erase the locally proven retained run.
             sleep(11)
             wait_tui_screen(job, name: 'unpaused retention after more than one sample interval', key: 'p') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('1 pool pending')
+              tui_ct_row?(screen, label) && screen.include?('1 pool pending')
             end
 
             machine.succeeds('zfs set org.vpsadminos.osctl:active=yes tank')
             machine.succeeds('osctl pool import tank')
             wait_osctld_ready
             wait_tui_screen(job, name: 'delayed import confirms the retained row') do |screen|
-              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
+              tui_ct_row?(screen, label) && !tui_notice?(screen)
             end
             wait_tui_screen(job, name: '140x24 confirmed frame and footer', key: 'wide') do |screen|
               screen.include?('load average') && screen.include?('Selected container:') &&
-                screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
+                tui_ct_row?(screen, label) && !tui_notice?(screen)
             end
             wait_tui_screen(job, name: '75x12 confirmed return before abrupt restart', key: 'compact') do |screen|
               screen.include?('loadavg') && screen.lines.last.include?('Selected container:') &&
-                screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
+                tui_ct_row?(screen, label) && !tui_notice?(screen)
             end
 
             # Keep runit down after SIGKILL so the retry is observable.
             machine.succeeds('sv once osctld')
             kill_osctld
-            wait_tui_screen(job, name: 'held-down abrupt restart retains unconfirmed row') do |screen|
-              screen.include?(unconfirmed_label) && screen.include?('reconnect')
+            wait_tui_screen(job, name: 'held-down abrupt restart retains bare row') do |screen|
+              tui_ct_row?(screen, label) && screen.include?('reconnect')
             end
             machine.succeeds('sv -w 60 start osctld')
             wait_osctld_ready
             wait_tui_screen(job, name: 'abrupt restart recovers confirmed row') do |screen|
-              screen.lines.any? { |row| row.start_with?(label) } && !screen.include?('osctld:') && !screen.include?(unconfirmed_label)
+              tui_ct_row?(screen, label) && !tui_notice?(screen)
             end
             expect(machine.osctl_json("ct show #{ctid}").fetch('init_pid')).to eq(init_pid)
             machine.succeeds("test $(cat #{job[:base]}.pid) = #{top_pid.strip}; kill -0 #{top_pid.strip}")

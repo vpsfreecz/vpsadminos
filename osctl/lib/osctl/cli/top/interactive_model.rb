@@ -6,6 +6,10 @@ module OsCtl::Cli
   # roster and its first frame are handed off together after recovery validates
   # its channels. JSON continues to use PartialModel without this cache.
   class Top::InteractiveModel < Top::PartialModel
+    # Kept with the displayed frame, including a paused one. Unlike presentation
+    # hashes/arrays, this immutable value survives snapshot copying unchanged.
+    InspectionRun = Data.define(:pool, :id, :group_path, :init_pid, :proof)
+
     Context = Struct.new(:generation, :local_revision, :inventory, :catalog, :proofs, :sources, :managed,
                          :pending, :pools, :local_pools, :subsystems, :live, :candidate, :known,
                          :host, :collector, :collector_sources, keyword_init: true)
@@ -21,6 +25,7 @@ module OsCtl::Cli
       @managed = []
       @pending = []
       @status = { state: 'starting', retry_at: nil }
+      @inspection_revisions = Hash.new(0)
       super(json: false, **)
     end
 
@@ -72,15 +77,44 @@ module OsCtl::Cli
     end
 
     def current_run?(row, pid_namespace: nil)
-      return false unless sync { @monitor_coverage == :active && @managed.include?(ident(row)) }
+      displayed = row[:inspection_run]
+      return false unless displayed.is_a?(InspectionRun)
 
+      revision = sync do
+        inspection_revision(row) if inspection_current?(row, displayed)
+      end
+      return false unless revision
+
+      proof, = read_run(row, pid_namespace:, installed: true)
+      return false unless proof && proof_key(proof) == displayed.proof
+
+      # The namespace is already pinned by the caller. Local I/O above must not
+      # hold the publication lock; lifecycle and replacement are fenced here.
+      sync { revision == inspection_revision(row) && inspection_current?(row, displayed) }
+    end
+
+    def changed!(type = :lifecycle, key = nil)
+      @inspection_revisions[key] += 1 if type == :lifecycle
       super
     end
 
     protected
 
-    def actionable_run?(row)
-      @managed.include?(ident(row))
+    def inspection_revision(row)
+      [@inspection_revisions[nil], @inspection_revisions[ident(row)]]
+    end
+
+    def inspection_current?(row, displayed)
+      key = ident(row)
+      live = index[key]
+      fields = [displayed.pool, displayed.id, displayed.group_path, displayed.init_pid]
+      row[:run_verified] && row.values_at(:pool, :id, :group_path, :init_pid) == fields &&
+        row[:init_start_time_ticks] == displayed.proof[0] && live&.running? &&
+        fields == [live.pool, live.id, live.group_path, live.init_pid] &&
+        @trusted_proofs[key] == displayed.proof && !dirty?(@changes, :lifecycle, key) &&
+        @snapshots.fetch(:realtime, {}).fetch(:containers, []).any? do |latest|
+          latest[:run_verified] && latest[:inspection_run] == displayed
+        end
     end
 
     def new_host(collector = iostat)
@@ -257,10 +291,10 @@ module OsCtl::Cli
       @sampling_context.catalog.transform_values(&:snapshot)
     end
 
-    def read_run(attrs, pid_namespace: nil)
+    def read_run(attrs, pid_namespace: nil, installed: false)
       # UI action checks can run during acquisition. Only the sampling owner
       # may validate a new candidate; actions must use the installed proof.
-      context = @sampling_thread == Thread.current ? @sampling_context : nil
+      context = @sampling_context if !installed && @sampling_thread == Thread.current
       return [nil, 'invalid_run'] unless run_fields?(attrs)
 
       proof = Top::RunIdentity.new(pid: attrs[:init_pid], id: attrs[:id], group_path: attrs[:group_path],
@@ -323,6 +357,19 @@ module OsCtl::Cli
 
     def project_partial(sweep, ...)
       super.merge(zfs: sweep.machine.local_zfs_diff(@previous&.machine))
+    end
+
+    def project_row(attrs, history, ...)
+      data = super
+      if data[:run_verified] && (row = history.rows[ident(attrs)])
+        proof = row.start_run
+        data[:inspection_run] = InspectionRun.new(
+          pool: attrs[:pool].dup.freeze, id: attrs[:id].dup.freeze,
+          group_path: row.ct.group_path.dup.freeze, init_pid: row.ct.init_pid,
+          proof: [proof.ticks, proof.pid_namespace_identity.dup.freeze, proof.load_namespace.dup.freeze].freeze
+        )
+      end
+      data
     end
 
     def restrict_frame(frame, history, live:, complete: false, managed: [], inventory: nil)

@@ -106,9 +106,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       allow(namespace_sys).to receive(:fork_in_pid_namespace_supported?).and_return(false)
       expect(File).not_to receive(:open)
       expect(Process).not_to receive(:fork)
-      expect { screen.send(:open_container_program, ct) { ['top'] } }.to raise_error(
-        RuntimeError, /PID namespace entry support/
-      )
+      expect(screen.send(:open_container_program, ct) { ['top'] }).to be_nil
     end
 
     it 'enters the pinned PID before payload mounts and preserves helper status' do
@@ -154,10 +152,43 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       expect(screen.send(:open_container_program, ct) { ['top'] }).to be_nil
     end
 
-    it 'does not swallow a namespace-entry error as an identity race' do
+    [Errno::EACCES, IOError].each do |error|
+      it "refuses an unreadable namespace (#{error}) without launching another tool" do
+        allow(File).to receive(:open).with('/proc/123/ns/pid', 'r').and_raise(error)
+        expect(Process).not_to receive(:fork)
+        expect(screen.send(:open_container_program, ct) { ['top'] }).to be_nil
+      end
+    end
+
+    it 'closes the pinned handle on parent fork failure' do
+      allow(Process).to receive(:fork).and_raise(Errno::EAGAIN)
+      expect(Process).not_to receive(:exec)
+      expect(screen.send(:open_container_program, ct) { ['htop'] }).to be_nil
+      expect(ns).to be_closed
+    end
+
+    %i[unshare_ns mount_proc exec].each do |operation|
+      it "fails closed when #{operation} cannot set up the selected process view" do
+        allow(Process).to receive(:fork).and_yield
+        allow(namespace_sys).to receive(:fork_in_pid_namespace).with(ns).and_yield
+        allow(namespace_sys).to receive(:unshare_ns)
+        allow(namespace_sys).to receive(:mount_proc)
+        allow(Curses).to receive(:close_screen)
+        receiver = operation == :exec ? Process : namespace_sys
+        allow(receiver).to receive(operation).and_raise(Errno::EPERM)
+        expect(Process).not_to receive(:exec) unless operation == :exec
+        expect(screen).to receive(:exit).with(1).and_raise(SystemExit.new(1))
+        expect { screen.send(:open_container_program, ct) { ['htop'] } }.to raise_error(SystemExit)
+        expect(ns).to be_closed
+      end
+    end
+
+    it 'exits the helper on namespace-entry failure without launching a host tool' do
       allow(Process).to receive(:fork).and_yield
       allow(namespace_sys).to receive(:fork_in_pid_namespace).with(ns).and_raise(Errno::ESRCH)
-      expect { screen.send(:open_container_program, ct) { ['top'] } }.to raise_error(Errno::ESRCH)
+      expect(Process).not_to receive(:exec)
+      expect(screen).to receive(:exit).with(1).and_raise(SystemExit.new(1))
+      expect { screen.send(:open_container_program, ct) { ['top'] } }.to raise_error(SystemExit)
       expect(ns).to be_closed
     end
 
@@ -165,7 +196,9 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       allow(Process).to receive(:fork).and_yield
       allow(namespace_sys).to receive(:fork_in_pid_namespace).with(ns).and_raise(Errno::EPERM)
       expect(namespace_sys).not_to receive(:unshare_ns)
-      expect { screen.send(:open_container_program, ct) { ['top'] } }.to raise_error(Errno::EPERM)
+      expect(Process).not_to receive(:exec)
+      expect(screen).to receive(:exit).with(1).and_raise(SystemExit.new(1))
+      expect { screen.send(:open_container_program, ct) { ['top'] } }.to raise_error(SystemExit)
       expect(ns).to be_closed
     end
 
@@ -360,7 +393,7 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     end
   end
 
-  it 'marks only unconfirmed IDs beside a pending-pool notice and clears them on rediscovery without moving rows' do
+  it 'keeps exact bare IDs and widths through loss, refresh, pending pools and rediscovery without moving rows' do
     setup_screen(netif: false, zfs: false)
     status = { state: 'live', retry_at: nil, pending: 1, unconfirmed: 2 }
     allow(screen.send(:model_thread)).to receive(:connection_status) { status }
@@ -380,17 +413,19 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
     screen.instance_variable_set(:@view_page, 0)
     screen.instance_variable_set(:@sort_index, 0)
 
-    [75, 140, 75].each do |width|
+    [[75, 'retry'], [140, 'syncing'], [75, 'live']].each do |width, state|
+      status[:state] = state
       allow(Curses).to receive(:cols).and_return(width)
       screen.instance_variable_set(:@header, nil)
       screen.instance_variable_set(:@modules, nil)
       retained[:unconfirmed] = true
       writes.clear
       screen.send(:render, Time.at(1), nil, { containers: rows, loadavg: [1, 2, 3] })
-      expect(writes.any? { |_, text| text.include?('1 pool pending') }).to be(true)
+      expect(writes.any? { |_, text| text.include?('pool pending') }).to eq(state == 'live')
       expect(writes.any? { |_, text| text.include?('? unconfirmed') }).to be(false)
-      expect(writes.map(&:last)).to include('confirmed      ', '?abcdefghijk.. ', '?pending       ')
-      row_at, = writes.find { |_, text| text == '?abcdefghijk.. ' }
+      expect(writes.map(&:last)).to include('confirmed      ', 'abcdefghijkl.. ', 'pending        ')
+      expect(writes.map(&:last)).not_to include('?abcdefghijk.. ', '?pending       ')
+      row_at, = writes.find { |_, text| text == 'abcdefghijkl.. ' }
       rendered = writes.select { |at, _| at == row_at }.map(&:last).join
       expect(rendered.length).to eq(width)
       window = %i[@view_offset @view_page_max @view_page].map { |var| screen.instance_variable_get(var) }
@@ -398,15 +433,18 @@ RSpec.describe OsCtl::Cli::Top::Tui::Main do
       expect(screen.instance_variable_get(:@current_row)).to eq(1)
 
       retained[:unconfirmed] = false
+      status.update(state: 'live', pending: 0, unconfirmed: 0)
       writes.clear
       screen.send(:render, Time.at(1), nil, { containers: rows, loadavg: [1, 2, 3] })
-      expect(writes.map(&:last)).to include('abcdefghijkl.. ', '?pending       ')
+      expect(writes.map(&:last)).to include('abcdefghijkl.. ', 'pending        ')
+      expect(writes.map(&:last).join).not_to include('osctld:')
       expect(writes.map(&:last)).not_to include('?abcdefghijk.. ')
       expect(%i[@view_offset @view_page_max @view_page].map { |var| screen.instance_variable_get(var) }).to eq(window)
       expect(screen.instance_variable_get(:@selection_key)).to eq(selection)
       expect(screen.instance_variable_get(:@current_row)).to eq(1)
       expect(screen.instance_variable_get(:@highlighted_cts)).to eq([selection])
       expect(retained[:id]).to eq('abcdefghijklmnop')
+      status.update(pending: 1, unconfirmed: 2)
     end
   end
 

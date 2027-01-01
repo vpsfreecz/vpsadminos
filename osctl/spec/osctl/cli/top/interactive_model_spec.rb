@@ -30,8 +30,13 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
     allow(OsCtl::Cli::Top::RunIdentity).to receive(:new) do |**args|
       raise 'missing namespace capture' unless args[:capture_namespaces]
       raise Errno::ENOENT if state[:ended]
+      raise OsCtl::Cli::Top::RunIdentity::Invalid if state[:invalid]
 
-      double(ticks: state[:ticks], pid_namespace_identity: state[:namespace], load_namespace: '201')
+      if (namespace = args[:pid_namespace]) && state[:namespace] != [namespace.stat.dev, namespace.stat.ino]
+        raise OsCtl::Cli::Top::RunIdentity::Invalid
+      end
+
+      double(ticks: state[:ticks], pid_namespace_identity: state[:namespace], load_namespace: state.fetch(:cgroup_namespace, '201'))
     end
     stub_backticks(model, 'nproc' => "4\n")
     allow(model).to receive(:monotonic_ns) { state[:time] }
@@ -81,7 +86,7 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
     expect(model.data).to include(inventory_complete: false, state_counts: { 'running' => 1 }, state_counts_approximate: true)
     expect(row('[host]')).to include(memory: (2000 * 1024) - 102, approximate: true)
     expect(model.data[:node_totals][:memory]).to eq(2000 * 1024)
-    expect(model.current_run?(row)).to be(false)
+    expect(model.current_run?(row)).to be(true)
   end
 
   it 'does not bless a reused PID or a changed namespace from the cached catalog' do
@@ -123,12 +128,12 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
     expect(model.connection_status[:pending]).to eq(1) # newpool now unresolved
   end
 
-  it 'retains a proven run absent from an active pool as non-actionable and prunes an ended absence' do
+  it 'allows local inspection of a proven run absent from an active pool and prunes an ended absence' do
     join_snapshot
     empty = snapshot.merge(inventory: [])
     join_snapshot(empty)
     expect(row[:unconfirmed]).to be(true)
-    expect(model.current_run?(row)).to be(false)
+    expect(model.current_run?(row)).to be(true)
     state[:ended] = true
     advance
     model.measure
@@ -150,7 +155,119 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
     expect(model.current_run?(displayed)).to be(false)
   end
 
-  it 'rejects an action retained as unconfirmed during valid pinned proof acquisition' do
+  it 'keeps the displayed proof immutable across copied and paused frames' do
+    join_snapshot
+    displayed = row
+    proof = displayed.fetch(:inspection_run)
+    expect(row.fetch(:inspection_run)).to equal(proof)
+    expect(proof).to be_frozen
+    expect(proof.pool).to be_frozen
+    expect(proof.group_path).to be_frozen
+    expect(proof.proof).to be_frozen
+    expect(proof.proof[1]).to be_frozen
+    expect(proof.proof[2]).to be_frozen
+    expect { proof.proof[1][1] = 999 }.to raise_error(FrozenError)
+    expect(model.current_run?(displayed.except(:inspection_run))).to be(false)
+    expect(model.current_run?(displayed.merge(group_path: 'other'))).to be(false)
+    expect(model.current_run?(displayed.merge(run_verified: false))).to be(false)
+    model.connection_lost
+    advance
+    model.measure
+    expect(model.current_run?(displayed)).to be(true)
+  end
+
+  %i[ticks namespace cgroup_namespace].each do |field|
+    it "refuses a stale paused proof after replacement of #{field}, even if the latest run is verified" do
+      join_snapshot
+      displayed = row
+      model.connection_lost
+      state[field] = { ticks: 124, namespace: [1, 999], cgroup_namespace: '999' }.fetch(field)
+      join_snapshot
+      expect(row[:run_verified]).to be(true)
+      expect(model.current_run?(row)).to be(true)
+      expect(model.current_run?(displayed)).to be(false)
+    end
+  end
+
+  it 'refuses a changed init PID or group, unknown/latest missing run, ended init and mismatched pinned namespace' do
+    join_snapshot
+    displayed = row
+    namespace = double(stat: double(dev: 1, ino: 999))
+    expect(model.current_run?(displayed, pid_namespace: namespace)).to be(false)
+    [ct.merge(init_pid: 202), ct.merge(group_path: 'new-group'), ct.merge(state: 'stopped')].each do |attrs|
+      join_snapshot(snapshot.merge(inventory: [attrs]))
+      expect(model.current_run?(displayed)).to be(false)
+    end
+    join_snapshot
+    state[:ended] = true
+    expect(model.current_run?(displayed)).to be(false)
+    advance
+    model.measure
+    expect(model.current_run?(displayed)).to be(false)
+  end
+
+  it 'refuses a paused row when the latest proof is unreadable, even if a fresh action read would succeed' do
+    join_snapshot
+    displayed = row
+    state[:invalid] = true
+    advance
+    model.measure
+    expect(row[:run_verified]).not_to be(true)
+    state[:invalid] = false
+    expect(model.current_run?(displayed)).to be(false)
+  end
+
+  %i[lifecycle replacement invalidation].each do |race|
+    it "rejects #{race} during pinned local proof acquisition without holding the model lock" do
+      join_snapshot
+      displayed = row
+      allow(model).to receive(:read_run).and_wrap_original do |original, attrs, **options|
+        value = original.call(attrs, **options)
+        if options[:installed]
+          expect(model.instance_variable_get(:@mutex)).not_to be_owned
+          case race
+          when :lifecycle
+            model.sync { model.changed!(:lifecycle, 'tank:101') }
+            advance
+            model.measure # Clears dirty flags; the lifecycle revision must still fence the action.
+          when :replacement
+            state[:namespace] = [1, 999]
+            join_snapshot
+          when :invalidation
+            model.sync { model.changed!(:lifecycle) }
+          end
+        end
+        value
+      end
+      expect(model.current_run?(displayed)).to be(false)
+    end
+  end
+
+  %w[top htop].product(%i[live offline pending]).each do |tool, status|
+    it "opens host #{tool} in the same pinned container run while #{status}" do
+      join_snapshot
+      displayed = row
+      model.connection_lost if status == :offline
+      join_snapshot(snapshot.merge(pools: [], inventory: [])) if status == :pending
+      namespace = File.open(File::NULL)
+      allow(namespace).to receive(:stat).and_return(double(dev: 1, ino: 201))
+      allow(File).to receive(:open).with('/proc/201/ns/pid', 'r').and_return(namespace)
+      sys = instance_double(OsCtl::Lib::Sys, fork_in_pid_namespace_supported?: true, unshare_ns: nil, mount_proc: nil)
+      allow(OsCtl::Lib::Sys).to receive(:new).and_return(sys)
+      allow(Process).to receive(:fork).and_yield.and_return(101)
+      allow(sys).to receive(:fork_in_pid_namespace).with(namespace).and_yield.and_return(202)
+      allow(Process).to receive(:wait2).with(202).and_return([202, double(exitstatus: 0)])
+      allow(Curses).to receive(:close_screen)
+      screen = OsCtl::Cli::Top::Tui::Main.allocate
+      screen.instance_variable_set(:@model_thread, model)
+      allow(screen).to receive(:exit).with(0)
+      expect(Process).to receive(:exec).with(tool)
+      expect(screen.send(:open_container_program, displayed) { [tool] }).to eq(101)
+      expect(namespace).to be_closed
+    end
+  end
+
+  it 'allows an unchanged run retained as unconfirmed during pinned proof acquisition' do
     join_snapshot
     displayed = row
     namespace = double('pinned PID namespace', stat: double(dev: state[:namespace][0], ino: state[:namespace][1]))
@@ -168,7 +285,7 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
       proof
     end
 
-    expect(model.current_run?(displayed, pid_namespace: namespace)).to be(false)
+    expect(model.current_run?(displayed, pid_namespace: namespace)).to be(true)
     expect(handoff).to be(true)
   end
 
@@ -193,7 +310,7 @@ RSpec.describe OsCtl::Cli::Top::InteractiveModel do
     expect(model.connection_status[:state]).to eq('retry')
     expect(model.containers.map(&:id)).to eq(['101'])
     expect(model.data[:sequence]).to eq(sequence)
-    expect(model.current_run?(row)).to be(false)
+    expect(model.current_run?(row)).to be(true)
   end
 
   it 'does not publish a candidate rejected by channel/snapshot validation' do
