@@ -375,8 +375,25 @@ import ../../make-test.nix (
         end
 
         it 'preserves nftables runtime state through reload and stop/start' do
+          # A running service does not yet prove that nftables published its state.
+          wait_for_nftables_state = lambda do
+            machine.wait_until_succeeds(<<~SH)
+              nft list table inet compatibility || exit 1
+              test -s /run/nftables/deletions.nft || {
+                echo 'nftables deletion file missing or empty' >&2
+                exit 1
+              }
+              mode=$(stat -c %a /run/nftables) || exit 1
+              test "$mode" = 755 || {
+                echo "nftables directory mode $mode, expected 755" >&2
+                exit 1
+              }
+            SH
+          end
+
           machine.succeeds('${nftablesSystem}/bin/switch-to-configuration test')
           machine.wait_for_service('nftables')
+          wait_for_nftables_state.call
           machine.succeeds('nft list table inet compatibility')
           machine.succeeds('test -s /run/nftables/deletions.nft')
           machine.succeeds('test "$(stat -c %a /run/nftables)" = 755')
@@ -387,6 +404,7 @@ import ../../make-test.nix (
           machine.fails('nft list table inet compatibility')
           machine.succeeds('sv start nftables')
           machine.wait_for_service('nftables')
+          wait_for_nftables_state.call
           machine.succeeds('nft list table inet compatibility')
           machine.succeeds('test -s /run/nftables/deletions.nft')
         end
