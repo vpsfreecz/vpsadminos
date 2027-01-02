@@ -33,11 +33,9 @@ class OrdinaryLivepatch113
       evidence = JSON.parse(machine.succeeds(
         'cat /run/booted-system/etc/vpsadminos/security-evidence.json'
       )[1])
-      unless evidence.fetch('kernelVersion') == '6.12.113' &&
-             evidence.fetch('revision') == @expected.fetch('sourceRevision') &&
-             evidence.fetch('revisionDirty') == false
-        raise 'wrong admitted source or native kernel'
-      end
+      raise 'wrong admitted kernel version' unless evidence.fetch('kernelVersion') == '6.12.113'
+      raise 'wrong admitted source revision' unless evidence.fetch('revision') == @expected.fetch('sourceRevision')
+      raise 'admitted source is not clean' unless evidence.fetch('revisionDirty') == false
     else
       raise 'wrong native uname' unless machine.succeeds('uname -r')[1].strip == '6.12.113'
 

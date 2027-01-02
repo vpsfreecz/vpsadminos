@@ -252,6 +252,35 @@ done
   fail 'affected regression target compatibility transformation changed'
 [[ $(grep -Fc './test-runner.sh ls' "$affected_job") -eq 1 ]] ||
   fail 'affected regression selection preflight changed'
+
+# Each exact binding belongs to its own step env, never a job/global env.
+ordinary_build_roots_valid() {
+  [[ $(grep -Fc 'TEST_RUNNER_CI_BUILD_ROOT' "$1") -eq 2 ]] || return 1
+  awk '
+    function finish() {
+      if (wanted) {
+        seen++
+        if (envs != 1 || bindings != 1) bad = 1
+      }
+    }
+    /^      - / {
+      finish()
+      wanted = ($0 == "      - name: Verify capture and count-close ordinary CI" ||
+                $0 == "      - name: Run ordinary CI with the captured stack active")
+      envs = 0; bindings = 0; in_env = 0
+      next
+    }
+    /^        env:$/ { in_env = 1; if (wanted) envs++; next }
+    /^        [^ ]/ { in_env = 0 }
+    /TEST_RUNNER_CI_BUILD_ROOT/ {
+      if (!wanted || !in_env || $0 != "          TEST_RUNNER_CI_BUILD_ROOT: ${{ steps.workspace.outputs.directory }}") bad = 1
+      bindings++
+    }
+    END { finish(); if (seen != 2 || bad) exit 1 }
+  ' "$2"
+}
+ordinary_build_roots_valid "$workflow" "$affected_job" ||
+  fail 'ordinary list/run step build-root bindings changed'
 [[ $(grep -Fc -- '--test-config tests/test-configs/livepatch-regression.nix' "$affected_job") -eq 2 ]] ||
   fail 'affected regression test configuration is not shared by list and test'
 [[ $(grep -Fc -- '-t ci' "$affected_job") -eq 2 ]] ||
@@ -1002,20 +1031,61 @@ chmod 0755 "$wrapper/test-runner.sh"
 printf '%s\n' "#!$bash_path" >"$wrapper_bin/git"
 cat >>"$wrapper_bin/git" <<'EOF'
 set -euo pipefail
-[[ $# -eq 5 ]]
 [[ $1 == -C && $2 == "$FAKE_EXPECTED_ROOT" ]]
-[[ $3 == rev-parse && $4 == --verify && $5 == HEAD ]]
-printf '%s\n' "$FAKE_GIT_REVISION"
+shift 2
+if [[ "$*" == 'rev-parse --verify HEAD' ]]; then
+  [[ ${FAKE_GIT_ERROR-} != revision ]] || exit 37
+  printf '%s\n' "$FAKE_GIT_REVISION"
+  exit
+fi
+[[ ${FAKE_EXPECTED_BUILD_ROOT+x} == x && ${TEST_RUNNER_CI_BUILD_ROOT+x} != x ]]
+case "$*" in
+  'rev-parse --show-toplevel')
+    [[ ${FAKE_GIT_ERROR-} != top ]] || exit 37
+    printf '%s\n' "${FAKE_GIT_TOP-$FAKE_EXPECTED_ROOT}"
+    ;;
+  'rev-parse --verify HEAD^{commit}')
+    [[ ${FAKE_GIT_ERROR-} != head ]] || exit 37
+    printf '%s\n' "${FAKE_GIT_HEAD-$FAKE_GIT_REVISION}"
+    ;;
+  '-c core.filemode=true diff --no-ext-diff --no-textconv --quiet --')
+    [[ ${GIT_OPTIONAL_LOCKS-} == 0 ]]
+    [[ ${FAKE_GIT_ERROR-} != tracked ]] || exit 37
+    [[ ${FAKE_GIT_DIRTY-} != tracked && ${FAKE_GIT_DIRTY-} != mode ]] || exit 1
+    ;;
+  '-c core.filemode=true diff --cached --no-ext-diff --no-textconv --quiet --')
+    [[ ${GIT_OPTIONAL_LOCKS-} == 0 ]]
+    [[ ${FAKE_GIT_ERROR-} != staged ]] || exit 37
+    [[ ${FAKE_GIT_DIRTY-} != staged ]] || exit 1
+    ;;
+  'ls-files --others --directory -z -- . :!.git')
+    [[ ${GIT_OPTIONAL_LOCKS-} == 0 ]]
+    [[ ${FAKE_GIT_ERROR-} != extras ]] || exit 37
+    case ${FAKE_GIT_DIRTY-} in
+      ignored|untracked|empty-directory|earlier-link) printf '%s\0' "$FAKE_GIT_DIRTY" ;;
+      newline) printf '\n\0' ;;
+    esac
+    ;;
+  *) exit 99 ;;
+esac
 EOF
 chmod 0755 "$wrapper_bin/git"
 
 printf '%s\n' "#!$bash_path" >"$wrapper_bin/nix"
 cat >>"$wrapper_bin/nix" <<'EOF'
 set -euo pipefail
+[[ ${TEST_RUNNER_CI_BUILD_ROOT+x} != x ]]
 [[ $# -eq 4 ]]
 [[ $1 == build && $2 == --out-link ]]
-[[ $3 == "$FAKE_EXPECTED_ROOT/result/test-runner" ]]
 [[ $4 == "$FAKE_EXPECTED_ROOT#test-runner" ]]
+printf '%s\n' "$3" >>"$FAKE_RECORD_DIR/builds"
+if [[ ${FAKE_EXPECTED_BUILD_ROOT+x} == x ]]; then
+  [[ $3 == "$FAKE_EXPECTED_BUILD_ROOT"/test-runner-ci.????????/test-runner ]]
+  [[ ! -e "$FAKE_EXPECTED_ROOT/result" ]]
+else
+  [[ $3 == "$FAKE_EXPECTED_ROOT/result/test-runner" ]]
+fi
+[[ ${FAKE_BUILD_STATUS-0} == 0 ]] || exit "$FAKE_BUILD_STATUS"
 mkdir -p "$3/bin"
 runner=$3/bin/test-runner
 printf '#!%s\n' "$FAKE_BASH_PATH" >"$runner"
@@ -1024,6 +1094,9 @@ set -euo pipefail
 printf '%s\n' "${TEST_RUNNER_REPO_ROOT-}" >"$FAKE_RECORD_DIR/root"
 printf '%s\n' "${TEST_RUNNER_REPO_REV-}" >"$FAKE_RECORD_DIR/revision"
 printf '%s\n' "$@" >"$FAKE_RECORD_DIR/argv"
+printf '%s\n' "$0" >"$FAKE_RECORD_DIR/executable"
+printf '%s\n' "${TEST_RUNNER_CI_BUILD_ROOT+x}" >"$FAKE_RECORD_DIR/ci-key"
+printf '%s' "${FAKE_CHILD_OUTPUT-}"
 exit "$FAKE_CHILD_STATUS"
 RUNNER
 chmod 0755 "$runner"
@@ -1078,5 +1151,75 @@ env PATH="$wrapper_path" \
   FAKE_CHILD_STATUS=23 \
   "$bash_path" "$wrapper/test-runner.sh" test --failure || runner_status=$?
 [[ $runner_status -eq 23 ]] || fail "test-runner child status changed: $runner_status"
+
+# Opt-in cases use the same clean mock checkout for list and test. Each build
+# must remain independently rooted through exec, outside the source snapshot.
+ci_wrapper=$work/ci-test-runner-wrapper
+ci_build_root=$work/ci-build-root
+mkdir -p "$ci_wrapper" "$ci_build_root"
+cp -- "$test_runner" "$ci_wrapper/test-runner.sh"
+ci_wrapper_run() {
+  env PATH="$wrapper_path" \
+    FAKE_EXPECTED_ROOT="$ci_wrapper" \
+    FAKE_GIT_REVISION="$revision" \
+    FAKE_BASH_PATH="$bash_path" \
+    FAKE_RECORD_DIR="$record" \
+    FAKE_CHILD_STATUS=0 \
+    TEST_RUNNER_CI_BUILD_ROOT="$ci_build_root" \
+    FAKE_EXPECTED_BUILD_ROOT="$ci_build_root" \
+    "$@"
+}
+first_build=
+for command in ls test; do
+  printf '%s\n' "$command" --test-config 'two words' '' >"$expected_argv"
+  printf 'runner stdout\nsecond line\n' >"$record/expected-stdout"
+  ci_wrapper_run FAKE_CHILD_OUTPUT=$'runner stdout\nsecond line\n' \
+    "$bash_path" "$ci_wrapper/test-runner.sh" "$command" --test-config 'two words' '' \
+    >"$record/stdout"
+  [[ ! -s "$record/ci-key" || $(cat "$record/ci-key") == "" ]] || fail 'CI opt-in leaked into child'
+  cmp -- "$expected_argv" "$record/argv"
+  cmp -- "$record/expected-stdout" "$record/stdout"
+  [[ $(cat "$record/root") == "$ci_wrapper" && $(cat "$record/revision") == "$revision" ]] ||
+    fail 'CI wrapper changed source identity forwarding'
+  executable=$(cat "$record/executable")
+  [[ -x "$executable" && ! -e "$ci_wrapper/result" ]] || fail 'CI wrapper root was not retained externally'
+  [[ $executable != "$first_build" ]] || fail 'CI wrapper reused a build directory'
+  first_build=$executable
+  [[ -z $(find "$ci_build_root" -name checkout-extras -print) ]] || fail 'CI wrapper retained raw names'
+done
+runner_status=0
+ci_wrapper_run FAKE_CHILD_STATUS=23 "$bash_path" "$ci_wrapper/test-runner.sh" test --failure || runner_status=$?
+[[ $runner_status -eq 23 ]] || fail 'CI wrapper changed child status'
+
+ci_wrapper_refusal() {
+  local name=$1
+  local status=0
+  shift
+  rm -f -- "$record/executable"
+  ci_wrapper_run "$@" "$bash_path" "$ci_wrapper/test-runner.sh" ls \
+    >"$record/refusal-stdout" 2>"$record/refusal-stderr" || status=$?
+  [[ $status -ne 0 && ! -e "$record/executable" && ! -e "$ci_wrapper/result" ]] ||
+    fail "CI wrapper did not refuse $name before exec"
+  [[ ! -s "$record/refusal-stdout" ]] || fail "CI wrapper printed source data for $name"
+  [[ $name != build-failure || $status -eq 41 ]] || fail 'CI wrapper changed build failure status'
+  [[ -z $(find "$ci_build_root" -name checkout-extras -print) ]] || fail "CI wrapper retained raw names for $name"
+}
+for dirty in tracked staged mode ignored untracked empty-directory earlier-link newline; do
+  ci_wrapper_refusal "$dirty" FAKE_GIT_DIRTY="$dirty"
+done
+for error in revision top head tracked staged extras; do
+  ci_wrapper_refusal "git-$error-empty-output" FAKE_GIT_ERROR="$error"
+done
+ci_wrapper_refusal wrong-top FAKE_GIT_TOP=/wrong-checkout
+ci_wrapper_refusal changed-head FAKE_GIT_HEAD=ffffffffffffffffffffffffffffffffffffffff
+ci_wrapper_refusal build-failure FAKE_BUILD_STATUS=41
+ln -s -- "$ci_build_root" "$work/ci-root-link"
+for invalid in '' relative / "$ci_wrapper" "$ci_wrapper/child" "$work" \
+  "$ci_build_root/../ci-build-root" "$work/ci-root-link" "$ci_build_root/missing"; do
+  ci_wrapper_refusal invalid-root TEST_RUNNER_CI_BUILD_ROOT="$invalid"
+done
+printf '%s\n' preserve >"$ci_wrapper/keep"
+ci_wrapper_refusal no-cleanup FAKE_GIT_DIRTY=untracked
+[[ $(cat "$ci_wrapper/keep") == preserve ]] || fail 'CI wrapper removed preexisting data'
 
 printf 'ci-tool-closure: accepted\n'

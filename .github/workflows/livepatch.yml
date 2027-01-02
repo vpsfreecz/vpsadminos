@@ -624,6 +624,7 @@ jobs:
 
       - name: Verify capture and count-close ordinary CI
         env:
+          TEST_RUNNER_CI_BUILD_ROOT: ${{ steps.workspace.outputs.directory }}
           LIVEPATCH_CI_WORKSPACE: ${{ steps.workspace.outputs.directory }}
           VPSADMINOS_CONFIG: ${{ github.workspace }}/tests/configs/vpsadminos/livepatch-regression.nix
           VPSADMINOS_LIVEPATCH_PLAN: ${{ steps.workspace.outputs.directory }}/input/plan.json
@@ -766,6 +767,7 @@ jobs:
         id: run-tests
         timeout-minutes: 350
         env:
+          TEST_RUNNER_CI_BUILD_ROOT: ${{ steps.workspace.outputs.directory }}
           TEST_RUNNER_STATE_DIR: ${{ steps.prepare-tests.outputs.state-directory }}
           VPSADMINOS_CONFIG: ${{ github.workspace }}/tests/configs/vpsadminos/livepatch-regression.nix
           VPSADMINOS_LIVEPATCH_PLAN: ${{ steps.workspace.outputs.directory }}/input/plan.json
