@@ -2,8 +2,8 @@
 
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 4 || ! -f "$1" || ! -d "$2" ]]; then
-  echo "usage: $0 PLAN SOURCE_ROOT [SEQUENCE_ORACLE RUBY]" >&2
+if [[ $# -lt 2 || $# -gt 5 || ! -f "$1" || ! -d "$2" ]]; then
+  echo "usage: $0 PLAN SOURCE_ROOT [SEQUENCE_ORACLE [RUBY [bash|direct]]]" >&2
   exit 2
 fi
 
@@ -11,10 +11,17 @@ plan=$1
 source_root=$2
 sequence_oracle=${3-}
 ruby=${4:-ruby}
+validator_mode=${5:-bash}
+case "$validator_mode" in
+  bash|direct) ;;
+  *) echo "invalid validator dispatch mode: $validator_mode" >&2; exit 2 ;;
+esac
+printf 'validator dispatch: %s\n' "$validator_mode"
 nfs_validator=$source_root/os/livepatches/batches/6.12.113/1/qualification/validators/nfs-sysfs-client-lifetime.sh
 nfsd_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/nfsd-openowner-list-locking.sh
 mount_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/coredump-parked-task-lifetime.sh
 network_validator=$source_root/os/livepatches/batches/6.12.113/2/qualification/validators/bridge-multicast-port-group-teardown.sh
+tcp_validator=$source_root/os/livepatches/batches/6.12.113/3/qualification/validators/tcp-reqsk-migration-timer-lifetime.sh
 sequence_validator=$source_root/os/livepatches/batches/6.12.113/5/qualification/validators/nfsd-sequence-reply-bounds.sh
 work=$(mktemp -d "${TMPDIR:-/tmp}/livepatch-hybrid-validator.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT HUP INT TERM
@@ -262,7 +269,39 @@ write_core_marker() {
             moduleRemoved: true
           }
       ] as $reverse
-    | if $kind == "mount" then {
+    | if $kind == "tcp" then {
+        schemaVersion: 1,
+        oracleId: $oracleId,
+        rowId: $row.rowId,
+        setId: $row.setId,
+        platformId: $row.platformId,
+        runnerClass: $row.runnerClass,
+        release: $set.tipRelease,
+        nativeRelease: $set.kernelVersion,
+        identities: ($capturedSet.members | map(.identity)),
+        workload: {
+          operations: (2 + (2 * ($releases | length))),
+          checkpoints: [range(1; 2 + (2 * ($releases | length)))],
+          ordinaryOperation: $operation,
+          ipv4: true, ipv6: true, syncookies: 2, fastOpen: true,
+          reuseportMigration: true, listenerClose: true,
+          timerCallbackMigration: {
+            schemaVersion: 1, operation: (2 + (2 * ($releases | length))),
+            families: (["ipv4", "ipv6"] | map({
+              family: ., counterSource: "/proc/self/net/netstat",
+              counterScope: "process-network-namespace",
+              namespace: {source: "/proc/self/ns/net", baseline: "net:[123]", final: "net:[123]"},
+              requestCount: 8,
+              TCPMigrateReqSuccess: {baseline: 10, final: 18, delta: 8},
+              TCPMigrateReqFailure: {baseline: 0, final: 0, delta: 0},
+              acceptedCount: 8, roundTripCount: 8
+            }))
+          }
+        },
+        forward: {orderedReleases: $releases, replace: 0},
+        reverse: {orderedReleases: ($reverse | map(.release)), modulesRemoved: true},
+        kernelHealth: "clean"
+      } elif $kind == "mount" then {
         schemaVersion: 1,
         fixId: $fixId,
         oracleId: $oracleId,
@@ -334,7 +373,14 @@ run_validator() {
   printf '1 tests successful\n' >"$state/test.log"
   printf 'VPSADMINOS_LIVEPATCH_ORACLE_RESULT %s\n' "$(cat "$marker")" >"$semantic"
 
-  "$BASH" "$validator" \
+  [[ -f "$validator" && ! -L "$validator" && -x "$validator" ]] || return
+  # Named checks use their explicit Bash, without depending on /usr/bin/env.
+  # Host-only controls select genuine direct entry; never retry a failed exec.
+  local -a validator_command=("$BASH" "$validator")
+  if [[ $validator_mode == direct ]]; then
+    validator_command=("$validator")
+  fi
+  "${validator_command[@]}" \
     --plan "$plan_file" \
     --capture "$capture_file" \
     --row-id "$row_id" \
@@ -342,7 +388,7 @@ run_validator() {
     --runner-log "$state/test.log" \
     --semantic-log "$semantic" \
     --runner-status 0 \
-    --output "$state/result.json"
+    --output "$state/result.json" || return
   jq -e '.schemaVersion == 1 and .accepted == true and .validator.status == "accepted"' \
     "$state/result.json" >/dev/null
 }
@@ -368,6 +414,7 @@ expect_duplicate_refusal() {
     echo "duplicate targeted row unexpectedly accepted: $oracle_id" >&2
     exit 1
   fi
+  [[ ! -e "$work/$label/result.json" ]]
 }
 
 write_marker nfs-client-operation-safety nfs "$work/nfs-marker.json"
@@ -582,6 +629,64 @@ expect_target_duplicate_refusal storage "$nfsd_validator" nfsd-openowner-operati
 expect_duplicate_refusal nfs-duplicate "$nfs_validator" nfs-client-operation-safety "$work/nfs-marker.json"
 expect_duplicate_refusal nfsd-duplicate "$nfsd_validator" nfsd-openowner-operation-safety "$work/nfsd-marker.json"
 
+# Mirror run-profile's direct-entry mode check for every selected .113 row.
+while IFS= read -r entry; do
+  [[ "$entry" == os/livepatches/batches/6.12.113/*/qualification/validators/*.sh ]]
+  [[ -f "$source_root/$entry" && ! -L "$source_root/$entry" && -x "$source_root/$entry" ]]
+done < <(jq -r '.rows[] | select(.scope == "fix") | .validator' "$plan")
+
+write_core_marker tcp-reqsk-migration-timer-operation-safety tcp-reqsk-migration-timer-lifetime \
+  tcp 'IPv4 and IPv6 request migration timer lifecycle' "$work/tcp-marker.json" \
+  "$plan" "$work/capture.json"
+run_validator tcp-positive "$tcp_validator" tcp-reqsk-migration-timer-operation-safety \
+  "$work/tcp-marker.json"
+
+# Generate requisites on file input, not a large argv or environment value. Keep
+# captured identities unchanged: the complete compact context (including audit)
+# must survive transport, while markers still come from their own input file.
+jq -nc '[range(3000) | "/nix/store/11111111111111111111111111111111-synthetic-requisite-" + tostring]' \
+  >"$work/requisites.json"
+jq --slurpfile requisites "$work/requisites.json" \
+  '.sets[0].members[0].audit.requisites += $requisites[0]' \
+  "$work/capture.json" >"$work/large-capture.json"
+# shellcheck source=/dev/null
+source "$source_root/tools/livepatch/qualification-context.sh"
+
+expect_marker_refusal() {
+  local label=$1 validator=$2 oracle=$3 marker=$4 capture_file=$5 status
+  if run_validator "$label" "$validator" "$oracle" "$marker" "$plan" "$capture_file" \
+    >"$work/$label.stdout" 2>"$work/$label.stderr"; then
+    echo "malformed large-context marker unexpectedly accepted: $label" >&2
+    exit 1
+  else
+    status=$?
+  fi
+  # jq -e false is the intended marker rejection, not an execution/argv error.
+  if [[ $status -ne 1 || -s "$work/$label.stderr" ]]; then
+    echo "unexpected large-context marker rejection: $label (status $status)" >&2
+    cat "$work/$label.stderr" >&2
+    return 1
+  fi
+  [[ ! -e "$work/$label/result.json" ]]
+}
+
+while IFS=$'\t' read -r name validator oracle marker identity_filter; do
+  row_id=$(jq -er '.rowId' "$marker")
+  context_size=$(livepatch_context "$plan" "$work/large-capture.json" "$row_id" | wc -c)
+  ((context_size > 180 * 1024))
+  run_validator "large-$name" "$validator" "$oracle" "$marker" "$plan" "$work/large-capture.json"
+  jq -c "$identity_filter" "$marker" >"$work/large-$name-wrong-member.json"
+  expect_marker_refusal "large-$name-wrong-member" "$validator" "$oracle" \
+    "$work/large-$name-wrong-member.json" "$work/large-capture.json"
+  printf 'large context %s: %s bytes; %s positive and identity refusal passed\n' "$name" "$context_size" "$validator_mode"
+done <<EOF
+nfs	$nfs_validator	nfs-client-operation-safety	$work/nfs-marker.json	.members[0].identity.moduleName = "wrong-member"
+storage	$nfsd_validator	nfsd-openowner-operation-safety	$work/nfsd-marker.json	.members[0].moduleName = "wrong-member"
+mount	$mount_validator	coredump-operation-safety	$work/mount-marker.json	.members[0].moduleName = "wrong-member"
+network	$network_validator	bridge-multicast-operation-safety	$work/network-marker.json	.identities[0].moduleName = "wrong-member"
+tcp	$tcp_validator	tcp-reqsk-migration-timer-operation-safety	$work/tcp-marker.json	.identities[0].moduleName = "wrong-member"
+EOF
+
 if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 5 ]]; then
   [[ -f "$sequence_oracle" && ! -L "$sequence_oracle" ]]
   write_marker nfsd-sequence-operation-safety sequence "$work/sequence-marker.json"
@@ -601,7 +706,7 @@ if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 5 ]]; then
   expect_sequence_refusal() {
     local label=$1
     local filter=$2
-    jq "$filter" "$work/sequence-marker.json" > "$work/$label-marker.json"
+    jq -c "$filter" "$work/sequence-marker.json" > "$work/$label-marker.json"
     if run_validator "$label" "$sequence_validator" nfsd-sequence-operation-safety \
       "$work/$label-marker.json" > "$work/$label.stdout" 2> "$work/$label.stderr"; then
       echo "SEQUENCE evidence refusal unexpectedly accepted: $label" >&2
@@ -619,6 +724,21 @@ if [[ $(jq -r '.sets[0].members | length' "$plan") -eq 5 ]]; then
   expect_sequence_refusal sequence-wrong-member '.members[0].moduleName = "wrong-member"'
   expect_sequence_refusal sequence-incomplete-reverse '.reverse.boundaries |= .[1:]'
   expect_sequence_refusal sequence-cross-oracle '.oracleId = "nfsd-openowner-operation-safety"'
+
+  row_id=$(jq -er '.rowId' "$work/sequence-marker.json")
+  context_size=$(livepatch_context "$plan" "$work/large-capture.json" "$row_id" | wc -c)
+  ((context_size > 180 * 1024))
+  run_validator large-sequence "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/sequence-marker.json" "$plan" "$work/large-capture.json"
+  jq -c '.members[0].moduleName = "wrong-member"' "$work/sequence-marker.json" \
+    >"$work/large-sequence-wrong-member.json"
+  expect_marker_refusal large-sequence-wrong-member "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/large-sequence-wrong-member.json" "$work/large-capture.json"
+  jq -c '.sequence.observations[-1].after = .sequence.observations[-1].before' \
+    "$work/sequence-marker.json" >"$work/large-sequence-late-boundary.json"
+  expect_marker_refusal large-sequence-late-boundary "$sequence_validator" nfsd-sequence-operation-safety \
+    "$work/large-sequence-late-boundary.json" "$work/large-capture.json"
+  printf 'large context sequence: %s bytes; %s positive, identity and late-boundary refusals passed\n' "$context_size" "$validator_mode"
 
   awk '
     /NFSD_SEQUENCE_COUNTER_BEGIN/ { capture = 1; next }

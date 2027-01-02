@@ -172,8 +172,10 @@ EOF
   jq -e \
     --argjson row "$row" \
     --arg oracleId "$EXPECTED_ORACLE_ID" \
-    --argjson qualification "$qualification" '
-    $qualification.planSet as $set
+    --slurpfile contexts <(printf '%s' "$qualification") '
+    ($contexts | if length == 1 and (.[0] | type == "object") then .[0]
+      else error("expected exactly one qualification context object") end) as $qualification
+    | $qualification.planSet as $set
     | $qualification.capturedSet as $capturedSet
     | ($set.members | map(.release)) as $releases
     | [range(($releases | length) - 1; -1; -1) as $index
@@ -210,9 +212,11 @@ EOF
   ' "$marker_tmp" >/dev/null
 
   if [[ ${REQUIRE_NFSD_SEQUENCE:-false} == true ]]; then
-    jq -e --argjson qualification "$qualification" '
+    jq -e --slurpfile contexts <(printf '%s' "$qualification") '
       def counter: type == "number" and floor == . and . >= 0;
-      ($qualification.planSet.members | map(.release)) as $releases
+      ($contexts | if length == 1 and (.[0] | type == "object") then .[0]
+        else error("expected exactly one qualification context object") end) as $qualification
+      | ($qualification.planSet.members | map(.release)) as $releases
       | (["native"]
         + ($releases | map("after-forward-" + .))
         + ($releases | reverse | map("after-reverse-" + .))) as $boundaries

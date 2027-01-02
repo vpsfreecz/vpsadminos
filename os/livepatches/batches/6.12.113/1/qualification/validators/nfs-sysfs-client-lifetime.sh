@@ -164,8 +164,10 @@ trap cleanup EXIT HUP INT TERM
 chmod 0600 "$marker_tmp" "$result_tmp"
 printf '%s\n' "$marker_json" > "$marker_tmp"
 
-jq -e --argjson row "$row" --argjson qualification "$qualification" '
-  $qualification.planSet as $set
+jq -e --argjson row "$row" --slurpfile contexts <(printf '%s' "$qualification") '
+  ($contexts | if length == 1 and (.[0] | type == "object") then .[0]
+    else error("expected exactly one qualification context object") end) as $qualification
+  | $qualification.planSet as $set
   | $qualification.capturedSet as $capturedSet
   | ($set.members | map(.release)) as $releases
   | ($capturedSet.members | map({release, identity})) as $members

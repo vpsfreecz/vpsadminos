@@ -206,8 +206,10 @@ jq -e \
   --arg oracleId "$expected_oracle_id" \
   --arg operationLabel "$expected_operation_label" \
   --argjson row "$row" \
-  --argjson qualification "$qualification" '
-  $qualification.planSet as $set
+  --slurpfile contexts <(printf '%s' "$qualification") '
+  ($contexts | if length == 1 and (.[0] | type == "object") then .[0]
+    else error("expected exactly one qualification context object") end) as $qualification
+  | $qualification.planSet as $set
   | $qualification.capturedSet as $capturedSet
   | ($set.members | map(.release)) as $releases
   | [range(($releases | length) - 1; -1; -1) as $index

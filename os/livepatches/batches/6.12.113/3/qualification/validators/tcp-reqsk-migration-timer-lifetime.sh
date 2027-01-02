@@ -214,7 +214,7 @@ jq -e \
   --arg oracleId "$expected_oracle_id" \
   --arg operationLabel "$expected_operation_label" \
   --argjson row "$row" \
-  --argjson qualification "$qualification" '
+  --slurpfile contexts <(printf '%s' "$qualification") '
   def nonnegative_integer:
     type == "number" and floor == . and . >= 0;
   def positive_integer:
@@ -225,7 +225,9 @@ jq -e \
     and (.final | nonnegative_integer)
     and (.delta | type == "number" and floor == .)
     and .delta == (.final - .baseline);
-  $qualification.planSet as $set
+  ($contexts | if length == 1 and (.[0] | type == "object") then .[0]
+    else error("expected exactly one qualification context object") end) as $qualification
+  | $qualification.planSet as $set
   | $qualification.capturedSet as $capturedSet
   | ($set.members | map(.release)) as $releases
   | [range(($releases | length) - 1; -1; -1) as $index
